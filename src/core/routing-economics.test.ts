@@ -39,7 +39,7 @@ test('summarizeModelEconomics deduplicates by runId independently of input order
   assert.deepEqual(summarizeModelEconomics([...samples].reverse()), forward);
   assert.deepEqual(
     forward.map(({ targetId, totalRuns, passedRuns, totalCostUsd }) => [targetId, totalRuns, passedRuns, totalCostUsd]),
-    [['a', 1, 1, 5], ['b', 2, 2, 5], ['c', 1, 0, 0]],
+    [['a', 1, 1, 5], ['b', 2, 2, 5], ['c', 1, 0, null]],
   );
 });
 
@@ -59,7 +59,7 @@ test('summarizeModelEconomics aggregates pass rate and ignores unusable costs', 
     passRate: 0.75,
     escalationCount: 0,
     costSampleCount: 1,
-    totalCostUsd: 3,
+    totalCostUsd: null,
     averageCostUsd: 3,
   });
 });
@@ -343,4 +343,24 @@ test('summarizeActualModels resolves the model from every top precedence duplica
     assert.deepEqual(summarizeActualModels(samples).map(({ model, totalRuns, totalCostUsd }) => [model, totalRuns, totalCostUsd]),
       [[expected, 1, 2]], JSON.stringify(samples.map((row) => row.model ?? null)));
   }
+});
+
+test('summarizeModelEconomics reports unknown prices as null and keeps measured zero', () => {
+  const rows = summarizeModelEconomics([
+    sample('1', 'unpriced'),
+    sample('2', 'zero', { costUsd: 0 }),
+    sample('3', 'partial', { costUsd: 2 }),
+    sample('4', 'partial'),
+    sample('5', 'complete', { costUsd: 1 }),
+    sample('6', 'complete', { costUsd: 3, escalatedFromTargetId: 'escalation-only' }),
+    sample('6', 'complete', { costUsd: 3, escalatedFromTargetId: 'escalation-only' }),
+  ]);
+
+  assert.deepEqual(summarizeModelEconomics([]), []);
+  assert.deepEqual(
+    rows.map((row) => [row.targetId, row.totalRuns, row.costSampleCount, row.totalCostUsd, row.averageCostUsd]),
+    [['complete', 2, 2, 4, 2], ['escalation-only', 0, 0, null, null], ['partial', 2, 1, null, 2],
+      ['unpriced', 1, 0, null, null], ['zero', 1, 1, 0, 0]],
+  );
+  assert.match(JSON.stringify(rows.find(({ targetId }) => targetId === 'unpriced')), /"totalCostUsd":null,"averageCostUsd":null/);
 });

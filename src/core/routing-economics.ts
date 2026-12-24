@@ -21,8 +21,8 @@ export interface ModelEconomicsSummary {
   readonly passRate: number;
   readonly escalationCount: number;
   readonly costSampleCount: number;
-  readonly totalCostUsd: number;
-  readonly averageCostUsd: number;
+  readonly totalCostUsd: number | null;
+  readonly averageCostUsd: number | null;
 }
 
 export interface ActualModelSummary {
@@ -128,7 +128,7 @@ export function summarizeModelEconomics(samples: readonly ModelRunSample[]): rea
     const passedRuns = own.filter((run) => run.passed).length;
     const costs = own.map(measuredCost).filter((cost) => cost !== undefined);
     const costSampleCount = costs.length;
-    const totalCostUsd = costs.reduce((sum, cost) => sum + cost, 0);
+    const pricedCostUsd = costs.reduce((sum, cost) => sum + cost, 0);
     return {
       targetId,
       totalRuns,
@@ -137,8 +137,8 @@ export function summarizeModelEconomics(samples: readonly ModelRunSample[]): rea
       passRate: totalRuns === 0 ? 0 : passedRuns / totalRuns,
       escalationCount: runs.filter((run) => run.escalatedFromTargetId === targetId).length,
       costSampleCount,
-      totalCostUsd,
-      averageCostUsd: costSampleCount === 0 ? 0 : totalCostUsd / costSampleCount,
+      totalCostUsd: costSampleCount > 0 && costSampleCount === totalRuns ? pricedCostUsd : null,
+      averageCostUsd: costSampleCount === 0 ? null : pricedCostUsd / costSampleCount,
     };
   });
 }
@@ -177,8 +177,8 @@ function compareTier(a: Candidate, b: Candidate): number {
 }
 
 function completeAverageCost(economics: ModelEconomicsSummary | undefined): number | undefined {
-  return economics && economics.costSampleCount > 0 && economics.costSampleCount === economics.totalRuns
-    ? economics.averageCostUsd : undefined;
+  return economics && economics.costSampleCount === economics.totalRuns
+    ? economics.averageCostUsd ?? undefined : undefined;
 }
 
 function compareCost(a: MeasuredCandidate, b: MeasuredCandidate): number {
