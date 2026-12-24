@@ -149,6 +149,7 @@ export async function reviewed(t: test.TestContext) {
   }
   const { head, trunk } = tpl;
   installFakeGh(bin, log, head, trunk);
+  writeFileSync(join(bin, 'gh-queue-absence'), '');
   const offlineEnv = envWithoutGh({
     HOME: home,
     TMPDIR: root,

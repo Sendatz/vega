@@ -326,14 +326,25 @@ function suppliedCiBlock(requiredChecks: RequiredCheckList | undefined, rollup: 
   return requiredCiBlock(classifyRequiredCi(requiredChecks, rollupRequiredCiRead(rollup, headSha), headSha), headSha);
 }
 
-function reviewedQueueBlock(mergeQueue: boolean, branch: string, before: QueueAnswer, live: QueueAnswer): string | undefined {
-  if (mergeQueue) {
-    if (before !== 'required' || live === 'required') return undefined;
-    return `The merge queue required for ${branch} is no longer proven. Evaluate the landing again.`;
-  }
-  if (live === 'absent') return undefined;
-  const cause = live === 'required' ? `${branch} requires a merge queue` : `merge queue rules for ${branch} are unknown`;
-  return `Reviewed landing cannot merge directly because ${cause}.`;
+function queueCause(branch: string, queue: QueueAnswer, unknownCause = `merge queue rules for ${branch} are unknown`): string | undefined {
+  if (queue === 'absent') return undefined;
+  return queue === 'required' ? `${branch} requires a merge queue` : unknownCause;
+}
+
+async function confirmedQueueCause(target: ReadTargetRequiredCiInput, rules: QueueAnswer): Promise<string | undefined> {
+  const { repoRoot, executor, branch } = target;
+  if (rules !== 'absent') return queueCause(branch, rules);
+  const answer = await readRepositoryQueue(repoRoot, executor, target).catch((): QueueAnswer => 'unknown');
+  return queueCause(branch, answer, `GitHub did not confirm that ${branch} has no merge queue`);
+}
+
+function reviewedDirectBlock(cause: string | undefined): string | undefined {
+  return cause === undefined ? undefined : `Reviewed landing cannot merge directly because ${cause}.`;
+}
+
+function reviewedQueuedBlock(branch: string, before: QueueAnswer, live: QueueAnswer): string | undefined {
+  if (before !== 'required' || live === 'required') return undefined;
+  return `The merge queue required for ${branch} is no longer proven. Evaluate the landing again.`;
 }
 
 const repositoryView = ['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url'];
@@ -351,20 +362,21 @@ async function confirmedRepositoryBlock({
 }
 
 async function confirmedTargetBlock(target: ReadTargetRequiredCiInput, pr: string, prFields: string,
-  requiredChecks: RequiredCheckList | undefined, queueBlock: (live: QueueAnswer) => string | undefined): Promise<string | undefined> {
+  requiredChecks: RequiredCheckList | undefined, readQueueBlock: (live: QueueAnswer) => Promise<string | undefined>): Promise<string | undefined> {
   const { repoRoot, executor, branch, headSha } = target;
   const { ci, queue } = await readTargetLandingPolicy(target);
   const liveBlock = requiredCiBlock(ci, headSha);
   if (liveBlock !== undefined) return 'reason' in ci ? `${liveBlock} ${ci.reason}` : liveBlock;
   const repositoryBlock = await confirmedRepositoryBlock(target);
   if (repositoryBlock !== undefined) return repositoryBlock;
+  const queueBlock = await readQueueBlock(queue);
   const current = await githubJson(repoRoot, executor, ['pr', 'view', pr, '--json', prFields]).catch(() => undefined);
   if (current === undefined) return `PR #${pr} could not be read after confirmation. Try landing again.`;
   const { state, mergedAt, baseRefName, headRefOid, statusCheckRollup } = current;
   if (state !== 'OPEN' || (mergedAt !== undefined && mergedAt !== null) || baseRefName !== branch || headRefOid !== headSha) {
     return `PR #${pr} changed during confirmation. Evaluate trunk impact again.`;
   }
-  return suppliedCiBlock(requiredChecks, statusCheckRollup, headSha) ?? queueBlock(queue);
+  return suppliedCiBlock(requiredChecks, statusCheckRollup, headSha) ?? queueBlock;
 }
 
 export async function executeSafeLanding(input: SafeLandingInput): Promise<SafeLandingResult> {
@@ -466,13 +478,8 @@ async function executeLanding({
     const liveBlock = requiredCiBlock(liveCi, evaluatedHead);
     if (liveBlock !== undefined) return { status: 'blocked', reason: liveBlock };
     if (exceptionExpiresAt !== undefined || mergeCommit) {
-      const confirmedQueue = queue !== 'absent' ? queue : await readRepositoryQueue(repoRoot, executor, {
-        nameWithOwner, url, branch: trunk, trunkSha: evaluatedTrunk,
-      }).catch((): QueueAnswer => 'unknown');
-      if (confirmedQueue !== 'absent') {
-        const unknownCause = queue === 'absent'
-          ? `GitHub did not confirm that ${trunk} has no merge queue` : `merge queue rules for ${trunk} are unknown`;
-        const cause = confirmedQueue === 'required' ? `${trunk} requires a merge queue` : unknownCause;
+      const cause = await confirmedQueueCause(target, queue);
+      if (cause !== undefined) {
         if (exceptionExpiresAt === undefined) {
           return { status: 'blocked', reason: `--merge-commit allows only a direct merge, but ${cause}. A merge queue chooses its own merge method.` };
         }
@@ -480,8 +487,7 @@ async function executeLanding({
       }
     }
     if (approval.kind === 'reviewed') {
-      const queueBlock = (live: QueueAnswer) => reviewedQueueBlock(mergeQueue, trunk, queue, live);
-      const initialQueueBlock = queueBlock(queue);
+      const initialQueueBlock = mergeQueue ? undefined : reviewedDirectBlock(queueCause(trunk, queue));
       if (initialQueueBlock !== undefined) return { status: 'blocked', reason: initialQueueBlock };
       const confirm = approval.confirm;
       let approved: unknown;
@@ -491,7 +497,8 @@ async function executeLanding({
         return { status: 'blocked', reason: reviewedConfirmationBlockedReason };
       }
       if (approved !== true) return { status: 'blocked', reason: reviewedConfirmationBlockedReason };
-      const changed = await confirmedTargetBlock(target, pr, preflightFields, requiredChecks, queueBlock);
+      const changed = await confirmedTargetBlock(target, pr, preflightFields, requiredChecks, async (live) =>
+        mergeQueue ? reviewedQueuedBlock(trunk, queue, live) : reviewedDirectBlock(await confirmedQueueCause(target, live)));
       if (changed !== undefined) return { status: 'blocked', reason: changed };
       const unchanged = await approval.localStateUnchanged().catch(() => false);
       if (unchanged !== true) return { status: 'blocked', reason: localStateBlockedReason };
