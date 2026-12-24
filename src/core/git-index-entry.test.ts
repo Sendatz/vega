@@ -6,7 +6,9 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { tryCommitAllLooseSync, tryExecGitSyncInProcess, tryWriteSnapshotTreeAndIndexInProcess } from './git.js';
+import {
+  execGit, tryAddLinkedWorktreeInProcess, tryCommitAllLooseSync, tryExecGitSyncInProcess, tryWriteSnapshotTreeAndIndexInProcess,
+} from './git.js';
 import { withAmbientEnv } from './signing-env.js';
 
 type ObjectFormat = 'sha1' | 'sha256';
@@ -19,6 +21,7 @@ const env: NodeJS.ProcessEnv = {
 };
 const posix = process.platform !== 'win32';
 const paths = ['a', 'bb', 'ccc', 'd.sh', 'empty', 'dir/ø', 'dir/日', 'dir/sub/日ø本'];
+const smallPaths = ['a', 'd.sh', 'dir/日'];
 const executable = new Set(['d.sh', 'dir/日']);
 
 function git(cwd: string, ...args: string[]): void {
@@ -172,4 +175,45 @@ test('checkout and fast-forward merge write the same index bytes as add -A', (t)
     assertEntries(written, repo, paths);
     assert.deepEqual(restageAll(repo, index), written);
   }
+});
+
+test('async explicit add writes the expected raw entries', async (t) => {
+  const { repo, index } = makeRepo(t);
+  writeFiles(repo, smallPaths);
+  assert.equal(await withAmbientEnv(env, () => execGit(repo, ['add', '--', ...smallPaths])), '');
+  assertEntries(readFileSync(index), repo, smallPaths);
+});
+
+test('async linked worktree creation writes the expected raw entries and refuses an existing target', async (t) => {
+  const { repo } = makeRepo(t);
+  writeFiles(repo, smallPaths);
+  if (posix) symlinkSync('a', join(repo, 'link'));
+  const names = posix ? [...smallPaths, 'link'] : smallPaths;
+  const sha = commit(repo);
+  const linked = join(dirname(repo), 'linked');
+  const addLinked = () => withAmbientEnv(env, () => tryAddLinkedWorktreeInProcess(repo, linked, null, sha));
+
+  assert.equal(await addLinked(), true);
+  const index = join(repo, '.git', 'worktrees', 'linked', 'index');
+  const created = readFileSync(index);
+  assertEntries(created, linked, names);
+  assert.equal(await addLinked(), false);
+  assert.deepEqual(readFileSync(index), created);
+});
+
+test('staging everything refuses a .gitignore and leaves the prior index bytes untouched', async (t) => {
+  const { repo, index } = makeRepo(t);
+  writeFiles(repo, ['a']);
+  git(repo, 'add', '--', 'a');
+  const prior = readFileSync(index);
+  writeFileSync(join(repo, '.gitignore'), 'ignored\n');
+  writeFileSync(join(repo, 'a'), 'changed\n');
+
+  assert.equal(tryExecGitSyncInProcess(repo, ['add', '-A'], env), undefined);
+  assert.equal(await withAmbientEnv(env, () => tryWriteSnapshotTreeAndIndexInProcess(repo, index)), undefined);
+  assert.deepEqual(readFileSync(index), prior);
+
+  rmSync(join(repo, '.gitignore'));
+  git(repo, 'add', '-A');
+  assertEntries(readFileSync(index), repo, ['a']);
 });
