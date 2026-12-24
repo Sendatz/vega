@@ -156,7 +156,25 @@ test('a differently cased remote alone is not origin', async (t) => {
   });
 });
 
-test('a dotted origin section is left to Git', async (t) => {
+const loose = {
+  'a commented other remote after origin': exact + upper.replace('"]', '"] # note'),
+  'a commented origin after another remote': upper + exact.replace('"]', '"] ; note'),
+  'a commented non-remote section': exact + upper.replace('[remote "Origin"]', '[other] # note'),
+  'a closing bracket inside a quoted name': exact + upper.replace('Origin', 'Origin]test'),
+};
+
+for (const [name, config] of Object.entries(loose)) {
+  test(`${name} cannot inherit origin state in process`, async (t) => {
+    const { home } = fixture(t, config);
+    const repo = join(home, 'repo');
+    inProcess(home, () => {
+      assert.equal(tryExecGitSyncInProcess(repo, ['config', '--get-all', 'remote.origin.url']), undefined);
+      assert.equal(tryExecGitSyncInProcess(repo, promisorArgs), undefined);
+    });
+  });
+}
+
+test('a dotted origin section is left to Git',async (t) => {
   const { home, read } = fixture(t, `${exact}[remote.Origin]\n\tpromisor = true\n`);
   assert.deepEqual(await read(), unknown);
   assert.equal(inProcess(home, () => tryExecGitSyncInProcess(join(home, 'repo'), promisorArgs)), undefined);

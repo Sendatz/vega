@@ -299,9 +299,8 @@ async function tryExecGitReadOnlyInProcess(initialCwd: string, callerArgs: reado
               for (const rawLine of localCfg.split(/\r?\n/)) {
                 const t = rawLine.trim();
                 if (t === '' || t.startsWith('#') || t.startsWith(';')) continue;
-                const sec = /^\[([^\]]+)\]$/.exec(t);
-                if (sec?.[1] !== undefined) {
-                  const match = classifyOriginHeader(sec[1].trim());
+                if (t.startsWith('[')) {
+                  const match = classifyOriginSection(t);
                   if (match === undefined) return undefined;
                   inOrigin = match;
                   continue;
@@ -1652,8 +1651,9 @@ function sharedConfigMayAffectOrigin(env: NodeJS.ProcessEnv, homeDir: string): b
   return [...systemPaths, ...globalPaths].some(configMayAffectOrigin);
 }
 
-function classifyOriginHeader(header: string): boolean | undefined {
-  if (/^remote\.origin$/i.test(header)) return undefined;
+function classifyOriginSection(line: string): boolean | undefined {
+  const header = /^\[([^\]\\]+)\]$/.exec(line)?.[1]?.trim();
+  if (header === undefined || /^remote\.origin$/i.test(header)) return undefined;
   return /^remote\s+"origin"$/i.test(header) && header.endsWith('"origin"');
 }
 
@@ -1665,10 +1665,9 @@ function parsePlainLocalOrigin(localCfg: string): string | undefined {
     const trimmed = rawLine.trim();
     if (trimmed === '' || trimmed.startsWith('#') || trimmed.startsWith(';')) continue;
     if (trimmed.startsWith('[')) {
-      const header = /^\[([^\]\\]+)\]$/.exec(trimmed)?.[1]?.trim();
-      if (header === undefined) return undefined;
-      inOrigin = classifyOriginHeader(header) === true;
-      if (!inOrigin && /origin/i.test(header)) return undefined;
+      const match = classifyOriginSection(trimmed);
+      if (match === undefined || (!match && /origin/i.test(trimmed))) return undefined;
+      inOrigin = match;
       continue;
     }
     if (!inOrigin) continue;
@@ -5079,9 +5078,8 @@ async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly
           for (const rawLine of cfg.split(/\r?\n/)) {
             const t = rawLine.trim();
             if (t === '' || t.startsWith('#') || t.startsWith(';')) continue;
-            const sec = /^\[([^\]]+)\]$/.exec(t);
-            if (sec?.[1] !== undefined) {
-              const match = classifyOriginHeader(sec[1].trim());
+            if (t.startsWith('[')) {
+              const match = classifyOriginSection(t);
               if (match === undefined) return undefined;
               inOrigin = match;
               continue;
@@ -6840,9 +6838,8 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
           for (const rawLine of cfg.split(/\r?\n/)) {
             const t = rawLine.trim();
             if (t === '' || t.startsWith('#') || t.startsWith(';')) continue;
-            const sec = /^\[([^\]]+)\]$/.exec(t);
-            if (sec?.[1] !== undefined) {
-              const match = classifyOriginHeader(sec[1].trim());
+            if (t.startsWith('[')) {
+              const match = classifyOriginSection(t);
               if (match === undefined) return undefined;
               inOrigin = match;
               continue;
