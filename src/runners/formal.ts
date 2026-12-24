@@ -5,6 +5,7 @@ import { access, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { stripVTControlCharacters } from 'node:util';
+import { resolveCommandLaunch, type CommandLaunch } from '../core/agent-router.js';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import {
   execGit, tryDiffLooseRawEntries, tryIsLooseCommitAncestor, tryIsWorktreeCleanAtHead, tryListWorkingChangedFilesFast,
@@ -192,9 +193,20 @@ export function defaultFormalExecutor(
       resolveOutcome(outcome);
     };
 
-    const child = spawn(command, [...args], {
+    let launch: CommandLaunch;
+    try {
+      launch = resolveCommandLaunch(command, args, options.env, options.cwd);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      resolveOutcome({ kind: 'exit', exitCode: 127, stdout, stderr: reason });
+      return;
+    }
+
+    const child = spawn(launch.command, [...launch.args], {
       cwd: options.cwd,
       env: options.env,
+      ...(launch.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
