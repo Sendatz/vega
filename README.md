@@ -314,6 +314,19 @@ svega agents executions
 
 </details>
 
+<details>
+<summary><strong>Record the measured cost of a reviewed task</strong></summary>
+
+```sh
+svega agents record-cost --run-id task-1 --job-id task-1 --attempt 1 --cost-usd 0.25
+```
+
+Give the task ID to both `--run-id` and `--job-id`. `--attempt` is the number of the recorded review, starting at 1 and including rejected reviews: count the `history` entries with `"cause": "verdict"` in `svega task status task-1 --json`. Do not guess it from an execution `attempt`. The entry for that review must already exist.
+
+`0.25` is only an illustration. Enter only the actual measured charge in US dollars. A measured `0` is a cost; if the cost is missing, do not record it. While any attempt is unpriced, a total that includes it stays unknown. Running the same command again changes nothing. A different amount for the same attempt, or a missing attempt, is rejected. Unlike `record-execution`, this prices a review entry; it makes no payment and verifies nothing.
+
+</details>
+
 The implementer fixes the bug and commits the change on the printed branch (`svega/task-1`) in its worktree. Next, run the task checks and have an independent reviewer exercise the change in that worktree and record the actual result:
 
 ```sh
