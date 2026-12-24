@@ -1,7 +1,10 @@
 import { execFile } from 'node:child_process';
-import { mkdir, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { statSync, watch } from 'node:fs';
+import { appendFile, mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { join } from 'node:path';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { promisify } from 'node:util';
 
 const run = promisify(execFile);
@@ -21,6 +24,23 @@ async function writeEvidence(name, body) {
 
 const observe = (value) => writeEvidence('observed.json', JSON.stringify(value));
 
+const readyFile = () => join(env('SVEGA_TMP_DIR'), 'service.ready');
+
+async function listenerReady() {
+  const file = readyFile();
+  await appendFile(file, '');
+  // macOS arms a file watch in the next poll phase and a directory watch at no observable point,
+  // so watch the file and let one full poll phase pass before checking its size.
+  await nextTurn();
+  const watcher = watch(file);
+  try {
+    await nextTurn();
+    while (statSync(file).size === 0) await once(watcher, 'change');
+  } finally {
+    watcher.close();
+  }
+}
+
 const modes = {
   async serve() {
     const server = createServer((request, response) => {
@@ -37,9 +57,13 @@ const modes = {
     await mkdir(env('SVEGA_TMP_DIR'), { recursive: true });
     await writeFile(join(env('SVEGA_TMP_DIR'), 'service.pid'), String(process.pid));
     server.listen(Number(env('SVEGA_PORT')), '127.0.0.1');
+    await once(server, 'listening');
+    await appendFile(readyFile(), 'ready');
   },
   async probe() {
+    await listenerReady();
     const response = await fetch(`${base()}/health`);
+    await response.arrayBuffer();
     if (!response.ok) throw new Error(`health returned ${response.status}`);
   },
   async api() {
