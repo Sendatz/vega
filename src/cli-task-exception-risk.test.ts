@@ -39,9 +39,8 @@ test('a task without an exception keeps its automatic landing', async (t) => {
   const preview = await s.report('check-merge', 'task-1', '--risk-auto');
   assert.equal(preview.code, 0);
   assert.deepEqual(preview.risk, { tier: 'low', decision: 'auto-merge', reasons: ['change is within auto-merge limits'] });
-  assert.equal(preview.next, 'svega task merge task-1');
+  assert.equal(preview.next, 'svega task merge task-1 --risk-auto');
 
-  const merged = await s.report('merge', 'task-1', '--risk-auto');
-  assert.equal(merged.code, 0);
+  assert.equal((await s.report('merge', 'task-1', '--risk-auto')).code, 0);
   assert.ok(s.ghCalls().includes('pr merge'));
 });
