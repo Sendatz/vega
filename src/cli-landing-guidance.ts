@@ -5,6 +5,7 @@ import type { LandingRiskVerdict } from './core/risk-policy.js';
 interface LandingRequest {
   readonly flag: (name: string) => boolean;
   readonly value: (name: string) => string | undefined;
+  readonly homeOverride?: string;
 }
 
 interface LandingRecoveryInput {
@@ -90,10 +91,21 @@ export function landingBudgetRecovery(request: LandingRequest, {
     ...(isPr && request.value('head') !== undefined ? ['--head', patch.headSha] : []),
     ...(request.flag('merge-commit') ? ['--merge-commit'] : []), ...(trunk === undefined ? [] : ['--trunk', trunkRef]),
   ];
+  const home = request.homeOverride === undefined ? [] : ['--home', request.homeOverride];
+  const homeAdvice = home.length === 0 ? ''
+    : ', adding --home with this run\'s absolute home directory to both commands';
   return {
-    budgetRecovery: { cwd, verify, check },
-    next: `From the reviewed worktree, run svega ${verify.join(' ')}, then run svega ${check.join(' ')}`,
+    budgetRecovery: { cwd, verify: [...verify, ...home], check: [...check, ...home] },
+    next: `From the reviewed worktree, run svega ${verify.join(' ')}, then run svega ${check.join(' ')}${homeAdvice}`,
   };
+}
+
+export function landingResultForDisplay(
+  request: LandingRequest, result: SafeLandingResult, recovery: BudgetRecovery | undefined,
+): SafeLandingResult {
+  if (request.homeOverride === undefined || recovery === undefined) return result;
+  if (result.status !== 'blocked' || result.blocker !== 'test-budget-receipt') return result;
+  return { ...result, reason: 'The candidate test-budget receipt is no longer valid or could not be read after required CI.' };
 }
 
 export function landingRecovery(request: LandingRequest, { prNumber, target, trunkSha, mode, risk }: LandingRecoveryInput): string {

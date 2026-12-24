@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { assessLandingBudget } from './cli-landing-budget.js';
-import { landingBudgetRecovery } from './cli-landing-guidance.js';
-import { executeSafeLanding, type LandingExecutor, type LocalStateCheck } from './core/landing.js';
+import { landingBudgetRecovery, landingResultForDisplay } from './cli-landing-guidance.js';
+import { executeSafeLanding, formatLandingReportText, type LandingExecutor, type LocalStateCheck } from './core/landing.js';
 import { isLandingPrView, isLandingRepoView } from './core/landing-view.test.fixture.js';
 import { repositoryQueueFixture, requiredCiFixture } from './core/required-ci.test.fixture.js';
-import type { PackOrigin } from './types.js';
+import type { PackOrigin, TrunkImpactVerdict } from './types.js';
 
 type RecoveryInput = Parameters<typeof landingBudgetRecovery>[1];
 
@@ -15,13 +15,22 @@ const TRUNK = 'c'.repeat(40);
 const CWD = '/cache/reviewed worktree';
 const TASK = ['task', 'check-merge', 'task-1'];
 const PR = ['pr', 'check-merge', '--pr', '42'];
+const POST_CI_PROBLEM = 'The candidate test-budget receipt is no longer valid or could not be read after required CI.';
+const IMPACT: TrunkImpactVerdict = {
+  action: 'merge', reasons: [], overlappingFiles: [], lockfileChangedOnBoth: false, callerFilesChanged: [], carriedByPatchId: false,
+};
 const missing: RecoveryInput = {
   budget: { kind: 'blocked', reason: 'Receipt missing.', receiptOnly: true }, result: undefined, mode: 'full',
   prNumber: 42, reviewRef: '42', target: TASK, cwd: CWD, patch: { baseSha: BASE, headSha: HEAD }, trunkSha: TRUNK,
 };
 
-function request(flags: readonly string[] = [], trunk?: string, commits: Readonly<Record<string, string>> = {}) {
-  return { flag: (name: string) => flags.includes(name), value: (name: string) => name === 'trunk' ? trunk : commits[name] };
+function request(
+  flags: readonly string[] = [], trunk?: string, commits: Readonly<Record<string, string>> = {}, homeOverride?: string,
+) {
+  return {
+    flag: (name: string) => flags.includes(name), value: (name: string) => name === 'trunk' ? trunk : commits[name],
+    ...(homeOverride === undefined ? {} : { homeOverride }),
+  };
 }
 
 function verifyArgs(trunk: string): readonly string[] {
@@ -43,7 +52,7 @@ async function landAfterCi(budgetCurrent: LocalStateCheck, exceptionExpiresAt?: 
   return executeSafeLanding({
     repoRoot: '/fixture', prNumber: 42, mode: 'full', executor,
     impact: {
-      action: 'merge', reasons: [], overlappingFiles: [], lockfileChangedOnBoth: false, callerFilesChanged: [], carriedByPatchId: false,
+      ...IMPACT,
       evaluatedRefs: { head: HEAD, trunk: TRUNK, ...(exceptionExpiresAt === undefined ? {} : { exceptionExpiresAt }) },
     },
   }, budgetCurrent);
@@ -105,6 +114,73 @@ test('an unsafe trunk is replaced by its commit and the text never shows the wor
     assert.deepEqual(recovery.budgetRecovery, { cwd: CWD, verify: verifyArgs(TRUNK), check: [...TASK, '--trunk', TRUNK] });
     assert.equal(recovery.next.includes(CWD), false);
     assert.doesNotMatch(recovery.next, /[$;\n]|--merge|fresh|record-review/u);
+  }
+});
+
+const HOME = '/tmp/other home/it\'s $(id); --merge "x"';
+const HOME_ADVICE = ', adding --home with this run\'s absolute home directory to both commands';
+
+test('an explicit home is replayed by both recovery commands and stays out of the text', () => {
+  for (const target of [PR, TASK]) {
+    const verify = verifyArgs('main');
+    const check = [...target, '--merge-commit', '--trunk', 'main'];
+    assert.deepEqual(landingBudgetRecovery(request(['merge-commit'], 'main', {}, HOME), { ...missing, target }), {
+      budgetRecovery: { cwd: CWD, verify: [...verify, '--home', HOME], check: [...check, '--home', HOME] },
+      next: `From the reviewed worktree, run svega ${verify.join(' ')}, then run svega ${check.join(' ')}${HOME_ADVICE}`,
+    });
+  }
+});
+
+test('a late budget refusal replays the explicit home in both recovery commands', async () => {
+  const budgetCurrent: LocalStateCheck = async () => false;
+  const result = await landAfterCi(budgetCurrent);
+  for (const target of [PR, TASK]) {
+    const recovery = landingBudgetRecovery(request([], undefined, {}, HOME), {
+      ...missing, budget: { kind: 'valid', budgetCurrent }, result, target,
+    });
+    assert.deepEqual(recovery?.budgetRecovery, {
+      cwd: CWD, verify: [...verifyArgs(TRUNK), '--home', HOME], check: [...target, '--home', HOME],
+    });
+    assert.equal(recovery?.next,
+      `From the reviewed worktree, run svega ${verifyArgs(TRUNK).join(' ')}, then run svega ${target.join(' ')}${HOME_ADVICE}`);
+  }
+});
+
+test('an explicit home shows the late budget problem once beside the only recovery', async () => {
+  const budgetCurrent: LocalStateCheck = async () => false;
+  const result = await landAfterCi(budgetCurrent);
+  assert.ok(result.status === 'blocked');
+  assert.ok(result.reason.startsWith(`${POST_CI_PROBLEM} From the reviewed worktree, run svega `));
+  const home = request([], undefined, {}, HOME);
+  for (const target of [PR, TASK]) {
+    const recovery = landingBudgetRecovery(home, {
+      ...missing, budget: { kind: 'valid', budgetCurrent }, result, target,
+    });
+    const shown = landingResultForDisplay(home, result, recovery);
+    assert.deepEqual(shown, { status: 'blocked', blocker: 'test-budget-receipt', reason: POST_CI_PROBLEM });
+    assert.equal(formatLandingReportText(IMPACT, shown), `Trunk impact: merge\nLanding blocked. ${POST_CI_PROBLEM}`);
+  }
+});
+
+test('a result is untouched without a home, a recovery or a late budget blocker', async () => {
+  const budgetCurrent: LocalStateCheck = async () => false;
+  const late = await landAfterCi(budgetCurrent);
+  const home = request([], undefined, {}, HOME);
+  const input: RecoveryInput = { ...missing, budget: { kind: 'valid', budgetCurrent }, result: late };
+  const recovery = landingBudgetRecovery(home, input);
+  assert.ok(recovery !== undefined);
+  const bare = landingBudgetRecovery(request(), input);
+  assert.ok(bare !== undefined);
+  assert.equal(landingResultForDisplay(request(), late, bare), late);
+  assert.equal(landingResultForDisplay(home, late, undefined), late);
+  const unaffected: readonly Parameters<typeof landingResultForDisplay>[1][] = [
+    { status: 'blocked', reason: 'Required CI failed.' },
+    { status: 'verified', reason: 'Review holds.' },
+    { status: 'unconfirmed', reason: 'GitHub did not confirm the merge.' },
+    { status: 'queued', reason: 'Queued.', baseRefName: 'main', headRefOid: HEAD },
+  ];
+  for (const result of unaffected) {
+    assert.equal(landingResultForDisplay(home, result, recovery), result, result.status);
   }
 });
 
