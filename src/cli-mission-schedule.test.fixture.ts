@@ -38,7 +38,7 @@ function ensureSharedScheduleShims(): string {
   return dir;
 }
 
-export async function setup(t: TestContext) {
+export async function setup(t: TestContext, { allTestsSkipped = false }: { readonly allTestsSkipped?: boolean } = {}) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-mission-schedule-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
@@ -153,12 +153,13 @@ export async function setup(t: TestContext) {
     }
     if (spec.command === proof) {
       const ok = statSync(join(spec.cwd, '.git'), { throwIfNoEntry: false })?.isFile() === true;
+      const skipped = ok && allTestsSkipped;
       return {
         exitCode: ok ? 0 : 1,
         stdout: `${[
           'TAP version 13',
           '# Subtest: Built-in test ran',
-          `${ok ? 'ok' : 'not ok'} 1 - Built-in test ran`,
+          `${ok ? 'ok' : 'not ok'} 1 - Built-in test ran${skipped ? ' # SKIP' : ''}`,
           '  ---',
           '  duration_ms: 0.1',
           "  type: 'test'",
@@ -167,10 +168,10 @@ export async function setup(t: TestContext) {
           '1..1',
           '# tests 1',
           '# suites 0',
-          `# pass ${ok ? 1 : 0}`,
+          `# pass ${ok && !skipped ? 1 : 0}`,
           `# fail ${ok ? 0 : 1}`,
           '# cancelled 0',
-          '# skipped 0',
+          `# skipped ${skipped ? 1 : 0}`,
           '# todo 0',
           '# duration_ms 1.0',
         ].join('\n')}\n`,
