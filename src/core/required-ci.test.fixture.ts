@@ -66,3 +66,31 @@ export function requiredCiFixture(args: readonly string[], input: RequiredCiFixt
     },
   }];
 }
+
+export interface RepositoryQueueFixtureInput {
+  readonly repo: string;
+  readonly branch: string;
+  readonly trunk: string;
+  readonly host?: string;
+}
+
+export function repositoryQueueFixture(args: readonly string[], input: RepositoryQueueFixtureInput): unknown {
+  const [owner, repository, extra] = input.repo.split('/');
+  if (!owner || !repository || extra !== undefined) return undefined;
+  const { host } = input;
+  if (host !== undefined && (host === '' || host.startsWith('-') || /[\p{Cc}\s]/u.test(host))) return undefined;
+
+  const query = 'query($owner:String!,$name:String!,$branch:String!,$qualified:String!)' +
+    '{repository(owner:$owner,name:$name){nameWithOwner ref(qualifiedName:$qualified){name target{oid}} mergeQueue(branch:$branch){id}}}';
+  const expected = [
+    'api', 'graphql', '-f', `query=${query}`, '-f', `owner=${owner}`, '-f', `name=${repository}`,
+    '-f', `branch=${input.branch}`, '-f', `qualified=refs/heads/${input.branch}`,
+    ...(host === undefined ? [] : ['--hostname', host]),
+  ];
+  if (args.length !== expected.length || expected.some((argument, index) => args[index] !== argument)) return undefined;
+  return { data: { repository: {
+    nameWithOwner: input.repo,
+    ref: { name: input.branch, target: { oid: input.trunk } },
+    mergeQueue: null,
+  } } };
+}

@@ -13,7 +13,7 @@ import { candidateVerdict } from './core/candidate-verdict.js';
 import type { EvaluatedTrunkImpact, LandingExecutor } from './core/landing.js';
 import { isLandingPrView, isLandingRepoView } from './core/landing-view.test.fixture.js';
 import type { RequiredCheckList } from './core/required-ci.js';
-import { requiredCiFixture } from './core/required-ci.test.fixture.js';
+import { repositoryQueueFixture, requiredCiFixture } from './core/required-ci.test.fixture.js';
 import type { LandingRiskVerdict } from './core/risk-policy.js';
 import { computeConfigHash } from './core/trust.js';
 import type { VerdictRecord } from './types.js';
@@ -63,6 +63,8 @@ function fakeGitHub(trunk = TRUNK) {
     calls.push([...args]);
     const requiredCi = requiredCiFixture(args, { repo: APP, branch: 'main', head: HEAD, trunk });
     if (requiredCi !== undefined) return { stdout: JSON.stringify(requiredCi) };
+    const repositoryQueue = repositoryQueueFixture(args, { repo: APP, branch: 'main', trunk });
+    if (repositoryQueue !== undefined) return { stdout: JSON.stringify(repositoryQueue) };
     if (isLandingRepoView(args)) {
       return { stdout: JSON.stringify({
         defaultBranchRef: { name: 'main', target: { oid: trunk } },
