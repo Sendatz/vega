@@ -23,6 +23,22 @@ export function virtualClock(t: TestContext) {
   let now = 0;
   t.mock.method(performance, 'now', () => now);
   t.mock.timers.enable({ apis: ['setTimeout'] });
+  const schedule = globalThis.setTimeout;
+  const cancel = globalThis.clearTimeout;
+  const pending = new Set<NodeJS.Timeout>();
+  t.mock.method(globalThis, 'setTimeout', (run: () => void, ms: number) => {
+    const token: NodeJS.Timeout = schedule(() => {
+      pending.delete(token);
+      run();
+    }, ms);
+    pending.add(token);
+    return token;
+  });
+  t.mock.method(globalThis, 'clearTimeout', (token?: NodeJS.Timeout) => {
+    if (token !== undefined) pending.delete(token);
+    cancel(token);
+  });
+  t.after(() => { assert.equal(pending.size, 0, 'step timers left unreleased'); });
   return {
     pass: (ms: number): void => { now += ms; },
     advance: (ms: number): void => {
