@@ -3,7 +3,7 @@ import { basename } from 'node:path/win32';
 import type { ReproProof, TestExecutionEvidence } from '../types.js';
 import { nodeReproMode } from '../core/repro-node-mode.js';
 import { readReproBaseline } from './repro-baseline-report.js';
-import { hasNodeTestEvidence, isNpmRepro, npmReportText, npmReproTargets } from './repro-npm-match.js';
+import { hasNodeTestEvidence, isNpmRepro, npmReportText, npmReproTargets, withoutNpmBanner } from './repro-npm-match.js';
 import { nodeReproSpecTargets } from './repro-spec-targets.js';
 import { nodeReproTapTargets } from './repro-tap-targets.js';
 import { workspaceFiles } from './report-files.js';
@@ -20,6 +20,10 @@ interface NodeReproMatchInput {
 
 type ReadTargets = typeof nodeReproSpecTargets;
 type Report = { readonly format: 'tap' | 'node-spec'; readonly status: 'success' | 'failure'; readonly names: readonly string[] };
+// npm also accepts these spellings and abbreviations of install-test.
+const INSTALL_TEST = /^(?:it|install(?:-t|T)(?:e(?:st?)?)?)$/;
+// npm install-test prints this before the script banner when nothing had to be installed.
+const UP_TO_DATE = /^(\r?\n)up to date in \d+m?s\1(?=\1> )/;
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 function digest(bytes: Uint8Array): string {
@@ -115,11 +119,16 @@ export async function matchesNodeRepro(input: NodeReproMatchInput): Promise<bool
   return baseline !== undefined && passesRecordedFailures(input, baseline, (stdout) => stdout, directTargets);
 }
 
+export function npmStdoutReport(command: readonly string[], stdout: string): string {
+  const script = INSTALL_TEST.test(command[1] ?? '') ? stdout.replace(UP_TO_DATE, '') : stdout;
+  return npmReportText(withoutNpmBanner(script) === script ? stdout : script);
+}
+
 export async function matchRecordedFailure(input: NodeReproMatchInput): Promise<RecordedFailureMatch | undefined> {
   if (isNodeTestRepro(input.recorded.command)) return matchesNodeRepro(input);
   if (!isNpmRepro(input.recorded.command)) return undefined;
   const baseline = await readReproBaseline(input.artifactsDir, input.attempt, input.recorded);
   if (baseline === undefined) return false;
   if (!hasNodeTestEvidence(baseline.stdout) && !hasNodeTestEvidence(baseline.stderr)) return 'not-node';
-  return passesRecordedFailures(input, baseline, npmReportText, npmReproTargets);
+  return passesRecordedFailures(input, baseline, (stdout) => npmStdoutReport(input.recorded.command, stdout), npmReproTargets);
 }

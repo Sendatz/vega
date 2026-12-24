@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 import type { ReproProof } from '../types.js';
-import { matchRecordedFailure } from './repro-node-match.js';
-import { npmReportText, npmReproTargets } from './repro-npm-match.js';
+import { matchRecordedFailure, npmStdoutReport } from './repro-node-match.js';
+import { npmReproTargets } from './repro-npm-match.js';
 import { banner, bug, jest, posttest, stable, suite, treeSpec, treeTap, type Entry } from './repro-npm.test.fixture.js';
 import { classifyTestExecution } from './test-evidence.js';
 import { writeReproArtifacts, type ReproCommandOutput } from './work.js';
@@ -39,6 +39,7 @@ function spec(points: Points): string {
   return Object.keys(points).map(row).join('') + counts(points, 'ℹ') + (failing.length === 0 ? '' : `\n✖ failing tests:\n\n${blocks.join('\n')}`);
 }
 
+const upToDate = '\nup to date in 130ms\n';
 let attempt = 0;
 
 async function match(
@@ -76,7 +77,7 @@ test('npm repros pass only when every recorded Node failure passes', async () =>
   const crlf = (text: string) => text.replaceAll('\n', '\r\n');
   const runs: readonly (readonly [readonly string[], (text: string) => string])[] = [
     [['npm', 'test'], (text) => banner + text], [['npm', 'start'], (text) => text],
-    [['npm', 'runScript', 'repro'], (text) => crlf(banner + text)], [['npm', 'install-test'], (text) => crlf(banner) + text],
+    [['npm', 'runScript', 'repro'], (text) => crlf(banner + text)], [['npm', 'install-test'], (text) => crlf(upToDate + banner) + text],
   ];
   for (const report of [tap, spec]) {
     for (const [command, wrap] of runs) {
@@ -103,8 +104,8 @@ test('a Node baseline stays checked when the candidate report is absent, altered
   ]) assert.equal(await match(before, after, change), false);
 });
 
-function targets(stdout: string, exitCode: number): readonly string[] {
-  const text = npmReportText(stdout);
+function targets(stdout: string, exitCode: number, command: readonly string[] = ['npm', 'test']): readonly string[] {
+  const text = npmStdoutReport(command, stdout);
   return npmReproTargets(text, classifyTestExecution({ exitCode, stdout: text, stderr: '' }), () => false) ?? [];
 }
 
@@ -168,4 +169,24 @@ test('non-Node npm scripts are reported as not Node and other commands keep thei
   assert.equal(await match({ stdout: tap(red) }, { stdout: tap(green) }, direct), true);
   assert.equal(await match({ stdout: banner + tap(red) }, { stdout: banner + tap(green) }, direct), false);
   assert.equal(await match({ stdout: tap(red) }, { stdout: '' }, { command: ['pnpm', 'test'] }), undefined);
+});
+
+test('only npm install-test repros may print one install summary before the script banner', () => {
+  const crlf = (text: string) => text.replaceAll('\n', '\r\n');
+  const listed = (stdout: string, command: readonly string[]) => targets(stdout, 1, command).length;
+  const report = tap(red);
+  for (const verb of ['it', 'install-test', 'installTest', 'install-t']) {
+    for (const stdout of [upToDate + banner + report, crlf(upToDate + banner + report), upToDate.replace('130ms', '2s') + banner + report, banner + report]) {
+      assert.equal(listed(stdout, ['npm', verb]), 2);
+    }
+  }
+  for (const stdout of [upToDate + report, upToDate + upToDate + banner + report, upToDate + banner + banner + report, banner + upToDate + report,
+    `noise${upToDate}${banner}${report}`, `${upToDate}noise\n${banner}${report}`, upToDate + banner + upToDate + report, crlf(upToDate) + banner + report,
+    ...['130', '1.5s', '130ms ok', '130ms\nok 1 - bug'].map((time) => upToDate.replace('130ms', time) + banner + report),
+    '\nadded 1 package in 130ms\n' + banner + report]) {
+    assert.equal(listed(stdout, ['npm', 'it']), 0);
+  }
+  for (const command of [['npm', 'test'], ['npm', 'run', 'it'], ['npm', 'install'], ['npm', 'cit']]) {
+    assert.equal(listed(upToDate + banner + report, command), 0);
+  }
 });
