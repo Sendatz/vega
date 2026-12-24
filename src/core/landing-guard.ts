@@ -1,8 +1,11 @@
+import { readdir, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import type {
   GuardVerdict, LandingAction, ResolvedPolicySet, VerdictAuthPolicy, VerdictRecord, WorkItem,
 } from '../types.js';
 import {
-  execGit, tryCheckGitRefFormat, tryIsLooseCommitAncestor, tryResolveLooseCommit, tryResolveSymbolicRef,
+  execGit, resolveLocalGitDirs, tryCheckGitRefFormat, tryIsLooseCommitAncestor, tryResolveLooseCommit,
+  tryResolveSymbolicRef,
 } from './git.js';
 import type { LandingIntent, PullRequestSelector, PushTarget } from './guard-engine.js';
 import { evaluateTrunkImpact } from './landing.js';
@@ -103,22 +106,39 @@ async function readRemoteHead(
   return readUnknown().then((out) => out.trim(), () => '');
 }
 
+async function readExactLooseRef(repoRoot: string, ref: string): Promise<string | null | undefined> {
+  const dirs = await resolveLocalGitDirs(repoRoot);
+  if (dirs === undefined) return undefined;
+  let path = dirs.commonDir;
+  for (const name of ref.split('/')) {
+    if (!(await readdir(path)).includes(name)) {
+      const store = await readdir(dirs.commonDir);
+      const looseOnly = store.includes('refs') && !store.includes('packed-refs') && !store.includes('reftable');
+      return looseOnly ? null : undefined;
+    }
+    path = join(path, name);
+  }
+  return (await readFile(path, 'utf8')).replace(/\r?\n$/, '');
+}
+
 async function inspectExactRef(
   repoRoot: string,
   ref: string,
   readGit: GitReader,
-): Promise<'missing' | 'symbolic' | 'commit'> {
-  const link = await tryResolveSymbolicRef(repoRoot, ref);
-  if (typeof link === 'string') return 'symbolic';
-  const commit = link === null ? await tryResolveLooseCommit(repoRoot, ref) : undefined;
-  if (commit !== undefined) return commit === null ? 'missing' : 'commit';
+): Promise<'missing' | 'other' | 'commit'> {
+  const loose = await readExactLooseRef(repoRoot, ref).catch(() => undefined);
+  if (loose === null) return 'missing';
+  if (loose !== undefined) {
+    if (loose.startsWith('ref: ')) return 'other';
+    const commit = await tryResolveLooseCommit(repoRoot, loose);
+    if (commit !== undefined) return commit === loose ? 'commit' : 'other';
+  }
   const listing = await readGit([
-    'for-each-ref', '--format=%(refname)\t%(symref)\t%(objecttype)\t%(*objecttype)', '--', ref,
+    'for-each-ref', '--format=%(refname)\t%(symref)\t%(objecttype)', '--', ref,
   ]);
   const fields = listing.split('\n').map((line) => line.split('\t')).find(([name]) => name === ref);
   if (fields === undefined) return 'missing';
-  if (fields[1] !== '') return 'symbolic';
-  return fields.includes('commit', 2) ? 'commit' : 'missing';
+  return fields[1] === '' && fields[2] === 'commit' ? 'commit' : 'other';
 }
 
 export async function resolveTaskBaseBranch(
