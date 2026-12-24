@@ -6,8 +6,8 @@ import { execGit, tryFindUniqueLooseMergeBase, tryReadLooseCommitTree } from './
 import { checkDiffTestDelta, type DiffFile } from './review-proof.js';
 import { evaluateLandingRisk, type LandingRiskVerdict } from './risk-policy.js';
 import { rollupRequiredCiRead } from './ci-rollup.js';
-import { classifyRequiredCi, type RequiredCheckList } from './required-ci.js';
-import { parseRepository, readTargetLandingPolicy } from './pr-required-ci.js';
+import { classifyRequiredCi, type RequiredCheckList, type RequiredCiVerdict } from './required-ci.js';
+import { parseRepository, readTargetLandingPolicy, type ReadTargetRequiredCiInput } from './pr-required-ci.js';
 import { ambientEnv, withoutReceiptSigningKeys } from './signing-env.js';
 import {
   changedPaths, checkVerdictValidity, computeDeltaFingerprint, hasMatchingCountersign, isGateConfigPath, readRevisionFile, resolveCommit,
@@ -215,11 +215,15 @@ export type CandidateConfirmation = (target: {
   readonly mergeQueue: boolean;
 }) => Promise<boolean>;
 
+export type LocalStateCheck = () => Promise<boolean>;
+
 type LandingConfirmation =
   | { readonly kind: 'manual' }
-  | { readonly kind: 'reviewed'; readonly confirm: CandidateConfirmation };
+  | { readonly kind: 'reviewed'; readonly confirm: CandidateConfirmation; readonly localStateUnchanged: LocalStateCheck };
 
 const reviewedConfirmationBlockedReason = 'Reviewed landing requires explicit confirmation of the pinned merge target.';
+const localStateBlockedReason = 'Automation holds changed or could not be read, or the reviewed candidate no longer matches its confirmation. '
+  + 'Check active holds and the review, then try landing again.';
 
 export const mergeCommitBlockedReason = '--merge-commit requires an attended full merge. '
   + 'Remove --auto-merge, --merge-queue, --risk-auto, --stacked and --mode stack.';
@@ -312,13 +316,39 @@ async function readRepositoryQueue(repoRoot: string, executor: LandingExecutor, 
   return isGitHubObject(mergeQueue) && typeof mergeQueue.id === 'string' && mergeQueue.id.trim() !== '' ? 'required' : 'unknown';
 }
 
+function requiredCiBlock(ci: RequiredCiVerdict, headSha: string): string | undefined {
+  if (ci.status === 'passed' || ci.status === 'none-required') return undefined;
+  return `Required CI for ${headSha} is ${ci.status}. Read CI again before landing.`;
+}
+
+function suppliedCiBlock(requiredChecks: RequiredCheckList | undefined, rollup: unknown, headSha: string): string | undefined {
+  if (requiredChecks === undefined) return undefined;
+  return requiredCiBlock(classifyRequiredCi(requiredChecks, rollupRequiredCiRead(rollup, headSha), headSha), headSha);
+}
+
+async function confirmedTargetBlock(target: ReadTargetRequiredCiInput, pr: string, prFields: string,
+  requiredChecks: RequiredCheckList | undefined): Promise<string | undefined> {
+  const { repoRoot, executor, branch, headSha } = target;
+  const { ci } = await readTargetLandingPolicy(target);
+  const liveBlock = requiredCiBlock(ci, headSha);
+  if (liveBlock !== undefined) return 'reason' in ci ? `${liveBlock} ${ci.reason}` : liveBlock;
+  const current = await githubJson(repoRoot, executor, ['pr', 'view', pr, '--json', prFields]).catch(() => undefined);
+  if (current === undefined) return `PR #${pr} could not be read after confirmation. Try landing again.`;
+  const { state, mergedAt, baseRefName, headRefOid, statusCheckRollup } = current;
+  if (state !== 'OPEN' || (mergedAt !== undefined && mergedAt !== null) || baseRefName !== branch || headRefOid !== headSha) {
+    return `PR #${pr} changed during confirmation. Evaluate trunk impact again.`;
+  }
+  return suppliedCiBlock(requiredChecks, statusCheckRollup, headSha);
+}
+
 export async function executeSafeLanding(input: SafeLandingInput): Promise<SafeLandingResult> {
   return executeLanding(input, { kind: 'manual' });
 }
 
-export async function executeReviewedLanding(input: SafeLandingInput, confirm: CandidateConfirmation): Promise<SafeLandingResult> {
+export async function executeReviewedLanding(input: SafeLandingInput, confirm: CandidateConfirmation,
+  localStateUnchanged: LocalStateCheck = async () => true): Promise<SafeLandingResult> {
   if (typeof confirm !== 'function') return { status: 'blocked', reason: reviewedConfirmationBlockedReason };
-  return executeLanding(input, { kind: 'reviewed', confirm });
+  return executeLanding(input, { kind: 'reviewed', confirm, localStateUnchanged });
 }
 
 async function executeLanding({
@@ -405,18 +435,12 @@ async function executeLanding({
     if (before.mergedAt !== undefined && before.mergedAt !== null) {
       return { status: 'blocked', reason: `PR #${pr} must be open for landing.` };
     }
-    if (requiredChecks !== undefined) {
-      const ci = classifyRequiredCi(requiredChecks, rollupRequiredCiRead(before.statusCheckRollup, evaluatedHead), evaluatedHead);
-      if (ci.status !== 'passed' && ci.status !== 'none-required') {
-        return { status: 'blocked', reason: `Required CI for ${evaluatedHead} is ${ci.status}. Read CI again before landing.` };
-      }
-    }
-    const { ci: liveCi, queue } = await readTargetLandingPolicy({
-      repoRoot, nameWithOwner, url, branch: trunk, headSha: evaluatedHead, trunkSha: evaluatedTrunk, executor,
-    });
-    if (liveCi.status !== 'passed' && liveCi.status !== 'none-required') {
-      return { status: 'blocked', reason: `Required CI for ${evaluatedHead} is ${liveCi.status}. Read CI again before landing.` };
-    }
+    const suppliedBlock = suppliedCiBlock(requiredChecks, before.statusCheckRollup, evaluatedHead);
+    if (suppliedBlock !== undefined) return { status: 'blocked', reason: suppliedBlock };
+    const target = { repoRoot, nameWithOwner, url, branch: trunk, headSha: evaluatedHead, trunkSha: evaluatedTrunk, executor };
+    const { ci: liveCi, queue } = await readTargetLandingPolicy(target);
+    const liveBlock = requiredCiBlock(liveCi, evaluatedHead);
+    if (liveBlock !== undefined) return { status: 'blocked', reason: liveBlock };
     if (exceptionExpiresAt !== undefined || mergeCommit) {
       const confirmedQueue = queue !== 'absent' ? queue : await readRepositoryQueue(repoRoot, executor, {
         nameWithOwner, url, branch: trunk, trunkSha: evaluatedTrunk,
@@ -440,6 +464,10 @@ async function executeLanding({
         return { status: 'blocked', reason: reviewedConfirmationBlockedReason };
       }
       if (approved !== true) return { status: 'blocked', reason: reviewedConfirmationBlockedReason };
+      const changed = await confirmedTargetBlock(target, pr, preflightFields, requiredChecks);
+      if (changed !== undefined) return { status: 'blocked', reason: changed };
+      const unchanged = await approval.localStateUnchanged().catch(() => false);
+      if (unchanged !== true) return { status: 'blocked', reason: localStateBlockedReason };
     }
     if (exceptionExpiresAt !== undefined && !isUnexpired(exceptionExpiresAt)) {
       return { status: 'blocked', reason: expiredExceptionReason };

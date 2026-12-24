@@ -189,7 +189,8 @@ export async function runCliLanding(input: CliLandingInput): Promise<CliLandingO
 
   let result: SafeLandingResult;
   try {
-    result = await executeReviewedLanding(reviewedInput, observedConfirm);
+    result = await executeReviewedLanding(reviewedInput, observedConfirm,
+      () => observedConfirm({ prNumber, headSha: pins.head, trunkSha: pins.trunk, mergeQueue }));
   } catch {
     return blockedOutcome(stableImpact, confirmationReason, true);
   }
