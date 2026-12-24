@@ -4,6 +4,15 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 
 ## [Unreleased]
 
+### Added
+
+- Attended `svega task merge <id> --merge-commit` (preview with `svega task check-merge <id> --merge-commit`) creates a merge commit. Use it when the reviewed commit SHA must stay in target branch history, such as for a model `syncedCommitSha` anchor. Squash remains the default. It is refused with `--auto-merge`, `--merge-queue`, `--risk-auto`, `--stacked` or `--mode stack`, and `task merge` stops if a merge queue is required or cannot be ruled out (#888).
+
+### Changed
+
+- **Migration:** in `svega agents economics --json`, `economics[].totalCostUsd` and `economics[].averageCostUsd` can now be `null`, so handle that before doing arithmetic. The total is `null` unless every run is priced. The average covers priced runs and is `null` only when none are. A measured zero stays `0` (#893).
+- `svega test-ui` commands now time out after 30 minutes by default; set `verify.timeoutMs` (positive integer, milliseconds) to change it. A timeout is an error even if the command then exits `0` (#885). TypeScript checks run through an injected executor likewise fail when it reports `timedOut: true` with exit `0` (#886).
+
 ## [0.5.3] - 2026-12-24
 
 ### Added
