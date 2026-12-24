@@ -103,16 +103,19 @@ export function formatOrchestratorStatusText(statuses: readonly OrchestratorStat
 }
 
 export interface ExecutionRoute {
-  readonly recommendedMode: 'orchestrator-native' | 'harness-native';
+  readonly recommendedMode: 'orchestrator-native' | 'harness-native' | 'direct';
   readonly orchestrator: OrchestratorKind;
   readonly activeSession: boolean;
   readonly worktreeOwnership: 'external' | 'vega';
-  readonly shellCliDispatch: 'headless-only' | 'cross-agent-fallback';
+  readonly shellCliDispatch: 'headless-only' | 'cross-agent-fallback' | 'explicit-direct';
   readonly companionSkill?: { readonly name: string; readonly path: string };
   readonly spawn: string;
 }
 
 export function executionSpawn(route: Omit<ExecutionRoute, 'spawn'>, cacheRoot: string): string {
+  if (route.recommendedMode === 'direct') {
+    return 'Use the assigned task worktree for each item. Run the assigned harness with the exact assigned model as a noninteractive command, passing the task via stdin. Collect bounded results in one batch. Get a distinct independent review of each result. If the harness or model is unavailable, stop.';
+  }
   if (route.recommendedMode === 'orchestrator-native') {
     if (route.companionSkill !== undefined) {
       return `Read ${route.companionSkill.path}. Start one worker per item with the orchestrator's worker command. The orchestrator creates and owns each worktree. Do not start an agent CLI from a shell in this session.`;
@@ -122,10 +125,13 @@ export function executionSpawn(route: Omit<ExecutionRoute, 'spawn'>, cacheRoot: 
   return `Create one worktree per item: git worktree add -b <branch> "${cacheRoot}/worktrees/items/<id>" <base>. Start one subagent per item with this host's subagent tool and that path as its working directory. Without a subagent tool, build in that worktree yourself and report the item as unverified.`;
 }
 
+export type WorkerLaunch = 'auto' | 'direct' | 'orca';
+
 export interface ResolveExecutionRouteOptions {
   readonly orchestrators: readonly OrchestratorStatus[];
   readonly companions?: readonly SkillStatus[];
   readonly env?: NodeJS.ProcessEnv;
+  readonly workerLaunch?: WorkerLaunch;
 }
 
 function activeSessionOrchestrator(env: NodeJS.ProcessEnv): Exclude<OrchestratorKind, 'git-worktree'> | undefined {
@@ -136,15 +142,32 @@ function activeSessionOrchestrator(env: NodeJS.ProcessEnv): Exclude<Orchestrator
 }
 
 export function resolveExecutionRoute(options: ResolveExecutionRouteOptions): ExecutionRoute {
-  const { orchestrators, companions = [], env = process.env } = options;
+  const { orchestrators, companions = [], env = process.env, workerLaunch = 'auto' } = options;
+  if (!['auto', 'direct', 'orca'].includes(workerLaunch)) {
+    throw new Error(`Invalid workerLaunch: expected 'auto', 'direct', or 'orca'`);
+  }
+  if (workerLaunch === 'direct') {
+    const direct: Omit<ExecutionRoute, 'spawn'> = {
+      recommendedMode: 'direct',
+      orchestrator: 'git-worktree',
+      activeSession: false,
+      worktreeOwnership: 'vega',
+      shellCliDispatch: 'explicit-direct',
+    };
+    return { ...direct, spawn: executionSpawn(direct, resolveCacheRoot(env)) };
+  }
   const active = activeSessionOrchestrator(env);
   const external = orchestrators.filter(
     (item): item is { readonly kind: Exclude<OrchestratorKind, 'git-worktree'>; readonly available: true; readonly path: string } =>
       item.kind !== 'git-worktree' && item.available,
   );
+  const candidates = workerLaunch === 'orca' ? external.filter((item) => item.kind === 'orca') : external;
   const selected = active !== undefined
     ? active
-    : external[0]?.kind;
+    : candidates[0]?.kind;
+  if (workerLaunch === 'orca' && selected !== 'orca') {
+    throw new Error("workerLaunch 'orca' requires an active Orca session or an available Orca installation");
+  }
   if (selected !== undefined) {
     const companion = selected === 'orca'
       ? companions.find((skill): skill is { readonly name: string; readonly installed: true; readonly path: string } =>
