@@ -58,7 +58,7 @@ export function functionShape(file: string, sourceFile: ts.SourceFile, node: ts.
   fn.parameters.forEach((parameter, index) => {
     if (ts.isIdentifier(parameter.name)) parameters.set(parameter.name.text, index);
   });
-  const hash = createHash('sha256').update(serializeShape(fn.body, parameters)).digest('hex').slice(0, 16);
+  const hash = createHash('sha256').update(serializeShape(fn.body, parameters)).digest('hex');
   const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile));
   return { file, name, line: line + 1, column: character + 1, hash };
 }

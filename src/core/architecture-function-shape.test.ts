@@ -57,7 +57,7 @@ test('named functions, methods, arrows and function expressions are shaped with 
     { source: `const invoice = function (items, rate) ${body};`, name: 'invoice', line: 1, column: 7 },
   ];
   const expected = only(`function invoice(items, rate) ${body}`).hash;
-  assert.match(expected, /^[0-9a-f]{16}$/);
+  assert.match(expected, /^[0-9a-f]{64}$/);
   for (const { source, ...location } of cases) {
     assert.deepEqual(only(source), { file: 'src/subject.ts', ...location, hash: expected }, source);
   }
@@ -176,7 +176,7 @@ test('positional parameter renames and formatting keep the hash of bigint litera
 
 function assertDistinct(left: string, right: string): void {
   const hashes = [literalHash(left), literalHash(right)] as const;
-  for (const hash of hashes) assert.match(hash, /^[0-9a-f]{16}$/);
+  for (const hash of hashes) assert.match(hash, /^[0-9a-f]{64}$/);
   assert.notEqual(hashes[0], hashes[1], `${left} ${right}`);
 }
 
@@ -201,7 +201,7 @@ test('a regular expression literal differs from a string literal with the same t
 test('positional parameter renames and formatting keep the hash of regular expression literals', () => {
   const changed = body.replace('tax + 5', String.raw`tax + /a\/b  c/gi`);
   const original = only(`function invoice(items, rate) ${changed}`).hash;
-  assert.match(original, /^[0-9a-f]{16}$/);
+  assert.match(original, /^[0-9a-f]{64}$/);
   const renamed = changed.replace(/\bitems\b/g, 'lines').replace(/\brate\b/g, 'percent');
   assert.equal(only(`function other(lines, percent) ${renamed}`).hash, original);
   const reformatted = changed
@@ -240,7 +240,7 @@ test('a changed template substitution changes the hash', () => {
 test('positional parameter renames and formatting keep the hash of interpolated templates', () => {
   const changed = body.replace('tax + 5', 'tax + `a ${rate}  b ${items.length} c`');
   const original = only(`function invoice(items, rate) ${changed}`).hash;
-  assert.match(original, /^[0-9a-f]{16}$/);
+  assert.match(original, /^[0-9a-f]{64}$/);
   const renamed = changed.replace(/\bitems\b/g, 'lines').replace(/\brate\b/g, 'percent');
   assert.equal(only(`function other(lines, percent) ${renamed}`).hash, original);
   const reformatted = changed

@@ -1,34 +1,59 @@
-import { execFile } from 'node:child_process';
+import { execFile, type ExecFileOptions } from 'node:child_process';
 import { globSync } from 'node:fs';
 import { lstat, readFile, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { resolveCommandLaunch } from '../core/agent-router.js';
+import { withoutReceiptSigningKeys } from '../core/signing-env.js';
 import type { GateFinding, RawCheckOutput, StaticCheckOptions } from '../types.js';
 
-type Executor = (command: string, args: readonly string[], cwd: string) => Promise<{
+type Executor = (command: string, args: readonly string[], cwd: string, timeoutMs?: number) => Promise<{
   readonly exitCode: number;
   readonly stdout: string;
   readonly stderr: string;
 }>;
 
+type ExecFileImpl = (file: string, args: readonly string[], options: ExecFileOptions & { readonly encoding: 'utf8' }) =>
+  Promise<{ readonly stdout: string; readonly stderr: string }>;
+
+export const DEFAULT_TERRAFORM_TIMEOUT_MS = 120_000;
+
 const exec = promisify(execFile);
-const execute: Executor = async (command, args, cwd) => {
-  const env = { ...process.env };
-  delete env.TF_CLI_ARGS;
-  delete env.TF_CLI_ARGS_fmt;
-  delete env.TF_CLI_ARGS_validate;
-  delete env.TF_LOG_PATH;
-  try {
-    return { exitCode: 0, ...await exec(command, args, { cwd, env, maxBuffer: 16 * 1024 * 1024 }) };
-  } catch (error) {
-    if (error instanceof Error && 'code' in error && typeof error.code === 'number'
-      && 'stdout' in error && typeof error.stdout === 'string'
-      && 'stderr' in error && typeof error.stderr === 'string') {
-      return { exitCode: error.code, stdout: error.stdout, stderr: error.stderr };
+
+function isTimeout(error: Error): boolean {
+  return ('killed' in error && error.killed === true) || ('code' in error && error.code === 'ETIMEDOUT')
+    || ('signal' in error && error.signal === 'SIGTERM');
+}
+
+export function createTerraformExecutor(
+  { execFileImpl = exec, env }: { readonly execFileImpl?: ExecFileImpl; readonly env?: NodeJS.ProcessEnv } = {},
+): Executor {
+  return async (command, args, cwd, timeoutMs = DEFAULT_TERRAFORM_TIMEOUT_MS) => {
+    const childEnv = withoutReceiptSigningKeys({ ...(env ?? process.env) });
+    delete childEnv.TF_CLI_ARGS;
+    delete childEnv.TF_CLI_ARGS_fmt;
+    delete childEnv.TF_CLI_ARGS_validate;
+    delete childEnv.TF_LOG_PATH;
+    const launch = resolveCommandLaunch(command, args, childEnv, cwd);
+    try {
+      const { stdout, stderr } = await execFileImpl(launch.command, launch.args, {
+        cwd, env: childEnv, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: timeoutMs, killSignal: 'SIGKILL',
+        ...(launch.windowsVerbatimArguments === true ? { windowsVerbatimArguments: true } : {}),
+      });
+      return { exitCode: 0, stdout, stderr };
+    } catch (error) {
+      if (error instanceof Error && isTimeout(error)) {
+        throw new Error(`terraform timed out after ${timeoutMs}ms`, { cause: error });
+      }
+      if (error instanceof Error && 'code' in error && typeof error.code === 'number'
+        && 'stdout' in error && typeof error.stdout === 'string'
+        && 'stderr' in error && typeof error.stderr === 'string') {
+        return { exitCode: error.code, stdout: error.stdout, stderr: error.stderr };
+      }
+      throw error;
     }
-    throw error;
-  }
-};
+  };
+}
 
 function relativeFile(cwd: string, file: string): string {
   return relative(cwd, resolve(cwd, file)).split(sep).join('/') || '.';
@@ -238,7 +263,7 @@ function parseValidation(stdout: string, cwd: string): GateFinding[] {
 
 export async function runTerraformStaticChecks(
   options: StaticCheckOptions,
-  { executor = execute }: { readonly executor?: Executor } = {},
+  { executor = createTerraformExecutor(), timeoutMs }: { readonly executor?: Executor; readonly timeoutMs?: number } = {},
 ): Promise<readonly RawCheckOutput[]> {
   const { profile } = options;
   const policy = await terraformPolicy(options);
@@ -252,7 +277,7 @@ export async function runTerraformStaticChecks(
     const command = ['terraform', ...args].join(' ');
     const cwd = profile.worktreeRoot;
     try {
-      const { exitCode, stdout, stderr } = await executor('terraform', args, cwd);
+      const { exitCode, stdout, stderr } = await executor('terraform', args, cwd, timeoutMs);
       let findings: GateFinding[] = [];
       let parseError: string | undefined;
       if (exitCode === 0 || exitCode === findingsExit) {
