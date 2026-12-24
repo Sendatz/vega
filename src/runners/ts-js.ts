@@ -890,6 +890,9 @@ export async function runTsJsTest(
     const resolved = await tsJsTestCommand(options, root);
     tool = resolved.tool;
     command = displayCommand(resolved.executable, resolved.args);
+    if (options.trustStatus === 'untrusted' || options.trustStatus === 'changed') {
+      throw new Error(`Repository-defined commands require approval. Run: ${options.trustFix ?? 'svega trust approve'}`);
+    }
     const scratch = await scratchDirectory(root, options.cacheRoot ?? resolveCacheRoot(), 'test-');
     try {
       const temporary = join(scratch, 'tmp');

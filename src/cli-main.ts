@@ -6780,8 +6780,9 @@ async function executeTestMode(args: Invocation, repo: Repository, mode: TestRun
       ...(impact === undefined ? {} : { impact }),
     };
   }
-  await assertOutsideWorktree(repo.root, cacheRoot);
-  return record(await runTsJsTest(options, settings.nativeEnvironment ?? args.env, settings.nativeLimits, args.io.workExecutor));
+  const trustStatus = repo.trust.status;
+  if (trustStatus !== 'untrusted' && trustStatus !== 'changed') await assertOutsideWorktree(repo.root, cacheRoot);
+  return record(await runTsJsTest({ ...options, trustStatus }, settings.nativeEnvironment ?? args.env, settings.nativeLimits, args.io.workExecutor));
 }
 
 async function runTests(args: Invocation): Promise<number> {
