@@ -1,4 +1,5 @@
-import { lstat, readFile, realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, realpath } from 'node:fs/promises';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import { readJsonIfExists } from '../core/cache.js';
 import {
@@ -98,6 +99,13 @@ function toCandidate(lens: ScoutLens, suggestion: ScoutSuggestion, context: Scou
   };
 }
 
+const maxSourceBytes = 1024 * 1024;
+const missingPathCodes: ReadonlySet<unknown> = new Set(['ENOENT', 'ENOTDIR', 'ELOOP']);
+
+function isMissingPath(error: unknown): boolean {
+  return error instanceof Error && 'code' in error && missingPathCodes.has(error.code);
+}
+
 async function localSourceFile(repoRoot: string, file: string): Promise<string | undefined> {
   const path = resolve(repoRoot, file);
   const inside = (target: string) => {
@@ -107,11 +115,32 @@ async function localSourceFile(repoRoot: string, file: string): Promise<string |
   if (!inside(path)) return undefined;
   try {
     const stat = await lstat(path);
-    if (!stat.isFile() || stat.size > 1024 * 1024) return undefined;
+    if (!stat.isFile() || stat.size > maxSourceBytes) return undefined;
     const real = await realpath(path);
     return inside(real) ? real : undefined;
   } catch (error) {
-    if (error instanceof Error && 'code' in error && (error.code === 'ENOENT' || error.code === 'ENOTDIR')) return undefined;
+    if (isMissingPath(error)) return undefined;
+    throw error;
+  }
+}
+
+async function readLocalSource(repoRoot: string, file: string): Promise<Buffer | undefined> {
+  const path = await localSourceFile(repoRoot, file);
+  if (path === undefined) return undefined;
+  try {
+    const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+    try {
+      const opened = await handle.stat({ bigint: true });
+      if (!opened.isFile() || opened.size > BigInt(maxSourceBytes)) return undefined;
+      const current = await lstat(path, { bigint: true });
+      if (current.dev !== opened.dev || current.ino !== opened.ino) return undefined;
+      if (await localSourceFile(repoRoot, file) !== path) return undefined;
+      return await handle.readFile();
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    if (isMissingPath(error)) return undefined;
     throw error;
   }
 }
@@ -169,10 +198,8 @@ async function findDebt(repoRoot: string): Promise<readonly ScoutSuggestion[]> {
   }
   const debt: ScoutSuggestion[] = [];
   for (const [file, count] of churn) {
-    const path = await localSourceFile(repoRoot, file);
-    if (path === undefined) continue;
-    const bytes = await readFile(path);
-    if (bytes.includes(0)) continue;
+    const bytes = await readLocalSource(repoRoot, file);
+    if (bytes === undefined || bytes.includes(0)) continue;
     const source = bytes.toString('utf8');
     const lines = source.split('\n').length;
     const decisions = [...source.matchAll(/\b(?:if|else|switch|case|catch|for|while)\b/g)].length;
