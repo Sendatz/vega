@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, type Stats } from 'node:fs';
+import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -3550,22 +3550,7 @@ async function addLinkedWorktree(
       writeFileSync(fullPath, file.bytes, { mode: file.mode === 0o100755 ? 0o755 : 0o644 });
     }
     const st = lstatSync(fullPath, { bigint: true });
-    const entryLen = (62 + file.pathBuf.length + 8) & ~7;
-    const entry = Buffer.alloc(entryLen);
-    entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
-    entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
-    entry.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, 8);
-    entry.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, 12);
-    entry.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, 16);
-    entry.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, 20);
-    entry.writeUInt32BE(file.mode, 24);
-    entry.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, 28);
-    entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
-    entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
-    file.oidBuf.copy(entry, 40);
-    entry.writeUInt16BE(Math.min(file.pathBuf.length, 0x0fff), 60);
-    file.pathBuf.copy(entry, 62);
-    entryBuffers.push(entry);
+    entryBuffers.push(encodeStattedIndexEntry(st, file.mode, file.oidBuf, file.pathBuf, 20));
   }
   const header = Buffer.alloc(12);
   header.write('DIRC', 0, 'latin1');
@@ -4096,8 +4081,6 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
   if (parentTreeSha !== undefined && rootTreeHex === parentTreeSha && options.allowEmpty !== true) return undefined;
   state.indexFiles.sort((a, b) => Buffer.compare(a.pathBuf, b.pathBuf));
   const entryBuffers: Buffer[] = [];
-  const flagsOffset = 40 + oidByteLen;
-  const nameOffset = 42 + oidByteLen;
   for (const file of state.indexFiles) {
     let st;
     try {
@@ -4105,22 +4088,7 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
     } catch {
       return undefined;
     }
-    const entryLen = (nameOffset + file.pathBuf.length + 8) & ~7;
-    const entry = Buffer.alloc(entryLen);
-    entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
-    entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
-    entry.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, 8);
-    entry.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, 12);
-    entry.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, 16);
-    entry.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, 20);
-    entry.writeUInt32BE(file.mode, 24);
-    entry.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, 28);
-    entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
-    entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
-    file.oidBuf.copy(entry, 40);
-    entry.writeUInt16BE(Math.min(file.pathBuf.length, 0x0fff), flagsOffset);
-    file.pathBuf.copy(entry, nameOffset);
-    entryBuffers.push(entry);
+    entryBuffers.push(encodeStattedIndexEntry(st, file.mode, file.oidBuf, file.pathBuf, oidByteLen));
   }
   const ts = Math.floor(Date.now() / 1000);
   const msg = options.message.endsWith('\n') ? options.message : `${options.message}\n`;
@@ -4702,6 +4670,32 @@ function parsePlainLocalCommitConfig(localCfg: string): {
   };
 }
 
+function encodeStattedIndexEntry(
+  st: BigIntStats,
+  mode: number,
+  oidBuf: Buffer,
+  pathBuf: Buffer,
+  oidByteLen: 20 | 32,
+): Buffer {
+  const flagsOffset = 40 + oidByteLen;
+  const nameOffset = 42 + oidByteLen;
+  const entry = Buffer.alloc((nameOffset + pathBuf.length + 8) & ~7);
+  entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
+  entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
+  entry.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, 8);
+  entry.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, 12);
+  entry.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, 16);
+  entry.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, 20);
+  entry.writeUInt32BE(mode, 24);
+  entry.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, 28);
+  entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
+  entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
+  oidBuf.copy(entry, 40);
+  entry.writeUInt16BE(Math.min(pathBuf.length, 0x0fff), flagsOffset);
+  pathBuf.copy(entry, nameOffset);
+  return entry;
+}
+
 function parseDircV2RawEntrySlices(source: Buffer): Map<string, Buffer> | undefined {
   if (source.length < 32 || source.subarray(0, 4).toString('latin1') !== 'DIRC') return undefined;
   if (source.readUInt32BE(4) !== 2) return undefined;
@@ -4781,22 +4775,7 @@ async function tryStageRegularFilesInProcess(
     payloads.push(blobPayload);
     const pathBuf = Buffer.from(relPath, 'utf8');
     const exec = isDiskExecutable(Number(st.mode), entryMap.get(relPath)?.readUInt32BE(24));
-    const entryLen = (62 + pathBuf.length + 8) & ~7;
-    const entry = Buffer.alloc(entryLen);
-    entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
-    entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
-    entry.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, 8);
-    entry.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, 12);
-    entry.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, 16);
-    entry.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, 20);
-    entry.writeUInt32BE(exec ? 0o100755 : 0o100644, 24);
-    entry.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, 28);
-    entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
-    entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
-    blobOid.copy(entry, 40);
-    entry.writeUInt16BE(Math.min(pathBuf.length, 0x0fff), 60);
-    pathBuf.copy(entry, 62);
-    entryMap.set(relPath, entry);
+    entryMap.set(relPath, encodeStattedIndexEntry(st, exec ? 0o100755 : 0o100644, blobOid, pathBuf, 20));
   }
   if (entryMap.size > 64) return false;
   const sorted = [...entryMap.entries()]
@@ -5610,22 +5589,7 @@ function tryStageAllSync(worktreeRoot: string, dirs: { readonly gitDir: string; 
     } catch {
       return false;
     }
-    const entryLen = (62 + file.pathBuf.length + 8) & ~7;
-    const entry = Buffer.alloc(entryLen);
-    entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
-    entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
-    entry.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, 8);
-    entry.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, 12);
-    entry.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, 16);
-    entry.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, 20);
-    entry.writeUInt32BE(file.mode, 24);
-    entry.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, 28);
-    entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
-    entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
-    file.oidBuf.copy(entry, 40);
-    entry.writeUInt16BE(Math.min(file.pathBuf.length, 0x0fff), 60);
-    file.pathBuf.copy(entry, 62);
-    entryBuffers.push(entry);
+    entryBuffers.push(encodeStattedIndexEntry(st, file.mode, file.oidBuf, file.pathBuf, 20));
   }
   try {
     for (const payload of state.payloads) {
@@ -5702,22 +5666,7 @@ function tryStageRegularFilesSync(
     payloads.push(blobPayload);
     const pathBuf = Buffer.from(relPath, 'utf8');
     const exec = isDiskExecutable(Number(st.mode), entryMap.get(relPath)?.readUInt32BE(24));
-    const entryLen = (62 + pathBuf.length + 8) & ~7;
-    const entry = Buffer.alloc(entryLen);
-    entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
-    entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
-    entry.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, 8);
-    entry.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, 12);
-    entry.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, 16);
-    entry.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, 20);
-    entry.writeUInt32BE(exec ? 0o100755 : 0o100644, 24);
-    entry.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, 28);
-    entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
-    entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
-    blobOid.copy(entry, 40);
-    entry.writeUInt16BE(Math.min(pathBuf.length, 0x0fff), 60);
-    pathBuf.copy(entry, 62);
-    entryMap.set(relPath, entry);
+    entryMap.set(relPath, encodeStattedIndexEntry(st, exec ? 0o100755 : 0o100644, blobOid, pathBuf, 20));
   }
   if (entryMap.size > 64) return false;
   const sorted = [...entryMap.entries()]
@@ -6151,22 +6100,7 @@ function tryFastCheckoutOrSwitchSync(
         writeFileSync(fullPath, file.bytes, { mode: file.exec ? 0o755 : 0o644 });
       }
       const st = lstatSync(fullPath, { bigint: true });
-      const entryLen = (62 + file.pathBuf.length + 8) & ~7;
-      const entry = Buffer.alloc(entryLen);
-      entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
-      entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
-      entry.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, 8);
-      entry.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, 12);
-      entry.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, 16);
-      entry.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, 20);
-      entry.writeUInt32BE(targetMode, 24);
-      entry.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, 28);
-      entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
-      entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
-      file.oidBuf.copy(entry, 40);
-      entry.writeUInt16BE(Math.min(file.pathBuf.length, 0x0fff), 60);
-      file.pathBuf.copy(entry, 62);
-      entryBuffers.push(entry);
+      entryBuffers.push(encodeStattedIndexEntry(st, targetMode, file.oidBuf, file.pathBuf, 20));
     }
     const header = Buffer.alloc(12);
     header.write('DIRC', 0, 'latin1');
@@ -6322,22 +6256,7 @@ function tryAddLinkedWorktreeSync(
         writeFileSync(fullPath, file.bytes, { mode: file.mode === 0o100755 ? 0o755 : 0o644 });
       }
       const st = lstatSync(fullPath, { bigint: true });
-      const entryLen = (62 + file.pathBuf.length + 8) & ~7;
-      const entry = Buffer.alloc(entryLen);
-      entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
-      entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
-      entry.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, 8);
-      entry.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, 12);
-      entry.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, 16);
-      entry.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, 20);
-      entry.writeUInt32BE(file.mode, 24);
-      entry.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, 28);
-      entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
-      entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
-      file.oidBuf.copy(entry, 40);
-      entry.writeUInt16BE(Math.min(file.pathBuf.length, 0x0fff), 60);
-      file.pathBuf.copy(entry, 62);
-      entryBuffers.push(entry);
+      entryBuffers.push(encodeStattedIndexEntry(st, file.mode, file.oidBuf, file.pathBuf, 20));
     }
     const header = Buffer.alloc(12);
     header.write('DIRC', 0, 'latin1');
@@ -7604,22 +7523,7 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
             writeFileSync(fullPath, file.bytes, { mode: file.exec ? 0o755 : 0o644 });
           }
           const st = lstatSync(fullPath, { bigint: true });
-          const entryLen = (62 + file.pathBuf.length + 8) & ~7;
-          const entry = Buffer.alloc(entryLen);
-          entry.writeUInt32BE(Number(st.ctimeNs / 1_000_000_000n) >>> 0, 0);
-          entry.writeUInt32BE(Number(st.ctimeNs % 1_000_000_000n) >>> 0, 4);
-          entry.writeUInt32BE(Number(st.mtimeNs / 1_000_000_000n) >>> 0, 8);
-          entry.writeUInt32BE(Number(st.mtimeNs % 1_000_000_000n) >>> 0, 12);
-          entry.writeUInt32BE(Number(st.dev & 0xffffffffn) >>> 0, 16);
-          entry.writeUInt32BE(Number(st.ino & 0xffffffffn) >>> 0, 20);
-          entry.writeUInt32BE(targetMode, 24);
-          entry.writeUInt32BE(Number(st.uid & 0xffffffffn) >>> 0, 28);
-          entry.writeUInt32BE(Number(st.gid & 0xffffffffn) >>> 0, 32);
-          entry.writeUInt32BE(Number(st.size & 0xffffffffn) >>> 0, 36);
-          file.oidBuf.copy(entry, 40);
-          entry.writeUInt16BE(Math.min(file.pathBuf.length, 0x0fff), 60);
-          file.pathBuf.copy(entry, 62);
-          entryBuffers.push(entry);
+          entryBuffers.push(encodeStattedIndexEntry(st, targetMode, file.oidBuf, file.pathBuf, 20));
         }
         const header = Buffer.alloc(12);
         header.write('DIRC', 0, 'latin1');
