@@ -1,4 +1,4 @@
-import type { PostMergeCheckRun } from './core/post-merge-watch.js';
+import type { PostMergeCheckRun, PostMergeWatchVerdict } from './core/post-merge-watch.js';
 import { readAllocationEvidence, type Gh } from './post-merge-allocation.js';
 
 export type { Gh } from './post-merge-allocation.js';
@@ -159,4 +159,33 @@ export async function readCheckRuns(
   } catch (error) {
     return { checks: [], problems: [`Could not read the check runs: ${errorText(error)}`] };
   }
+}
+
+async function readMainline(gh: Gh, prNumber: number, sha: string): Promise<'only-parent' | 'first-parent' | undefined> {
+  const repo: unknown = JSON.parse(await gh('repo', 'view', '--json', 'nameWithOwner'));
+  if (!isRecord(repo) || typeof repo.nameWithOwner !== 'string' || !REPOSITORY.test(repo.nameWithOwner)) return undefined;
+  const commit: unknown = JSON.parse(await gh(
+    'api', `repos/${repo.nameWithOwner}/commits/${sha}`, '--jq', '{sha,parents:[.parents[].sha]}',
+  ));
+  if (!isRecord(commit) || commitSha(commit.sha) !== sha || !Array.isArray(commit.parents)) return undefined;
+  const parents = commit.parents.map((parent: unknown) => commitSha(parent));
+  if (parents.some((parent) => parent?.length !== sha.length) || new Set([sha, ...parents]).size !== parents.length + 1) return undefined;
+  if (parents.length === 1) return 'only-parent';
+  if (parents.length !== 2) return undefined;
+  const pr: unknown = JSON.parse(await gh('pr', 'view', String(prNumber), '--json', 'headRefOid'));
+  return isRecord(pr) && commitSha(pr.headRefOid) === parents[1] ? 'first-parent' : undefined;
+}
+
+export async function verifyRevertCommand(
+  gh: Gh, prNumber: number, mergeCommitSha: string, verdict: PostMergeWatchVerdict,
+): Promise<PostMergeWatchVerdict> {
+  const { revertCommand, ...advice } = verdict;
+  if (revertCommand === undefined) return verdict;
+  const mainline = await readMainline(gh, prNumber, mergeCommitSha).catch(() => undefined);
+  if (mainline === 'only-parent') return verdict;
+  if (mainline === 'first-parent') return { ...verdict, revertCommand: ['git', 'revert', '--no-edit', '-m', '1', mergeCommitSha] };
+  return {
+    ...advice,
+    summary: `${verdict.summary}; revert command withheld: the merge commit's parents could not be verified, review it manually`,
+  };
 }
