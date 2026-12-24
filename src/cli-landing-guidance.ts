@@ -100,6 +100,14 @@ export function landingBudgetRecovery(request: LandingRequest, {
   };
 }
 
+export function landingResultForDisplay(
+  request: LandingRequest, result: SafeLandingResult, recovery: BudgetRecovery | undefined,
+): SafeLandingResult {
+  if (request.homeOverride === undefined || recovery === undefined) return result;
+  if (result.status !== 'blocked' || result.blocker !== 'test-budget-receipt') return result;
+  return { ...result, reason: 'The candidate test-budget receipt is no longer valid or could not be read after required CI.' };
+}
+
 export function landingRecovery(request: LandingRequest, { prNumber, target, trunkSha, mode, risk }: LandingRecoveryInput): string {
   const check = landingCheckCommand(request, target, trunkSha);
   if (mode === 'stack') return `Merge the parent PR and check again in full mode with: ${check}`;

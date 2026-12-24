@@ -58,8 +58,8 @@ import type { PullRequestSelector } from './core/guard-engine.js';
 import { runCliLanding, type CliLandingInput } from './cli-landing-admission.js';
 import { assessLandingBudget, type LandingBudget } from './cli-landing-budget.js';
 import {
-  isCommandSafeRef, landingBudgetRecovery, landingCheckCommand, landingMergeCommand, landingRecovery, stackedPreviewAdvice,
-  unresolvedCheckCommand,
+  isCommandSafeRef, landingBudgetRecovery, landingCheckCommand, landingMergeCommand, landingRecovery, landingResultForDisplay,
+  stackedPreviewAdvice, unresolvedCheckCommand,
 } from './cli-landing-guidance.js';
 import { candidateVerdict } from './core/candidate-verdict.js';
 import { rejectedLinkedWorkChangeReason } from './core/review-history.js';
@@ -3688,7 +3688,8 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
     args.print({ ...impact, ...details }, text + advice);
     return impact.action === 'merge' ? 0 : 1;
   }
-  args.print({ impact, result, ...details }, formatLandingReportText(impact, result) + advice);
+  const shown = landingResultForDisplay(args, result, recovery);
+  args.print({ impact, result: shown, ...details }, formatLandingReportText(impact, shown) + advice);
   return result.status === 'verified' || result.status === 'merged' || result.status === 'queued' || result.status === 'pending-auto-merge' ? 0 : 1;
 }
 
@@ -6050,8 +6051,9 @@ async function workLand(
 
   const nextLine = baseMismatch?.recovery ?? recovery?.next ?? (unattended && result.status === 'blocked'
     ? landingRecovery(args, { prNumber, target: checkTarget, trunkSha: trunk, mode, risk: riskVerdict }) : 'svega task status');
-  args.print({ item, impact, result, risk: riskVerdict, ...(baseMismatch === undefined ? {} : { baseMismatch }), ...recovery, next: nextLine },
-    `${formatLandingReportText(impact, result)}${baseMismatchText}\nnext: ${nextLine}`);
+  const shown = landingResultForDisplay(args, result, recovery);
+  args.print({ item, impact, result: shown, risk: riskVerdict, ...(baseMismatch === undefined ? {} : { baseMismatch }), ...recovery, next: nextLine },
+    `${formatLandingReportText(impact, shown)}${baseMismatchText}\nnext: ${nextLine}`);
   return 1;
 }
 
