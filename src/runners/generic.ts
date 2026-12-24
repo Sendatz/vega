@@ -32,6 +32,7 @@ export type GenericCommandExecutor = (
   readonly exitCode: number | null;
   readonly stdout: Buffer | string;
   readonly stderr: Buffer | string;
+  readonly timedOut?: boolean;
 }>;
 
 interface ShellResult {
@@ -62,6 +63,10 @@ function runShell(command: string, cwd: string, options: {
       (res) => {
         const stdout = typeof res.stdout === 'string' ? res.stdout : res.stdout.toString('utf8');
         const stderr = typeof res.stderr === 'string' ? res.stderr : res.stderr.toString('utf8');
+        if (res.timedOut) {
+          const failure = ['command timed out', stderr].filter(Boolean).join('\n');
+          return { exitCode: res.exitCode || 1, stdout, stderr: '', failure };
+        }
         return {
           exitCode: res.exitCode ?? 1,
           stdout,
