@@ -46,6 +46,7 @@ export interface PreparedMissionJob {
   readonly worktreePath: string;
   readonly worktreeOwnership?: WorktreeOwnership;
   readonly baseSha: string;
+  readonly dependsOn?: readonly string[];
   readonly builderTarget: AgentTarget;
   readonly verifierTarget: AgentTarget;
   readonly builderPrompt: string;
@@ -191,6 +192,7 @@ function isPreparedJob(value: unknown): value is PreparedMissionJob {
     && typeof value.branchName === 'string' && typeof value.worktreePath === 'string'
     && (value.worktreeOwnership === undefined || value.worktreeOwnership === 'vega' || value.worktreeOwnership === 'external')
     && typeof value.baseSha === 'string' && /^(?:[a-f\d]{40}|[a-f\d]{64})$/.test(value.baseSha)
+    && (value.dependsOn === undefined || isStringArray(value.dependsOn))
     && typeof value.builderPrompt === 'string' && typeof value.verifierPrompt === 'string'
     && isAgentTarget(value.builderTarget) && isAgentTarget(value.verifierTarget)
     && Array.isArray(value.gateCommands) && value.gateCommands.every(isGateCommand)
@@ -442,6 +444,8 @@ export async function prepareMission(options: PrepareMissionOptions): Promise<Pr
   if (executionMode === 'headless' && jobs.some(({ worktree }) => worktree !== undefined)) {
     throw new Error('External worktrees are not supported in headless mission execution');
   }
+  const native = executionMode !== 'headless';
+  if (native) partitionTaskWaves(jobs.map(({ id, dependsOn = [] }) => ({ id, dependsOn })));
   const repoRoot = await realpath(await gitWorktreeRoot(options.repoRoot));
   const cacheRoot = await canonicalPath(resolve(options.cacheRoot ?? resolveCacheRoot()));
   const runId = randomUUID();
@@ -489,6 +493,7 @@ export async function prepareMission(options: PrepareMissionOptions): Promise<Pr
         gateCommands.push(...requiredWorkflows(repoRoot, policy?.workflows ?? []));
         preparedJobs.push({
           jobId: job.id, ...jobLocation, baseSha, builderTarget: target, verifierTarget,
+          ...(native && job.dependsOn !== undefined ? { dependsOn: job.dependsOn } : {}),
           ...await preparedPrompts(job, options, policy, { repoRoot, worktreePath: jobLocation.worktreePath }, folder ? `Focus on ${folder} within the worktree.` : ''),
           gateCommands,
         });
@@ -900,6 +905,7 @@ export async function runMissionGate(options: MissionGateOptions): Promise<Missi
     }
     const path = join(directory, 'gate.json');
     await rm(path, { force: true });
+    await assertApprovedPredecessors(run, job, directory);
     await assertJobWorktree(run, job);
     const needsIndexFile = options.gateVerifier === undefined
       && job.gateCommands.some((command) => command.kind === 'check');
@@ -1021,6 +1027,26 @@ function isFinalizationState(value: unknown): value is FinalizationState<StoredM
     && (outcome.prUrl === undefined || typeof outcome.prUrl === 'string');
 }
 
+async function assertApprovedPredecessors(run: PreparedMissionRun, job: PreparedMissionJob, directory: string): Promise<void> {
+  for (const id of job.dependsOn ?? []) {
+    const index = run.jobs.findIndex(({ jobId }) => jobId === id);
+    const predecessorDirectory = join(dirname(directory), `job-${index + 1}`);
+    const state = await readJsonIfExists(join(predecessorDirectory, 'finalization.json')).catch(() => undefined);
+    if (await canonicalPath(predecessorDirectory) !== predecessorDirectory || !isApprovedFinalization(state, run.runId, run.jobs[index])) {
+      throw new Error(`Mission job ${job.jobId} requires an approved finalization of ${id}`);
+    }
+  }
+}
+
+function isApprovedFinalization(state: unknown, runId: string, job: PreparedMissionJob | undefined): boolean {
+  if (job === undefined || !isFinalizationState(state) || state.phase !== 'complete') return false;
+  const { outcome } = state;
+  return outcome.verdict === 'approve' && outcome.blockingReasons.length === 0
+    && outcome.runId === runId && outcome.jobId === job.jobId && outcome.branchName === job.branchName
+    && outcome.baseSha === job.baseSha && outcome.headSha === outcome.commitSha
+    && outcome.commitSha !== undefined && /^(?:[a-f\d]{40}|[a-f\d]{64})$/.test(outcome.commitSha);
+}
+
 function summarizeGateChecks(gate: unknown): string {
   if (!isRecord(gate) || !Array.isArray(gate.checks)) return '';
   const checks: readonly unknown[] = gate.checks;
@@ -1121,6 +1147,7 @@ export async function finalizeMissionJob(options: FinalizeMissionJobOptions): Pr
       throw new Error(`Invalid mission finalization record: ${path}`);
     }
     if (previous !== undefined && previous.outcome.verdict !== options.verdict) throw new Error('Mission finalization already started with a different verdict');
+    if (options.verdict === 'approve' && previous?.phase !== 'complete') await assertApprovedPredecessors(run, job, directory);
     const { runId, repoRoot } = run;
     const { jobId, branchName, baseSha } = job;
     const request = { ...job, repoRoot, message: `Complete mission job ${jobId}` };
