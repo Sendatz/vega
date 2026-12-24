@@ -301,7 +301,9 @@ async function tryExecGitReadOnlyInProcess(initialCwd: string, callerArgs: reado
                 if (t === '' || t.startsWith('#') || t.startsWith(';')) continue;
                 const sec = /^\[([^\]]+)\]$/.exec(t);
                 if (sec?.[1] !== undefined) {
-                  inOrigin = /^remote\s+"origin"$/i.test(sec[1].trim());
+                  const match = classifyOriginHeader(sec[1].trim());
+                  if (match === undefined) return undefined;
+                  inOrigin = match;
                   continue;
                 }
                 if (inOrigin) {
@@ -1650,6 +1652,11 @@ function sharedConfigMayAffectOrigin(env: NodeJS.ProcessEnv, homeDir: string): b
   return [...systemPaths, ...globalPaths].some(configMayAffectOrigin);
 }
 
+function classifyOriginHeader(header: string): boolean | undefined {
+  if (/^remote\.origin$/i.test(header)) return undefined;
+  return /^remote\s+"origin"$/i.test(header) && header.endsWith('"origin"');
+}
+
 function parsePlainLocalOrigin(localCfg: string): string | undefined {
   if (/include|worktreeConfig/i.test(localCfg)) return undefined;
   let inOrigin = false;
@@ -1660,7 +1667,7 @@ function parsePlainLocalOrigin(localCfg: string): string | undefined {
     if (trimmed.startsWith('[')) {
       const header = /^\[([^\]\\]+)\]$/.exec(trimmed)?.[1]?.trim();
       if (header === undefined) return undefined;
-      inOrigin = /^remote\s+"origin"$/i.test(header);
+      inOrigin = classifyOriginHeader(header) === true;
       if (!inOrigin && /origin/i.test(header)) return undefined;
       continue;
     }
@@ -5073,7 +5080,12 @@ async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly
             const t = rawLine.trim();
             if (t === '' || t.startsWith('#') || t.startsWith(';')) continue;
             const sec = /^\[([^\]]+)\]$/.exec(t);
-            if (sec?.[1] !== undefined) { inOrigin = /^remote\s+"origin"$/i.test(sec[1].trim()); continue; }
+            if (sec?.[1] !== undefined) {
+              const match = classifyOriginHeader(sec[1].trim());
+              if (match === undefined) return undefined;
+              inOrigin = match;
+              continue;
+            }
             if (inOrigin) {
               const kv = /^promisor\s*=\s*(\S+)$/i.exec(t);
               if (kv?.[1] !== undefined) val = kv[1];
@@ -6829,7 +6841,12 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
             const t = rawLine.trim();
             if (t === '' || t.startsWith('#') || t.startsWith(';')) continue;
             const sec = /^\[([^\]]+)\]$/.exec(t);
-            if (sec?.[1] !== undefined) { inOrigin = /^remote\s+"origin"$/i.test(sec[1].trim()); continue; }
+            if (sec?.[1] !== undefined) {
+              const match = classifyOriginHeader(sec[1].trim());
+              if (match === undefined) return undefined;
+              inOrigin = match;
+              continue;
+            }
             if (inOrigin) {
               const kv = /^promisor\s*=\s*(\S+)$/i.exec(t);
               if (kv?.[1] !== undefined) val = kv[1];
