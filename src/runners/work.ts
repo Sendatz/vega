@@ -549,7 +549,7 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
 
   if (failing.length > 0 && exception === undefined) {
     const failedTests = testResult !== undefined && testResult.status !== 'pass'
-      ? failedTestNames(testResult.stdout ?? '')
+      ? failedTestNames(testResult.stdout ?? '', testResult.stderr)
       : [];
     return {
       passed: false,
