@@ -162,3 +162,22 @@ test('holds on ambiguous paths or test names', () => {
   expectAll('paths-ambiguous', colliding.map((path) => ({ helper: { ...helper, path } })));
   expectAll('test-names-ambiguous', [{ acceptance: { ...acceptance, name: regression.name } }]);
 });
+
+test('applies the path limit to every role in a deep shared directory', () => {
+  const shared = 'd/'.repeat(500);
+  const longest = (letter: string): string => `${shared}${letter.repeat(1024 - shared.length - '.mjs'.length)}.mjs`;
+  const roles = {
+    implementation: { ...implementation, path: longest('i') },
+    helper: { ...helper, path: longest('h') },
+    regression: { ...regression, path: longest('r') },
+    acceptance: { ...acceptance, path: longest('s') },
+  };
+  const raw = encode(roles);
+  assert.deepEqual(planReproInputs(raw, digest(raw), target), { kind: 'ready', plan: { ...manifest, ...roles } });
+  for (const [role, entry] of Object.entries(roles)) {
+    const path = `${entry.path.slice(0, -'.mjs'.length)}x.mjs`;
+    expectAll('file-invalid', [{ ...roles, [role]: { ...entry, path } }]);
+  }
+  expectAll('file-invalid', [{ helper: { ...helper, path: `${'a/'.repeat(31000)}x.mjs` } }]);
+  assert.equal(outcome(raw), 'ready');
+});
