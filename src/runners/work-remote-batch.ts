@@ -9,6 +9,7 @@ const CHECK_STATUSES = new Set(['EXPECTED', 'IN_PROGRESS', 'PENDING', 'QUEUED', 
 const CHECK_CONCLUSIONS = new Set([
   'ACTION_REQUIRED', 'CANCELLED', 'FAILURE', 'NEUTRAL', 'SKIPPED', 'STALE', 'STARTUP_FAILURE', 'SUCCESS', 'TIMED_OUT',
 ]);
+const NON_FAILING_CONCLUSIONS = new Set(['NEUTRAL', 'SKIPPED', 'SUCCESS']);
 const HEX_OID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
 function isRecord(value: unknown): value is JsonRecord {
@@ -65,7 +66,7 @@ function summarizeCi(value: unknown): WorkRemotePr['ci'] | undefined {
     }
     if (context.status === 'COMPLETED') {
       if (typeof context.conclusion !== 'string' || !CHECK_CONCLUSIONS.has(context.conclusion)) return undefined;
-      if (context.conclusion !== 'SUCCESS') hasFailure = true;
+      if (!NON_FAILING_CONCLUSIONS.has(context.conclusion)) hasFailure = true;
     } else {
       if (context.conclusion !== null) return undefined;
       hasPending = true;
