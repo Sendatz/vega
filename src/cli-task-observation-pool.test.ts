@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { githubExecutor } from './cli-task-observation-pool.test.fixture.js';
+import { githubExecutor, makeMergedObsPoolFixture } from './cli-task-observation-pool.test.fixture.js';
 import { makeFixture } from './work-cli.test.fixture.js';
 
 test('task status and next use a successful grouped remote observation for multiple open tasks', async (t) => {
@@ -35,4 +35,29 @@ test('task next does not suggest merging when grouped remote observation fails',
   const actions = JSON.parse(next.stdout) as readonly { readonly actor: string; readonly action: string; readonly command?: string }[];
   assert.equal(actions.length, 2);
   assert.ok(actions.every(({ action, command }) => !/merge/i.test(action) && !/task merge/.test(command ?? '')));
+});
+
+test('task next releases the remote state hold when a failed grouped observation succeeds on retry', async (t) => {
+  const fx = await makeMergedObsPoolFixture(t);
+  const observe = async (behavior: 'fail' | 'batch') => {
+    const next = await fx.run(['task', 'next', '--json'], { workExecutor: githubExecutor(fx, behavior) });
+    assert.equal(next.code, 0, next.stderr);
+    const actions = JSON.parse(next.stdout) as readonly { readonly id: string; readonly stage: string; readonly actor: string; readonly action: string; readonly command?: string }[];
+    const created = actions.find(({ id }) => id === 'task-2');
+    assert.equal(created?.stage, 'created');
+    assert.equal(created?.actor, 'owner');
+    return actions.find(({ id }) => id === 'task-1');
+  };
+
+  const held = await observe('fail');
+  assert.equal(held?.stage, 'review-passed');
+  assert.equal(held?.actor, 'none');
+  assert.equal(held?.command, undefined);
+  assert.match(held?.action ?? '', /unavailable.*retry/i);
+
+  const retried = await observe('batch');
+  assert.equal(retried?.stage, 'review-passed');
+  assert.equal(retried?.actor, 'owner');
+  assert.equal(retried?.action, 'open a pull request for svega/task-1');
+  assert.equal(retried?.command, 'gh pr create --head svega/task-1');
 });
