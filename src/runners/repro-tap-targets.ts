@@ -35,6 +35,14 @@ function validNodeLabel(name: string): boolean {
   return true;
 }
 
+const STRUCTURAL_TEXT = /^(?:(?:subtest|tests|suites|pass|fail|cancelled|skip|skipped|todo|duration_ms|(?:not\s+)?ok|tap\s+version)\b|bail\s+out!|\d+\.\.\d+)/i;
+
+function isOrdinaryDiagnostic(line: string | undefined): boolean {
+  if (line === undefined || !line.startsWith('# ') || /[\x00-\x1f\x7f-\x9f\u2028\u2029]/.test(line)) return false;
+  const text = line.slice(2).trim();
+  return text !== '' && validNodeLabel(text) && !STRUCTURAL_TEXT.test(text);
+}
+
 function fileLookupName(name: string): string {
   return name.replace(/\\([\\#])/g, '$1');
 }
@@ -115,6 +123,7 @@ export function nodeReproTapTargets(
     names.add(parsed.point.name);
     points.push(parsed.point);
     index = parsed.next;
+    while (isOrdinaryDiagnostic(lines[index])) index += 1;
   }
   const plan = /^1\.\.(\d+)$/.exec(lines[index] ?? '');
   if (plan === null || positiveInteger(plan[1]) !== points.length || plan[1] !== String(points.length)) return undefined;
