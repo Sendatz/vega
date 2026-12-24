@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { readdir, readFile, writeFile } from 'node:fs/promises';
+import { once } from 'node:events';
+import { readdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { ensureDir } from '../core/cache.js';
+import { BOUND, HELD_PIPES, SERVICE, startService, virtualClock } from './feature-step-clock.test.fixture.js';
 import { runStep, startStep } from './feature-step.js';
 import { fixture, quote, rejected, sha256 } from './feature-step.test.fixture.js';
 import { serviceFailure } from './service-outcome.js';
@@ -14,32 +14,15 @@ import { serviceFailure } from './service-outcome.js';
 const env: NodeJS.ProcessEnv = { PATH: process.env.PATH ?? '' };
 const runFile = promisify(execFile);
 
-function handles(): string[] {
-  return process.getActiveResourcesInfo().filter((name) => /Process|Pipe|Timeout/.test(name)).sort();
-}
-
-async function until(condition: () => boolean): Promise<void> {
-  const deadline = Date.now() + 5_000;
-  while (!condition()) {
-    assert.ok(Date.now() < deadline, 'condition was not reached in time');
-    await sleep(5);
-  }
-}
-
-function holdEventLoop(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
 const CHANGE = { endedEarly: false, operation: 'change', teardown: undefined, teardownDeclared: false } as const;
 
-const SERVICE = `require('node:fs').writeFileSync('ready', ''); setInterval(() => {}, 1000);`;
-
-test('a successful step reports both outputs, hashes of the raw bytes, and only the given environment', async (t) => {
+test('a successful step reports both outputs, hashes of the raw bytes, and only the given environment', BOUND, async (t) => {
   const { dir, command } = await fixture(t, `
     process.stdout.write(Buffer.from([0xff, 0xfe, 0x0a]));
     process.stdout.write('out ' + process.env.STEP_VALUE + ' home=' + ('HOME' in process.env) + '\\n');
     process.stderr.write('err line\\n');
   `);
+  const clock = virtualClock(t);
 
   const outcome = await runStep(command, dir, { ...env, STEP_VALUE: 'given' }, 10_000);
 
@@ -52,13 +35,15 @@ test('a successful step reports both outputs, hashes of the raw bytes, and only 
   assert.match(outcome.tail, /err line/);
   assert.equal(outcome.signal, null);
   assert.equal(outcome.stoppedByRunner, false);
+  await clock.settled();
 });
 
-test('a failing step keeps its exit code and a bounded tail while hashing all output', async (t) => {
+test('a failing step keeps its exit code and a bounded tail while hashing all output', BOUND, async (t) => {
   const { dir, command } = await fixture(t, `
     process.stdout.write('x'.repeat(10000));
     process.stdout.write('last words', () => process.exit(7));
   `);
+  const clock = virtualClock(t);
 
   const [first, second] = await Promise.all([runStep(command, dir, env, 10_000), runStep(command, dir, env, 10_000)]);
 
@@ -69,11 +54,12 @@ test('a failing step keeps its exit code and a bounded tail while hashing all ou
   assert.equal(first.tail.length, 2_048);
   assert.ok(first.tail.endsWith('last words'));
   assert.deepEqual(second, first);
+  await clock.settled();
 });
 
-test('a missing working directory is a launch failure, not an exit or a timeout', async (t) => {
+test('a missing working directory is a launch failure, not an exit or a timeout', BOUND, async (t) => {
   const { dir, command } = await fixture(t, '');
-  const before = handles();
+  const clock = virtualClock(t);
 
   const running = startStep(command, join(dir, 'missing'), env, 10_000);
   const outcome = await running.done;
@@ -84,16 +70,17 @@ test('a missing working directory is a launch failure, not an exit or a timeout'
   assert.match(outcome.tail, /ENOENT/);
   assert.equal(running.exited(), true);
   assert.equal(await running.stop(), outcome);
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await clock.settled();
 });
 
-test('a launch failure stays authoritative when the limit is shorter than the launch', async (t) => {
+test('a launch failure stays authoritative when the limit is shorter than the launch', BOUND, async (t) => {
   const { dir, command } = await fixture(t, '');
-  const before = handles();
+  const clock = virtualClock(t);
 
   for (let round = 0; round < 3; round += 1) {
-    const outcomes = await Promise.all(Array.from({ length: 16 }, () => runStep(command, join(dir, 'missing'), env, 1)));
+    const pending = Array.from({ length: 16 }, () => runStep(command, join(dir, 'missing'), env, 1));
+    clock.advance(1);
+    const outcomes = await Promise.all(pending);
 
     for (const outcome of outcomes) {
       assert.equal(outcome.evidence.timedOut, false);
@@ -104,14 +91,13 @@ test('a launch failure stays authoritative when the limit is shorter than the la
       assert.equal(serviceFailure(outcome, CHANGE), 'Service ended without an exit status.');
     }
   }
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await clock.settled();
 });
 
-test('a working directory below a file is an immutable completed launch failure', async (t) => {
+test('a working directory below a file is an immutable completed launch failure', BOUND, async (t) => {
   const { dir, command } = await fixture(t, '');
   const cwd = join(dir, 'fixture.cjs', 'absent');
-  const before = handles();
+  const clock = virtualClock(t);
 
   const running = startStep(command, cwd, env, 1);
   assert.equal(running.exited(), true);
@@ -125,12 +111,12 @@ test('a working directory below a file is an immutable completed launch failure'
   assert.ok(Object.isFrozen(outcome.evidence));
   assert.equal(serviceFailure(outcome, CHANGE), 'Service ended without an exit status.');
   assert.deepEqual(await runStep(command, cwd, env, 1), outcome);
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await clock.settled();
 });
 
-test('an asynchronous launch failure has the same immutable shape', async (t) => {
+test('an asynchronous launch failure has the same immutable shape', BOUND, async (t) => {
   const { dir, command } = await fixture(t, '');
+  const clock = virtualClock(t);
 
   const running = startStep(command, join(dir, 'missing'), env, 10_000);
   assert.equal(running.exited(), false);
@@ -139,21 +125,21 @@ test('an asynchronous launch failure has the same immutable shape', async (t) =>
   assert.deepEqual(outcome, rejected(command, 'spawn /bin/sh ENOENT'));
   assert.ok(Object.isFrozen(outcome));
   assert.ok(Object.isFrozen(outcome.evidence));
+  await clock.settled();
 });
 
-test('a stop after the limit passed but before the timer ran stays a timeout', async (t) => {
+test('a stop after the limit passed but before the timer ran stays a timeout', BOUND, async (t) => {
   const { dir, command } = await fixture(t, SERVICE);
-  const before = handles();
+  const clock = virtualClock(t);
 
-  const running = startStep(command, dir, env, 100);
-  holdEventLoop(150);
+  const { running } = await startService(t, command, dir, env, 100);
+  clock.pass(150);
   const outcome = await running.stop();
 
   assert.equal(outcome.evidence.timedOut, true);
   assert.equal(outcome.stoppedByRunner, false);
   assert.equal(outcome.signal, 'SIGKILL');
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await clock.settled();
 });
 
 test('only explicitly supplied variables reach the step, without parent coverage or input changes', async (t) => {
@@ -192,25 +178,29 @@ test('only explicitly supplied variables reach the step, without parent coverage
   }));
 });
 
-test('a step that outlives its limit is killed and reported as timed out', async (t) => {
+test('a step that outlives its limit is killed and reported as timed out', BOUND, async (t) => {
   const { dir, command } = await fixture(t, SERVICE);
+  const clock = virtualClock(t);
 
-  const outcome = await runStep(command, dir, env, 80);
+  const { running } = await startService(t, command, dir, env, 80);
+  clock.advance(80);
+  const outcome = await running.done;
 
   assert.equal(outcome.evidence.timedOut, true);
   assert.equal(outcome.evidence.exitCode, null);
   assert.equal(outcome.signal, 'SIGKILL');
   assert.equal(outcome.stoppedByRunner, false);
   assert.equal(serviceFailure(outcome, CHANGE), 'Service exceeded its lifetime limit.');
+  await clock.settled();
 });
 
-test('a stop requested first stays a runner stop when the limit passes before the exit is delivered', async (t) => {
+test('a stop requested first stays a runner stop when the limit passes before the exit is delivered', BOUND, async (t) => {
   const { dir, command } = await fixture(t, SERVICE);
-  const before = handles();
+  const clock = virtualClock(t);
 
-  const running = startStep(command, dir, env, 100);
+  const { running } = await startService(t, command, dir, env, 100);
   const stopped = running.stop();
-  holdEventLoop(150);
+  clock.advance(150);
   assert.equal(running.exited(), false);
   assert.equal(running.stop(), stopped);
   const outcome = await stopped;
@@ -221,19 +211,18 @@ test('a stop requested first stays a runner stop when the limit passes before th
   assert.equal(outcome.stoppedByRunner, true);
   assert.equal(serviceFailure(outcome, CHANGE), undefined);
   assert.equal(await running.stop(), outcome);
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await clock.settled();
 });
 
-test('a limit reached first stays a timeout when a stop arrives before the exit is delivered', async (t) => {
+test('a limit reached first stays a timeout when a stop arrives before the exit is delivered', BOUND, async (t) => {
   const { dir, command } = await fixture(t, SERVICE);
-  const before = handles();
+  const clock = virtualClock(t);
 
-  const running = startStep(command, dir, env, 100);
+  const { running } = await startService(t, command, dir, env, 100);
   const stoppedAfterLimit = new Promise<boolean>((r) => setTimeout(() => {
     const exited = running.exited(); void running.stop(); void running.stop(); r(exited);
   }, 100));
-  holdEventLoop(150);
+  clock.advance(150);
   assert.equal(await stoppedAfterLimit, false);
   const outcome = await running.done;
 
@@ -242,17 +231,16 @@ test('a limit reached first stays a timeout when a stop arrives before the exit 
   assert.equal(outcome.stoppedByRunner, false);
   assert.equal(serviceFailure(outcome, CHANGE), 'Service exceeded its lifetime limit.');
   assert.equal(await running.stop(), outcome);
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await clock.settled();
 });
 
-test('a stop requested before a launch failure is delivered does not replace it', async (t) => {
+test('a stop requested before a launch failure is delivered does not replace it', BOUND, async (t) => {
   const { dir, command } = await fixture(t, '');
-  const before = handles();
+  const clock = virtualClock(t);
 
   const running = startStep(command, join(dir, 'missing'), env, 1);
   const stopped = running.stop();
-  holdEventLoop(20);
+  clock.advance(20);
   const outcome = await stopped;
 
   assert.equal(outcome.evidence.timedOut, false);
@@ -260,16 +248,14 @@ test('a stop requested before a launch failure is delivered does not replace it'
   assert.equal(outcome.stoppedByRunner, false);
   assert.match(outcome.tail, /ENOENT/);
   assert.equal(serviceFailure(outcome, CHANGE), 'Service ended without an exit status.');
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await clock.settled();
 });
 
-test('stopping an active service is reported as a runner stop and stays stable after close', async (t) => {
+test('stopping an active service is reported as a runner stop and stays stable after close', BOUND, async (t) => {
   const { dir, command } = await fixture(t, SERVICE);
-  const before = handles();
+  const clock = virtualClock(t);
 
-  const running = startStep(command, dir, env, 60_000);
-  await until(() => existsSync(join(dir, 'ready')));
+  const { running } = await startService(t, command, dir, env, 60_000);
   assert.equal(running.exited(), false);
   const outcome = await running.stop();
 
@@ -282,30 +268,28 @@ test('stopping an active service is reported as a runner stop and stays stable a
   assert.equal(await running.stop(), outcome);
   assert.equal(await running.stop(), outcome);
   assert.equal(outcome.stoppedByRunner, true);
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await clock.settled();
 });
 
-test('a repeated stop between exit and close keeps the runner stop', async (t) => {
-  const { dir, command } = await fixture(t, `
-    const { spawn } = require('node:child_process');
-    const fs = require('node:fs');
-    const holder = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 20000)'], { detached: true, stdio: 'inherit' });
-    fs.writeFileSync('holder.tmp', String(holder.pid));
-    fs.renameSync('holder.tmp', 'holder');
-    setInterval(() => {}, 1000);
-  `);
-  const before = handles();
+test('a repeated stop between exit and close keeps the runner stop', BOUND, async (t) => {
+  const { dir, command } = await fixture(t, HELD_PIPES);
+  const clock = virtualClock(t);
 
-  const running = startStep(command, dir, env, 60_000);
-  await until(() => existsSync(join(dir, 'holder')));
-  const holder = Number(await readFile(join(dir, 'holder'), 'utf8'));
+  const { running, child, ready } = await startService(t, command, dir, env, 60_000);
+  const holder = Number(ready);
+  assert.ok(holder > 0);
   t.after(() => process.kill(holder, 'SIGKILL'));
+  let closed = false;
+  child.once('close', () => { closed = true; });
+  const exit = once(child, 'exit');
   void running.stop();
-  await until(running.exited);
-  const outcome = await running.stop();
+  await exit;
+  assert.equal(running.exited(), true);
+  const repeated = running.stop();
+  assert.equal(closed, false);
+  clock.advance(2_000);
+  const outcome = await repeated;
 
   assert.equal(outcome.stoppedByRunner, true);
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await clock.settled();
 });
