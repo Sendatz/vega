@@ -18,11 +18,17 @@ function handles(): string[] {
   return process.getActiveResourcesInfo().filter((name) => /Process|Pipe|Timeout/.test(name)).sort();
 }
 
+async function settled(before: string[]): Promise<void> {
+  await sleep(10);
+  assert.deepEqual(handles(), before);
+}
+
 async function until(condition: () => boolean): Promise<void> {
-  const deadline = Date.now() + 5_000;
-  while (!condition()) {
-    assert.ok(Date.now() < deadline, 'condition was not reached in time');
-    await sleep(5);
+  const deadline = performance.now() + 5_000;
+  for (let delay = 10; !condition(); delay = Math.min(delay * 2, 500)) {
+    const left = deadline - performance.now();
+    assert.ok(left > 0, 'condition was not reached in time');
+    await sleep(Math.ceil(Math.min(delay, left)));
   }
 }
 
@@ -84,8 +90,7 @@ test('a missing working directory is a launch failure, not an exit or a timeout'
   assert.match(outcome.tail, /ENOENT/);
   assert.equal(running.exited(), true);
   assert.equal(await running.stop(), outcome);
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await settled(before);
 });
 
 test('a launch failure stays authoritative when the limit is shorter than the launch', async (t) => {
@@ -104,8 +109,7 @@ test('a launch failure stays authoritative when the limit is shorter than the la
       assert.equal(serviceFailure(outcome, CHANGE), 'Service ended without an exit status.');
     }
   }
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await settled(before);
 });
 
 test('a working directory below a file is an immutable completed launch failure', async (t) => {
@@ -125,8 +129,7 @@ test('a working directory below a file is an immutable completed launch failure'
   assert.ok(Object.isFrozen(outcome.evidence));
   assert.equal(serviceFailure(outcome, CHANGE), 'Service ended without an exit status.');
   assert.deepEqual(await runStep(command, cwd, env, 1), outcome);
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await settled(before);
 });
 
 test('an asynchronous launch failure has the same immutable shape', async (t) => {
@@ -152,8 +155,7 @@ test('a stop after the limit passed but before the timer ran stays a timeout', a
   assert.equal(outcome.evidence.timedOut, true);
   assert.equal(outcome.stoppedByRunner, false);
   assert.equal(outcome.signal, 'SIGKILL');
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await settled(before);
 });
 
 test('only explicitly supplied variables reach the step, without parent coverage or input changes', async (t) => {
@@ -221,8 +223,7 @@ test('a stop requested first stays a runner stop when the limit passes before th
   assert.equal(outcome.stoppedByRunner, true);
   assert.equal(serviceFailure(outcome, CHANGE), undefined);
   assert.equal(await running.stop(), outcome);
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await settled(before);
 });
 
 test('a limit reached first stays a timeout when a stop arrives before the exit is delivered', async (t) => {
@@ -242,8 +243,7 @@ test('a limit reached first stays a timeout when a stop arrives before the exit 
   assert.equal(outcome.stoppedByRunner, false);
   assert.equal(serviceFailure(outcome, CHANGE), 'Service exceeded its lifetime limit.');
   assert.equal(await running.stop(), outcome);
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await settled(before);
 });
 
 test('a stop requested before a launch failure is delivered does not replace it', async (t) => {
@@ -260,8 +260,7 @@ test('a stop requested before a launch failure is delivered does not replace it'
   assert.equal(outcome.stoppedByRunner, false);
   assert.match(outcome.tail, /ENOENT/);
   assert.equal(serviceFailure(outcome, CHANGE), 'Service ended without an exit status.');
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await settled(before);
 });
 
 test('stopping an active service is reported as a runner stop and stays stable after close', async (t) => {
@@ -282,8 +281,7 @@ test('stopping an active service is reported as a runner stop and stays stable a
   assert.equal(await running.stop(), outcome);
   assert.equal(await running.stop(), outcome);
   assert.equal(outcome.stoppedByRunner, true);
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await settled(before);
 });
 
 test('a repeated stop between exit and close keeps the runner stop', async (t) => {
@@ -306,6 +304,5 @@ test('a repeated stop between exit and close keeps the runner stop', async (t) =
   const outcome = await running.stop();
 
   assert.equal(outcome.stoppedByRunner, true);
-  await sleep(10);
-  assert.deepEqual(handles(), before);
+  await settled(before);
 });
