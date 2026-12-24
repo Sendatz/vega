@@ -5,7 +5,7 @@ It runs local code, so review the Vega source checkout first. This run does not 
 
 Use Node.js 22 or later, Git, and a POSIX shell. Keep Vega's cache outside all worktrees.
 Set `SVEGA_CACHE_DIR` to an external directory if the default under `XDG_CACHE_HOME` or `~/.cache` is inside a worktree.
-Run `npm ci` at the root of the checkout, then run the block below from the same directory.
+Run `npm ci` and then `npm run build` at the root of the checkout. The block below imports `dist/core/cache.js`, which the build creates. Run it from the same directory.
 
 The `exercise` field in [verify.json](verify.json) contains the template placeholder `__WATCH_POST_MERGE_DRIVER_DIR__`.
 This example runs [observe.mjs](observe.mjs) directly.
@@ -50,9 +50,9 @@ Inspect `evidence/watch-post-merge-scenarios.json` for the checks, CLI output, a
 | Check result | Verdict | Exit |
 | --- | --- | --- |
 | The expected `build` passes. | `healthy` | 0 |
-| A passing `lint` cannot replace the missing `build`. | `pending` | 0 |
-| The completed `build` has no conclusion (`null`). | `pending` | 0 |
-| Vega cannot interpret the `unknown` conclusion for `build`. | `pending` | 0 |
+| A passing `lint` cannot replace the missing `build`. | `pending` | 2 |
+| The completed `build` has no conclusion (`null`). | `pending` | 2 |
+| Vega cannot interpret the `unknown` conclusion for `build`. | `pending` | 2 |
 | The required `build` fails. Vega suggests a revert. | `revert-recommended` | 1 |
 | Only `publish` fails. Vega suggests investigating the release. | `investigate-release` | 1 |
 
