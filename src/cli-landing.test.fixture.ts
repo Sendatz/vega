@@ -26,6 +26,8 @@ export function landingEnvironment(reviewer = 'reviewer') {
   };
 }
 
+const repositoryQueueQuery = 'query=query($owner:String!,$name:String!,$branch:String!,$qualified:String!){repository(owner:$owner,name:$name){nameWithOwner ref(qualifiedName:$qualified){name target{oid}} mergeQueue(branch:$branch){id}}}';
+
 let sharedRiskLandingGhShim: string | undefined;
 let sharedRiskLandingGhShimRealpath: string | undefined;
 
@@ -130,8 +132,8 @@ if [ "$#" -ge 2 ] && [ "$1" = api ]; then
       esac
     fi
   fi
-  if [ -f "$bin_dir/gh-queue-absence" ] && [ "$#" -eq 14 ] && [ "$2" = graphql ] && [ "$3" = -f ] && [ "$5" = -f ] && [ "$6" = 'owner=org' ] && [ "$7" = -f ] && [ "$8" = 'name=repo' ] && [ "$9" = -f ] && [ "\${10}" = 'branch=main' ] && [ "\${11}" = -f ] && [ "\${12}" = 'qualified=refs/heads/main' ] && [ "\${13}" = --hostname ] && [ "\${14}" = 'github.com' ]; then
-    if [ "$4" = 'query=query($owner:String!,$name:String!,$branch:String!,$qualified:String!){repository(owner:$owner,name:$name){nameWithOwner ref(qualifiedName:$qualified){name target{oid}} mergeQueue(branch:$branch){id}}}' ]; then
+  if [ -f "$bin_dir/gh-queue-absence" ] && { [ "$#" -eq 12 ] || { [ "$#" -eq 14 ] && [ "\${13}" = --hostname ] && [ "\${14}" = 'github.com' ]; }; } && [ "$2" = graphql ] && [ "$3" = -f ] && [ "$5" = -f ] && [ "$6" = 'owner=org' ] && [ "$7" = -f ] && [ "$8" = 'name=repo' ] && [ "$9" = -f ] && [ "\${10}" = 'branch=main' ] && [ "\${11}" = -f ] && [ "\${12}" = 'qualified=refs/heads/main' ]; then
+    if [ "$4" = '${repositoryQueueQuery}' ]; then
       printf '%s %s\\n' "$1" "$2" >> "$log"
       printf '{"data":{"repository":{"nameWithOwner":"org/repo","ref":{"name":"main","target":{"oid":"%s"}},"mergeQueue":null}}}' "$trunk"
       exit 0
@@ -364,11 +366,11 @@ export function tryRunInstalledFakeGhInProcess(
     }
     if (
       statSync(join(binDir, 'gh-queue-absence'), { throwIfNoEntry: false })?.isFile()
-      && args.length === 14 && args[1] === 'graphql' && args[2] === '-f'
+      && (args.length === 12 || (args.length === 14 && args[12] === '--hostname' && args[13] === 'github.com'))
+      && args[1] === 'graphql' && args[2] === '-f'
       && args[4] === '-f' && args[5] === 'owner=org' && args[6] === '-f' && args[7] === 'name=repo'
       && args[8] === '-f' && args[9] === 'branch=main' && args[10] === '-f' && args[11] === 'qualified=refs/heads/main'
-      && args[12] === '--hostname' && args[13] === 'github.com'
-      && args[3] === 'query=query($owner:String!,$name:String!,$branch:String!,$qualified:String!){repository(owner:$owner,name:$name){nameWithOwner ref(qualifiedName:$qualified){name target{oid}} mergeQueue(branch:$branch){id}}}'
+      && args[3] === repositoryQueueQuery
     ) {
       appendFileSync(log, `${args[0]} ${args[1]}\n`);
       return makeExecResult(0, `{"data":{"repository":{"nameWithOwner":"org/repo","ref":{"name":"main","target":{"oid":"${trunk}"}},"mergeQueue":null}}}`);
