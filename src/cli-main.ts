@@ -298,8 +298,8 @@ const commands = {
     primary: true,
   },
   context: {
-    usage: '[--pstack | --no-pstack]',
-    options: pstackOptions,
+    usage: '[--pstack | --no-pstack] [--worker-launch <auto|direct|orca>]',
+    options: { ...pstackOptions, 'worker-launch': repeated },
     summary: 'Print machine-readable repository settings and execution route.',
     group: 'repository',
   },
@@ -2524,6 +2524,9 @@ async function agentRouting(args: Invocation) {
 }
 
 async function context(args: Invocation): Promise<number> {
+  const launches = args.list('worker-launch');
+  if (launches.length > 1) throw new Error('--worker-launch may be given only once');
+  const workerLaunch = choose(launches[0] ?? 'auto', ['auto', 'direct', 'orca'], '--worker-launch');
   const repo = await repository(args);
   const { root, name, stack, org, scope, trust } = repo;
   const dir = outcomeDir(args, repo);
@@ -2543,7 +2546,7 @@ async function context(args: Invocation): Promise<number> {
   const extensions = resolveRepoExtensions(root, loadExtensionsConfig(join(args.configDir, 'extensions.json')));
   const skillsInfo = skillContext(args, repo);
   const orchestrators = detectOrchestrators({ homeDir: args.home, env: args.env });
-  const execution = resolveExecutionRoute({ orchestrators, companions: skillsInfo.skills.companions, env: args.env });
+  const execution = resolveExecutionRoute({ orchestrators, companions: skillsInfo.skills.companions, env: args.env, workerLaunch });
   const readiness = readinessFor(repo, resolved, undefined, changed?.changedFiles ?? []);
   const result = {
     repo: {
