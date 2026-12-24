@@ -128,6 +128,7 @@ function legacyHash(hash, search) {
 }
 
 let initialLocation = true;
+export let pageRepo;
 
 export function rememberRange(range) {
   setScoped("sharedDisplay", "range", range);
@@ -187,6 +188,7 @@ export function normalizeLocation() {
   if (restore) hash += restoredSearch();
   if (hash !== location.hash || search.size)
     history.replaceState(history.state, "", location.pathname + hash);
+  pageRepo ??= parse().params.get("repo") ?? "";
   return search.get("refresh");
 }
 
@@ -205,6 +207,8 @@ function snapshot() {
 function subscribe(callback) {
   const changed = () => {
     normalizeLocation();
+    if (pageRepo && history.state === null && !snapshot().params.has("repo"))
+      history.replaceState(null, "", location.pathname + hrefFor({ repo: pageRepo }));
     callback();
   };
   window.addEventListener("popstate", changed);
@@ -225,16 +229,21 @@ export function currentState() {
   return snapshot();
 }
 
-export const carriedKeys = ["last", "from", "to", "step", "cmp"];
+export const carriedKeys = ["last", "from", "to", "step", "cmp", "repo"];
 
-export function carried(params = snapshot().params) {
+export function carried(params = snapshot().params, keys = carriedKeys) {
   const out = new URLSearchParams();
-  for (const key of carriedKeys) if (params.has(key)) out.set(key, params.get(key));
+  for (const key of keys) if (params.has(key)) out.set(key, params.get(key));
   return out;
 }
 
+export function switchRepo(repo) {
+  history.replaceState({ ...history.state }, "", location.href);
+  navigate({ repo, task: null }, { zoom: [] });
+}
+
 export function screenHref(screen, patch = {}, params = snapshot().params) {
-  return hrefFor({ screen, ...patch }, { screen, params: screen === "settings" ? new URLSearchParams() : carried(params) });
+  return hrefFor({ screen, ...patch }, { screen, params: carried(params, screen === "settings" ? ["repo"] : carriedKeys) });
 }
 
 export function hrefFor(patch, base = snapshot()) {

@@ -1,8 +1,8 @@
 import { liveMode, parseRefreshChoice, refreshSeconds, startLiveRefresh } from "./live-refresh.js";
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
-import { getPref, setPref } from "./prefs.js";
+import { getPref, getScoped, setPref, setScoped } from "./prefs.js";
 import { getZone, setZone, tzOffsetMin } from "./format.js";
-import { navigate, normalizeLocation, rangeParams, readRange, rangePatch, useLocation, zoomStack } from "./url-state.js";
+import { navigate, normalizeLocation, pageRepo, rangeParams, readRange, rangePatch, switchRepo, useLocation, zoomStack } from "./url-state.js";
 
 const Context = createContext(null);
 export const useApp = () => useContext(Context);
@@ -18,7 +18,7 @@ export const metricDefaults = {
 const refreshChoices = [0, 15, 30, 60, 300, liveMode];
 
 function readMetrics() {
-  const saved = getPref("metrics");
+  const saved = pageRepo ? getScoped("repoMetrics", pageRepo) : getPref("metrics");
   const out = { ...metricDefaults };
   if (saved && typeof saved === "object") {
     for (const key of Object.keys(metricDefaults)) {
@@ -36,10 +36,23 @@ function initialInterval(legacy) {
 
 let legacyRefresh;
 let booted = false;
+
+function scopeRequests(repo) {
+  const scoped = (url) => typeof url === "string" && url.startsWith("/api/") && !/[?&]repo=/.test(url)
+    ? url + (url.includes("?") ? "&" : "?") + "repo=" + encodeURIComponent(repo)
+    : url;
+  const { fetch: send, EventSource: Stream } = window;
+  window.fetch = (url, options) => send.call(window, scoped(url), options);
+  if (Stream) window.EventSource = class extends Stream {
+    constructor(url, options) { super(scoped(url), options); }
+  };
+}
+
 function boot() {
   if (booted) return;
   booted = true;
   legacyRefresh = normalizeLocation();
+  if (pageRepo) scopeRequests(pageRepo);
   setZone(getPref("timezone") ?? "Asia/Tokyo");
   const density = getPref("density");
   document.documentElement.dataset.density = density === "compact" ? "compact" : "standard";
@@ -57,6 +70,14 @@ export function AppProvider({ children }) {
   const [metrics, setMetricsState] = useState(readMetrics);
   const [clock, setClock] = useState({ tick: 0, manual: -1 });
   const [meta, setMeta] = useState(null);
+  const [registry, setRegistry] = useState(null);
+  const repoId = params.get("repo") || null;
+  const switching = (repoId ?? "") !== pageRepo;
+
+  useEffect(() => void (switching && location.reload()), [switching]);
+  useEffect(() => {
+    fetch("/api/v2/repos").then((r) => (r.ok ? r.json() : null)).then(setRegistry).catch(() => {});
+  }, []);
 
   const range = useMemo(() => readRange(params), [paramsKey]);
   const step = params.get("step") ?? metrics.defaultStep ?? "auto";
@@ -106,7 +127,7 @@ export function AppProvider({ children }) {
   const setMetrics = useCallback((patch) => {
     setMetricsState((current) => {
       const next = { ...current, ...patch };
-      setPref("metrics", next);
+      pageRepo ? setScoped("repoMetrics", pageRepo, next) : setPref("metrics", next);
       return next;
     });
   }, []);
@@ -148,15 +169,21 @@ export function AppProvider({ children }) {
     refresh,
     meta,
     refreshChoices,
+    repoId,
+    repos: registry?.repos,
+    defaultRepoId: registry?.defaultId,
+    setRepo: (id) => switchRepo(id === registry?.defaultId ? null : id),
   };
-  return <Context.Provider value={value}>{children}</Context.Provider>;
+  return <Context.Provider value={value}>{switching ? null : children}</Context.Provider>;
 }
 
 const cache = new Map();
 
 export function useApi(path, params, { enabled = true, post = false, requestParams } = {}) {
-  const { clock, interval } = useApp();
-  const query = new URLSearchParams(params).toString();
+  const { clock, interval, repoId } = useApp();
+  const search = new URLSearchParams(params);
+  if (repoId) search.set("repo", repoId);
+  const query = search.toString();
   const key = (post ? "POST " : "") + path + "?" + query;
   const [state, setState] = useState(() => cache.get(key) ?? { key: null, data: null });
   const extra = requestParams ? "&" + new URLSearchParams(requestParams) : "";
