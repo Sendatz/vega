@@ -7652,8 +7652,10 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
         if (parsedLocal.hooksPath !== undefined || inspectGlobalHooksOrGpgSync(env).hasHooksPath) return undefined;
         if (statSync(join(dirs.commonDir, 'hooks', 'pre-push'), { throwIfNoEntry: false }) !== undefined) return undefined;
       }
+      if (/pushurl/i.test(localCfg)) return undefined;
       const originUrl = parsePlainLocalOrigin(localCfg);
       if (!originUrl || originUrl.includes('://') || !isAbsolute(originUrl)) return undefined;
+      if (sharedConfigMayAffectOrigin(env, env.HOME ?? homedir())) return undefined;
       if (!statSync(originUrl, { throwIfNoEntry: false })?.isDirectory()) return undefined;
       if (!statSync(join(originUrl, 'HEAD'), { throwIfNoEntry: false })?.isFile()) return undefined;
       if (statSync(join(originUrl, 'packed-refs'), { throwIfNoEntry: false }) !== undefined) return undefined;
@@ -7801,6 +7803,7 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
       try { localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8'); } catch { return undefined; }
       const originUrl = parsePlainLocalOrigin(localCfg);
       if (!originUrl || originUrl.includes('://') || !isAbsolute(originUrl)) return undefined;
+      if (sharedConfigMayAffectOrigin(env, env.HOME ?? homedir())) return undefined;
       if (!statSync(originUrl, { throwIfNoEntry: false })?.isDirectory()) return undefined;
       if (!statSync(join(originUrl, 'HEAD'), { throwIfNoEntry: false })?.isFile()) return undefined;
       if (statSync(join(originUrl, 'packed-refs'), { throwIfNoEntry: false }) !== undefined) return undefined;
