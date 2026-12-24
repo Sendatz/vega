@@ -147,6 +147,21 @@ function findCoreRule(command: string): WithOrigin<BlockedCommandRule> | undefin
   return undefined;
 }
 
+const MAX_NESTED_SHELLS = 8;
+
+function* commandCandidates(command: string, depth = 0): Iterable<string> {
+  yield command;
+  for (const words of shellCommands(command)) {
+    yield words.join(' ');
+    const index = executableIndex(words);
+    const executable = words[index];
+    if (executable === undefined) continue;
+    yield words.slice(index).join(' ');
+    const script = shells.has(posix.basename(executable)) ? shellScript(words, index + 1) : undefined;
+    if (script !== undefined && depth < MAX_NESTED_SHELLS) yield* commandCandidates(script, depth + 1);
+  }
+}
+
 function block(rule: WithOrigin<BlockedCommandRule | ProtectedPathRule>): GuardVerdict {
   return {
     action: 'block', reason: rule.reason, suggestedCommand: rule.suggestedCommand,
@@ -548,8 +563,10 @@ export function evaluateBashCommand(command: string, policy?: ResolvedPolicySet)
   const normalized = command.replace(/\\\r?\n/g, '');
   const core = findCoreRule(normalized);
   if (core) return block(core);
-  return evaluateRules(policy?.blockedCommands.filter((rule) => rule.origin.scope !== 'core'),
-    (rule) => matchesBlockedCommand(rule, normalized));
+  const packRules = policy?.blockedCommands.filter((rule) => rule.origin.scope !== 'core') ?? [];
+  if (packRules.length === 0) return { action: 'allow' };
+  const candidates = [...new Set(commandCandidates(normalized))];
+  return evaluateRules(packRules, (rule) => candidates.some((candidate) => matchesBlockedCommand(rule, candidate)));
 }
 
 export function evaluateWritePath(filePath: string, policy?: ResolvedPolicySet, repoRoot?: string): GuardVerdict {

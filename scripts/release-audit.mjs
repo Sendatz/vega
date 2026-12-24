@@ -87,6 +87,8 @@ const RETIRED_PUN_RULE = {
   regex: new RegExp(`\\b${['ket', 'chup'].join('')}\\b`, 'i'),
   message: 'Retired condiment pun found in release surface',
 };
+const RELEASE_SURFACE_RULES = [...CONTENT_RULES, RETIRED_PUN_RULE];
+const TAR_METADATA_TYPES = new Set(['x', 'g', 'L', 'K']);
 
 function isAllowedTarballPath(relPath) {
   if (FORBIDDEN_FILES.some((pattern) => pattern.test(relPath))) return false;
@@ -94,9 +96,12 @@ function isAllowedTarballPath(relPath) {
   return ALLOWED_PREFIXES.some((prefix) => relPath.startsWith(prefix));
 }
 
-function scanText(label, text, findings, rules = CONTENT_RULES) {
-  if (text.includes('\0')) return;
-  const lines = text.split(/\r?\n/);
+function scanText(label, text, findings, rules) {
+  const nulIndex = text.indexOf('\0');
+  if (nulIndex !== -1) {
+    findings.push(`${label}:${text.slice(0, nulIndex).split('\n').length} [release/nul-byte] NUL byte found in text content`);
+  }
+  const lines = text.replaceAll('\0', '').split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     for (const rule of rules) {
@@ -166,8 +171,7 @@ function auditRepoMetadata(findings) {
     for (const file of collectFiles(join(repoRoot, dir))) {
       const content = readFileSync(file, 'utf8');
       const label = relative(repoRoot, file);
-      scanText(label, content, findings);
-      if (dir === 'skills') scanText(label, content, findings, [RETIRED_PUN_RULE]);
+      scanText(label, content, findings, dir === 'skills' ? RELEASE_SURFACE_RULES : CONTENT_RULES);
     }
   }
   const retiredPunDocs = new Set(['README.md', 'README.ja.md', 'SECURITY.md', 'CHANGELOG.md']);
@@ -175,8 +179,7 @@ function auditRepoMetadata(findings) {
     const full = join(repoRoot, file);
     if (existsSync(full)) {
       const content = readFileSync(full, 'utf8');
-      scanText(file, content, findings);
-      if (retiredPunDocs.has(file)) scanText(file, content, findings, [RETIRED_PUN_RULE]);
+      scanText(file, content, findings, retiredPunDocs.has(file) ? RELEASE_SURFACE_RULES : CONTENT_RULES);
     }
   }
   return version;
@@ -271,7 +274,7 @@ function parseTarOctalField(block, start, len) {
   return Number.parseInt(raw, 8);
 }
 
-function tryReadSimpleTarGzEntriesSync(tarballPath) {
+function tryReadSimpleTarGzEntriesSync(tarballPath, disallowedEntries) {
   const st = statSync(tarballPath, { throwIfNoEntry: false });
   if (!st?.isFile() || st.size > 16 * 1024 * 1024) return undefined;
   let archive;
@@ -282,6 +285,7 @@ function tryReadSimpleTarGzEntriesSync(tarballPath) {
   }
   if (archive.length === 0 || archive.length % 512 !== 0) return undefined;
   const entries = [];
+  let hasExtendedMetadata = false;
   let offset = 0;
   while (offset + 512 <= archive.length) {
     const block = archive.subarray(offset, offset + 512);
@@ -309,7 +313,11 @@ function tryReadSimpleTarGzEntriesSync(tarballPath) {
       offset = nextOffset;
       continue;
     }
-    if (typeflag !== 0 && typeflag !== 0x30) return undefined;
+    if (TAR_METADATA_TYPES.has(String.fromCharCode(typeflag))) {
+      hasExtendedMetadata = true;
+      offset = nextOffset;
+      continue;
+    }
     const rawName = readTarFieldUtf8(block, 0, 100);
     if (!rawName) return undefined;
     let fullName = rawName;
@@ -317,6 +325,11 @@ function tryReadSimpleTarGzEntriesSync(tarballPath) {
       const prefix = readTarFieldUtf8(block, 345, 155);
       if (prefix === undefined) return undefined;
       if (prefix !== '') fullName = `${prefix}/${rawName}`;
+    }
+    if (typeflag !== 0 && typeflag !== 0x30) {
+      disallowedEntries.push(fullName.replace(/[\x00-\x1f\x7f]/g, '?'));
+      offset = nextOffset;
+      continue;
     }
     if (fullName.includes('\\') || /[\x00-\x1f\x7f]/.test(fullName) || posix.isAbsolute(fullName) || fullName.split('/').includes('..')) {
       return undefined;
@@ -326,53 +339,58 @@ function tryReadSimpleTarGzEntriesSync(tarballPath) {
     }
     offset = nextOffset;
   }
-  return entries;
+  return hasExtendedMetadata ? undefined : entries;
 }
 
-function auditTarball(tarballPath, findings) {
-  const inMemoryEntries = tryReadSimpleTarGzEntriesSync(tarballPath);
-  if (inMemoryEntries !== undefined) {
-    const files = [];
-    for (const entry of inMemoryEntries) {
-      const normalized = entry.name.replace(/^\.\//, '');
-      const rel = normalized.startsWith('package/') ? normalized.slice('package/'.length) : normalized;
-      if (!rel || rel.endsWith('/')) continue;
-      files.push(rel);
-      if (!isAllowedTarballPath(rel)) {
-        findings.push(`tarball:${rel}:1 [release/disallowed-file] Disallowed file in tarball: ${rel}`);
-      }
-      const content = entry.data.toString('utf8');
-      scanText(`tarball:${rel}`, content, findings);
-      scanText(`tarball:${rel}`, content, findings, [RETIRED_PUN_RULE]);
-    }
-    return files.length;
+function tarballLabel(entryName) {
+  return entryName.replace(/^\.\//, '').replace(/^package\//, '');
+}
+
+function reportDisallowedEntry(entryName, findings) {
+  const rel = tarballLabel(entryName);
+  findings.push(`tarball:${rel}:1 [release/disallowed-entry-type] Only regular files and directories are allowed in tarball: ${rel}`);
+}
+
+function auditTarballFile(entryName, data, findings) {
+  const rel = tarballLabel(entryName);
+  if (!isAllowedTarballPath(rel)) {
+    findings.push(`tarball:${rel}:1 [release/disallowed-file] Disallowed file in tarball: ${rel}`);
   }
+  scanText(`tarball:${rel}`, data.toString('utf8'), findings, RELEASE_SURFACE_RULES);
+}
+
+function auditExtractedTree(dir, relDir, findings) {
+  let fileCount = 0;
+  for (const name of readdirSync(dir).sort()) {
+    const full = join(dir, name);
+    const rel = `${relDir}${name}`;
+    const st = lstatSync(full);
+    if (st.isDirectory()) {
+      fileCount += auditExtractedTree(full, `${rel}/`, findings);
+    } else if (st.isFile() && st.nlink === 1) {
+      auditTarballFile(rel, readFileSync(full), findings);
+      fileCount++;
+    } else {
+      reportDisallowedEntry(rel, findings);
+    }
+  }
+  return fileCount;
+}
+
+export function auditTarball(tarballPath, findings) {
+  const disallowedEntries = [];
+  const inMemoryEntries = tryReadSimpleTarGzEntriesSync(tarballPath, disallowedEntries);
+  for (const entryName of disallowedEntries) reportDisallowedEntry(entryName, findings);
+  if (inMemoryEntries !== undefined) {
+    for (const entry of inMemoryEntries) auditTarballFile(entry.name, entry.data, findings);
+    return inMemoryEntries.length;
+  }
+  if (disallowedEntries.length > 0) return 0;
 
   const extractDir = mkdtempSync(join(tmpdir(), 'svega-audit-extract-'));
   try {
-    const listed = execFileSync('tar', ['-tzf', tarballPath], { encoding: 'utf8' })
-      .split(/\r?\n/)
-      .map((entry) => entry.trim())
-      .filter(Boolean);
-
     execFileSync('tar', ['-xzf', tarballPath, '-C', extractDir]);
-
-    const files = [];
-    for (const entry of listed) {
-      const normalized = entry.replace(/^\.\//, '');
-      const rel = normalized.startsWith('package/') ? normalized.slice('package/'.length) : normalized;
-      if (!rel || rel.endsWith('/')) continue;
-      const full = join(extractDir, normalized);
-      if (!existsSync(full) || !statSync(full).isFile()) continue;
-      files.push(rel);
-      if (!isAllowedTarballPath(rel)) {
-        findings.push(`tarball:${rel}:1 [release/disallowed-file] Disallowed file in tarball: ${rel}`);
-      }
-      const content = readFileSync(full, 'utf8');
-      scanText(`tarball:${rel}`, content, findings);
-      scanText(`tarball:${rel}`, content, findings, [RETIRED_PUN_RULE]);
-    }
-    return files.length;
+    return auditExtractedTree(extractDir, '', findings);
   } finally {
     rmSync(extractDir, { recursive: true, force: true });
   }
