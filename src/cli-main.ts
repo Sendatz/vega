@@ -6058,28 +6058,24 @@ async function workLand(
     };
     const updated = await updateWorkStore(state.storePath, (store) => {
       const current = findWorkItemOrThrow(store, storedId);
+      const observed = {
+        ...applyLanding(item, landing, current.updatedAt),
+        history: [...item.history, { at: current.updatedAt, from: 'review-passed', to: 'merged', cause: 'observed' }],
+      };
+      if (mergeCommitSha !== undefined && isDeepStrictEqual(current, observed)) {
+        return { store, result: current };
+      }
       const nextItem = applyLanding(current, landing, now);
       return {
         store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
         result: nextItem,
       };
     });
-    if (updated.binding.ownership === 'vega') {
-      const fastClean = await tryIsWorktreeCleanAtHead(worktreeRoot);
-      const dirty = fastClean === true ? '' : fastClean === false ? 'dirty'
-        : (await execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all']).catch(() => 'dirty')).trim();
-      if (dirty.length === 0) {
-        await removeIsolatedWorktree({
-          repoRoot: state.root,
-          worktreeRoot,
-          jobId: basename(worktreeRoot),
-          branch: updated.binding.branch,
-          baseSha: updated.binding.baseSha,
-        }, { deleteBranch: false }).catch(() => undefined);
-      }
-    }
+    const claimed = clearStaleActiveRun(updated).activeRun !== undefined;
+    const retained = await releaseTaskWorktree(state.root, updated.binding, patch.headSha, claimed);
     const nextLine = 'svega task status';
-    args.print({ item: updated, impact, result, risk: riskVerdict, next: nextLine }, `${formatLandingReportText(impact, result)}\nnext: ${nextLine}`);
+    const lines = [formatLandingReportText(impact, result), ...retainedWorktreeLines(retained), `next: ${nextLine}`];
+    args.print({ item: updated, impact, result, risk: riskVerdict, ...retained, next: nextLine }, lines.join('\n'));
     return 0;
   }
 
@@ -6111,6 +6107,42 @@ async function workLand(
   return 1;
 }
 
+interface RetainedWorktree {
+  readonly keptWorktree?: string;
+  readonly unconfirmedWorktree?: string;
+}
+
+async function releaseTaskWorktree(
+  repoRoot: string,
+  binding: WorkBinding,
+  expectedHeadSha: string,
+  claimed: boolean,
+): Promise<RetainedWorktree> {
+  if (binding.ownership !== 'vega') return {};
+  const { worktreeRoot, branch, baseSha } = binding;
+  const fastClean = await tryIsWorktreeCleanAtHead(worktreeRoot).catch(() => undefined);
+  const dirty = fastClean === true ? '' : fastClean === false ? 'dirty'
+    : await execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all']).catch(() => 'dirty');
+  const headSha = await resolveCommit(worktreeRoot, 'HEAD').catch(() => '');
+  if (!claimed && headSha === expectedHeadSha && dirty.trim().length === 0) {
+    await removeIsolatedWorktree({
+      repoRoot, worktreeRoot, jobId: basename(worktreeRoot), branch, baseSha,
+    }, { deleteBranch: false, expectedHeadSha }).catch(() => undefined);
+  }
+  try {
+    return lstatSync(worktreeRoot, { throwIfNoEntry: false }) === undefined ? {} : { keptWorktree: worktreeRoot };
+  } catch {
+    return { unconfirmedWorktree: worktreeRoot };
+  }
+}
+
+function retainedWorktreeLines({ keptWorktree, unconfirmedWorktree }: RetainedWorktree): readonly string[] {
+  return [
+    ...(keptWorktree === undefined ? [] : [`Kept worktree: ${keptWorktree}`]),
+    ...(unconfirmedWorktree === undefined ? [] : [`Could not confirm worktree removal: ${unconfirmedWorktree}`]),
+  ];
+}
+
 async function workStop(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
   const rawId = required(args.positionals[1], 'Task ID');
   const rawReason = required(args.value('reason'), '--reason');
@@ -6131,46 +6163,13 @@ async function workStop(args: Invocation, state: Awaited<ReturnType<typeof workS
     };
   });
 
-  let keptWorktree: string | undefined;
-  let unconfirmedWorktree: string | undefined;
-  if (stopped.binding.ownership === 'vega') {
-    const wtRoot = stopped.binding.worktreeRoot;
-    const [headSha, fastClean] = await Promise.all([
-      resolveCommit(wtRoot, 'HEAD').catch(() => ''),
-      tryIsWorktreeCleanAtHead(wtRoot),
-    ]);
-    const dirty = fastClean === true ? '' : fastClean === false ? 'dirty'
-      : await execGit(wtRoot, ['status', '--porcelain', '--untracked-files=all']).catch(() => 'dirty');
-    if (!claimed && headSha === stopped.binding.baseSha && dirty.trim().length === 0) {
-      await removeIsolatedWorktree({
-        repoRoot: state.root,
-        worktreeRoot: wtRoot,
-        jobId: basename(wtRoot),
-        branch: stopped.binding.branch,
-        baseSha: stopped.binding.baseSha,
-      }, { deleteBranch: false }).catch(() => undefined);
-      try {
-        if (lstatSync(wtRoot, { throwIfNoEntry: false }) !== undefined) keptWorktree = wtRoot;
-      } catch {
-        unconfirmedWorktree = wtRoot;
-      }
-    } else {
-      keptWorktree = wtRoot;
-    }
-  }
-
+  const retained = await releaseTaskWorktree(state.root, stopped.binding, stopped.binding.baseSha, claimed);
   const lines = [
     `${formatTaskLabel(stopped)} · Stopped (${reason})`,
-    ...(keptWorktree === undefined ? [] : [`Kept worktree: ${keptWorktree}`]),
-    ...(unconfirmedWorktree === undefined ? [] : [`Could not confirm worktree removal: ${unconfirmedWorktree}`]),
+    ...retainedWorktreeLines(retained),
     'next: svega task status',
   ];
-  args.print({
-    item: stopped,
-    ...(keptWorktree === undefined ? {} : { keptWorktree }),
-    ...(unconfirmedWorktree === undefined ? {} : { unconfirmedWorktree }),
-    next: 'svega task status',
-  }, lines.join('\n'));
+  args.print({ item: stopped, ...retained, next: 'svega task status' }, lines.join('\n'));
   return 0;
 }
 

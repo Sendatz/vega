@@ -10,7 +10,8 @@ import { dirname, join } from 'node:path';
 
 import type test from 'node:test';
 
-import { hermeticGitEnv, initCommittedGitRepo, runCliInProcess, linkHostTools } from './cli-test-runner.test.fixture.js';
+import { hermeticGitEnv, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { linkHostTools } from './host-tools.test.fixture.js';
 
 import { tryExecGitSyncInProcess } from './core/git.js';
 

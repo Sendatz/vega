@@ -5,7 +5,8 @@ import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkS
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
-import { initCommittedGitRepo, initEmptyMainGitRepo, runCliInProcess, linkHostTools } from './cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo, initEmptyMainGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { linkHostTools } from './host-tools.test.fixture.js';
 import { copyTemplateDirSync, resolveCachePaths } from './core/cache.js';
 import { tryExecGitSyncInProcess, tryRefreshWorktreeIndexStatCacheSync } from './core/git.js';
 import { findingFingerprint } from './core/ratchet.js';

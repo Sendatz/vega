@@ -1,6 +1,6 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, symlinkSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, relative, resolve } from 'node:path';
@@ -10,7 +10,7 @@ import vm from 'node:vm';
 import { tryRunInstalledFakeGhInProcess } from './cli-landing.test.fixture.js';
 import { runCli, type CliIO } from './cli-main.js';
 import { copyTemplateDirSync } from './core/cache.js';
-import { resolvedInitialSystemGitPath, tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync } from './core/git.js';
+import { tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync } from './core/git.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { withAmbientEnv } from './core/signing-env.js';
 import { defaultWorkExecutor, immediateWorkExecResult, markImmediateWorkExecutor, type WorkExecResult, type WorkExecutor } from './runners/work.js';
@@ -18,7 +18,6 @@ import { defaultWorkExecutor, immediateWorkExecResult, markImmediateWorkExecutor
 const execFileAsync = promisify(execFile);
 const cliEntrypoint = fileURLToPath(new URL('./cli.js', import.meta.url));
 
-let cachedGitBinary: string | undefined;
 let templateRootDir: string | undefined;
 let emptyMainGitTemplate: string | undefined;
 const seenCommittedRepoKeys = new Set<string>();
@@ -35,40 +34,6 @@ function ensureTemplateRoot(): string {
     });
   }
   return templateRootDir;
-}
-
-export function cachedRealGitPath(): string {
-  if (cachedGitBinary === undefined) {
-    const initial = resolvedInitialSystemGitPath();
-    if (initial !== undefined) {
-      cachedGitBinary = initial;
-      return cachedGitBinary;
-    }
-    if (process.platform !== 'win32') {
-      for (const dir of (process.env.PATH ?? '').split(delimiter)) {
-        if (!dir) continue;
-        const candidate = join(dir, 'git');
-        const st = statSync(candidate, { throwIfNoEntry: false });
-        if (st?.isFile() && (st.mode & 0o111) !== 0) {
-          cachedGitBinary = candidate;
-          return cachedGitBinary;
-        }
-      }
-    }
-    const cmd = process.platform === 'win32' ? 'where' : 'which';
-    const raw = execFileSync(cmd, ['git'], { encoding: 'utf8' }).trim();
-    cachedGitBinary = raw.split(/\r?\n/)[0]?.trim() ?? 'git';
-  }
-  return cachedGitBinary;
-}
-
-export function linkHostTools(bin: string): NodeJS.ProcessEnv {
-  if (process.platform === 'win32') {
-    return { PATH: [bin, dirname(process.execPath), dirname(cachedRealGitPath())].join(delimiter), ComSpec: process.env.ComSpec };
-  }
-  symlinkSync(process.execPath, join(bin, 'node'));
-  symlinkSync(cachedRealGitPath(), join(bin, 'git'));
-  return { PATH: bin };
 }
 
 export function shellScript(command: string, args: readonly string[]): string | undefined {
