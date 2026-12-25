@@ -12,7 +12,7 @@ Keep unrelated causes distinct. Never reuse a key to make two failures match. A 
 
 Describe the failure, then add these lines without indentation, using real line breaks:
 
-- `Invariant:` is required. It is a stable, nonsecret key for the broken rule, such as `request.single-effect`. Keys are case-sensitive, start with a letter or digit, use only letters, digits, `.`, `_`, `:`, `/`, and `-`, and have at most 128 characters.
+- `Invariant:` is required. It is a stable, nonsecret key for the broken rule, such as `request.single-effect`. Keys are case-sensitive, start with a letter or digit, use only letters, digits, `.`, `_`, `:`, `/`, and `-`, and have at most 128 characters. Here letters and digits mean ASCII `A-Z`, `a-z`, and `0-9`.
 - `Feature:` is optional and uses the same characters. Set the same value on both failures or omit it on both.
 - `Repro:` is optional. It is a safe, one-line counterexample of at most 256 characters.
 
@@ -21,21 +21,21 @@ Use each label at most once. These two summaries illustrate the format for two v
 First failed review:
 
 ```text
-A retried order request created a second order.
+A repeated order request created a second order instead of returning the first one.
 
 Invariant: request.single-effect
 Feature: feature.order-submit
-Repro: Submit one order twice with the same request key; two orders exist.
+Repro: Send one order request twice with the same request key, and two orders are created.
 ```
 
 Second failed review, after a fix and passing checks:
 
 ```text
-A retry after a client timeout still created a second order.
+After the fix, a retry that followed a client timeout still created a second order.
 
 Invariant: request.single-effect
 Feature: feature.order-submit
-Repro: Time out the first response, then retry with the same key; two orders exist.
+Repro: Drop the first response at the client, retry with the same request key, and two orders are created.
 ```
 
 ## Record the review

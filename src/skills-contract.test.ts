@@ -384,9 +384,15 @@ test('skills contract: documented failed-review summaries produce advice only fo
 
   const advice = advise(first, second);
   assert.equal(advice?.invariant, 'request.single-effect');
-  assert.equal(advice?.counterexample, 'Time out the first response, then retry with the same key; two orders exist.');
+  assert.equal(advice?.counterexample, 'Drop the first response at the client, retry with the same request key, and two orders are created.');
+  assert.deepEqual(advice, {
+    invariant: 'request.single-effect',
+    counterexample: 'Drop the first response at the client, retry with the same request key, and two orders are created.',
+    proposal: 'Make request.single-effect impossible through an API or type boundary, and keep a failing counterexample as a regression test.',
+  });
 
   assert.equal(advise(first, second.replace(/^Invariant: .*$/m, 'Invariant: response.ordered')), undefined);
+  assert.equal(advise(first, second.replace(/^Feature: .*$/m, 'Feature: feature.order-cancel')), undefined);
   assert.equal(advise(first, second.replace(/^Feature: .*\n/m, '')), undefined);
   assert.equal(advise(first, 'The test database did not start, so no product cause is verified.'), undefined);
 });
