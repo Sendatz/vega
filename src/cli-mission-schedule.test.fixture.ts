@@ -181,10 +181,14 @@ export async function setup(t: TestContext, { allTestsSkipped = false }: { reado
     return { exitCode: 1, stdout: '', stderr: `unexpected command: ${spec.command}` };
   };
 
-  const run = async (...args: string[]) => runCliInProcess(
-    [...args, '--cwd', repo, '--home', home],
-    { cwd: repo, env, timeoutMs: 110_000, commandExecutor: scheduleCommandExecutor },
-  );
+  const run = async (...args: string[]) => {
+    assert.equal(pairWaiters.length, 0, 'an earlier run left a job waiting for its pair');
+    pairIds.clear();
+    return runCliInProcess(
+      [...args, '--cwd', repo, '--home', home],
+      { cwd: repo, env, timeoutMs: 110_000, commandExecutor: scheduleCommandExecutor },
+    );
+  };
   const manifest = join(root, 'jobs.json');
   const runJobs = async (jobs: readonly AgentJobSpec[], ...args: string[]) => {
     writeFileSync(manifest, JSON.stringify(jobs));
@@ -226,11 +230,11 @@ export async function setup(t: TestContext, { allTestsSkipped = false }: { reado
   };
   const reviews = () => reviewLog.slice();
   const events = () => eventLog.slice();
-  const dispatchWaves = () => {
+  const dispatchWaves = (from = 0) => {
     const waves: string[][] = [];
     let active = new Set<string>();
     let wave: string[] = [];
-    for (const event of events()) {
+    for (const event of events().slice(from)) {
       const [action, id] = event.split(' ');
       assert.ok(id);
       if (action === 'start') {
@@ -247,10 +251,11 @@ export async function setup(t: TestContext, { allTestsSkipped = false }: { reado
     return waves;
   };
   const assertParity = async (jobs: readonly AgentJobSpec[], expected: readonly (readonly string[])[]) => {
+    const before = events().length;
     assert.deepEqual(await planWaves(jobs), expected);
     const { code } = await runJobs(jobs, '--parallel', '2');
     assert.equal(code, 0);
-    assert.deepEqual(dispatchWaves(), expected.map((wave) => [...wave].sort()));
+    assert.deepEqual(dispatchWaves(before), expected.map((wave) => [...wave].sort()));
   };
   return { root, repo, git, jobRun, runJobs, reviews, events, dispatchWaves, assertParity, run, manifest, proof, cache: env.SVEGA_CACHE_DIR };
 }
