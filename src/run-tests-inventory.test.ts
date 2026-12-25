@@ -10,8 +10,21 @@ interface Selection {
   readonly inventory: readonly string[];
 }
 
+interface InventoryModule {
+  readonly gitPaths: (args: readonly string[], git: (args: readonly string[]) => string) => readonly string[];
+  readonly missingTests: (selection: Selection, root: string) => Promise<readonly string[]>;
+}
+
 const phase5 = 'dist/phase5-mutants.test.js';
 const here = 'dist/here.test.js';
+const portableNames = ['dir/日本語', '日付', 'f\u00fcr', ' lead'];
+const posixNames = ['tab\there', 'two\nlines', '\n', '"quoted"', 'back\\slash'];
+const specialNames = process.platform === 'win32' ? portableNames : [...portableNames, ...posixNames];
+
+async function loadInventory(): Promise<InventoryModule> {
+  const module: InventoryModule = await import(new URL('../scripts/test-inventory.mjs', import.meta.url).href);
+  return module;
+}
 
 function createRoot(t: TestContext, files: readonly string[]): string {
   const root = mkdtempSync(join(tmpdir(), 'svega-test-inventory-'));
@@ -25,9 +38,8 @@ function createRoot(t: TestContext, files: readonly string[]): string {
 }
 
 async function findMissing(root: string, selection: Partial<Selection>): Promise<readonly string[]> {
-  const module: { missingTests: (selection: Selection, root: string) => Promise<readonly string[]> } =
-    await import(new URL('../scripts/test-inventory.mjs', import.meta.url).href);
-  return module.missingTests({ explicit: [], changed: [], inventory: [phase5, here], ...selection }, root);
+  const { missingTests } = await loadInventory();
+  return missingTests({ explicit: [], changed: [], inventory: [phase5, here], ...selection }, root);
 }
 
 test('explicit files and matching globs are accepted without a full build', async (t) => {
@@ -65,6 +77,37 @@ test('compiled, deleted and non-test changes keep the existing selection', async
   const changed = ['src/here.test.ts', 'src/deleted.test.ts', 'src/helper.ts', 'src/here.test.fixture.ts', 'README.md'];
   assert.deepEqual(await findMissing(root, { changed }), []);
   assert.deepEqual(await findMissing(root, { changed: [] }), []);
+});
+
+test('Git lookups request NUL-separated names and keep them exact', async () => {
+  const { gitPaths } = await loadInventory();
+  const names = [...portableNames, ...posixNames, 'trail ', 'end\n', 'plain.ts'];
+  for (const [command, ...rest] of [['diff', '--name-only', 'HEAD'], ['ls-files', '--others', '--exclude-standard']] as const) {
+    const calls: (readonly string[])[] = [];
+    const paths = gitPaths([command, ...rest], (args) => {
+      calls.push(args);
+      return names.map((name) => `${name}\0`).join('');
+    });
+    assert.deepEqual(paths, names);
+    assert.deepEqual(calls, [[command, '-z', ...rest]]);
+    assert.deepEqual(gitPaths([command, ...rest], () => ''), []);
+  }
+});
+
+test('changed tests with special names are reported until they are compiled', async (t) => {
+  const { gitPaths } = await loadInventory();
+  const sources = specialNames.map((name) => `src/${name}.test.ts`);
+  const compiled = specialNames.map((name) => `dist/${name}.test.js`);
+  const root = createRoot(t, sources);
+  const changed = gitPaths(['diff', '--name-only', 'HEAD'], () => [...sources, 'src/削除.test.ts', ''].join('\0'));
+  assert.deepEqual(await findMissing(root, { changed }), compiled);
+  assert.deepEqual(await findMissing(root, { changed, inventory: [phase5, ...compiled] }), []);
+});
+
+test('a compiled test is accepted when Git composes its decomposed file name', async (t) => {
+  const compiled = 'dist/fu\u0308r.test.js';
+  const root = createRoot(t, ['src/fu\u0308r.test.ts', compiled]);
+  assert.deepEqual(await findMissing(root, { changed: ['src/f\u00fcr.test.ts'], inventory: [phase5, compiled] }), []);
 });
 
 test('full and changed runs require the Phase 5 test', async (t) => {

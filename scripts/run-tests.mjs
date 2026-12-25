@@ -10,7 +10,7 @@ import {
 import { computeTestModuleFootprints } from '../dist/core/test-module-footprint.js';
 import { buildSharedObserverRuntimeSource } from '../dist/runners/test-budget-preload-source.js';
 import { createGlobalStateGuard } from '../dist/runners/test-global-state.js';
-import { missingTests, phase5File } from './test-inventory.mjs';
+import { gitPaths, missingTests, phase5File } from './test-inventory.mjs';
 
 const unsplitFiles = new Set([
   phase5File,
@@ -339,10 +339,9 @@ function buildBalancedWorkerShards(files, workerCount, cached) {
 }
 
 function gitChangedFiles(explicitBase) {
-  const run = (args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const run = (args) => gitPaths(args, (gitArgs) => (
+    execFileSync('git', gitArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+  ));
   const changed = new Set([
     ...run(['diff', '--name-only', 'HEAD']),
     ...run(['diff', '--name-only', '--cached']),
@@ -399,12 +398,13 @@ async function selectAffectedTests(inventory, changed) {
       dependents.add(file);
     }
   }
+  const escapedInImports = /[^ -~]|["\\]/;
   const queue = [];
   const visited = new Set();
   for (const srcPath of changed) {
     if (srcPath.startsWith('src/') && /\.[cm]?[jt]sx?$/.test(srcPath) && !/\.d\.[cm]?ts$/.test(srcPath)) {
       const distPath = 'dist/' + srcPath.slice('src/'.length).replace(/\.[cm]?tsx?$/, '.js');
-      if (!distSet.has(distPath)) {
+      if (!distSet.has(distPath) || escapedInImports.test(distPath)) {
         return inventory;
       }
       if (!visited.has(distPath)) {
