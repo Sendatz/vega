@@ -64,11 +64,13 @@ export function holdInterrupts(host: BoundedHost = systemHost): { readonly host:
   const stopListening = host.onInterrupt((signal) => { held ??= signal; });
   return {
     host: {
-      ...host,
       spawn: (request) => {
         if (held !== undefined) throw Object.assign(new Error(`Interrupted by ${held}`), { code: held });
         return host.spawn(request);
       },
+      after: (ms, run) => host.after(ms, run),
+      killTree: (child) => { host.killTree(child); },
+      onInterrupt: (run) => host.onInterrupt(run),
       reraise: () => undefined,
     },
     release: () => {

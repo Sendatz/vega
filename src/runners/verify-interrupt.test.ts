@@ -8,7 +8,8 @@ import { syncBuiltinESMExports } from 'node:module';
 import { basename, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { VerifyPackConfig } from '../types.js';
-import { runBounded, type BoundedHost } from './bounded-command.js';
+import { runBounded, type BoundedChild, type BoundedCommand, type BoundedHost } from './bounded-command.js';
+import type { OwnedProcess } from './process-tree.js';
 import { fixture } from './specialized-runners.test.fixture.js';
 import { runUiVerify, type VerifyReport } from './verify.js';
 
@@ -24,6 +25,16 @@ class FakeChild extends EventEmitter {
     this.emit('exit', code, null);
     this.emit('close', code, null);
   }
+}
+
+class InstanceHost implements BoundedHost {
+  readonly #host: BoundedHost;
+  constructor(host: BoundedHost) { this.#host = host; }
+  spawn(request: BoundedCommand): BoundedChild { return this.#host.spawn(request); }
+  after(ms: number, run: () => void): () => void { return this.#host.after(ms, run); }
+  killTree(child: OwnedProcess): void { this.#host.killTree(child); }
+  onInterrupt(run: Interrupt): () => void { return this.#host.onInterrupt(run); }
+  reraise(signal: NodeJS.Signals): void { this.#host.reraise(signal); }
 }
 
 interface Launched {
@@ -58,9 +69,11 @@ async function setup(t: TestContext) {
   });
   const verify = (host: BoundedHost, packConfig: VerifyPackConfig = {}) =>
     runUiVerify({ worktreeRoot, cachePaths, configPath, packConfig, host });
-  const launch = (packConfig?: VerifyPackConfig) => new Promise<Launched>((resolve) => {
+  const launch = (
+    packConfig?: VerifyPackConfig, wrap: (host: BoundedHost) => BoundedHost = (host) => host,
+  ) => new Promise<Launched>((resolve) => {
     const child = new FakeChild();
-    const done: Promise<VerifyReport> = verify(hostFor(({ env }) => {
+    const done: Promise<VerifyReport> = verify(wrap(hostFor(({ env }) => {
       const cacheDir = env.PLAYWRIGHT_TRANSFORM_CACHE_DIR;
       const reportPath = env.SVEGA_REPORT_PATH;
       assert.ok(cacheDir && reportPath);
@@ -68,7 +81,7 @@ async function setup(t: TestContext) {
       writeFileSync(reportPath, '{}');
       resolve({ child, cacheDir, reportPath, done });
       return child;
-    }), packConfig);
+    })), packConfig);
   });
   return {
     root, hostFor, verify, launch, caches, delivered,
@@ -106,6 +119,25 @@ for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) {
     assert.deepEqual(delivered, []);
     assert.equal(errorOf(await done), `Interrupted by ${signal}`);
     assert.deepEqual(delivered, [{ signal, caches: [] }]);
+    assert.equal(readFileSync(reportPath, 'utf8'), '{}');
+    assertReleased();
+  });
+}
+
+const instanceRuns = [
+  ['a normal', undefined, 'pass', 0],
+  ['an interrupted', 'SIGTERM', 'Interrupted by SIGTERM', 1],
+] as const;
+
+for (const [name, signal, outcome, expectedKills] of instanceRuns) {
+  test(`a class instance host with private state supports ${name} UI verification`, async (t) => {
+    const { launch, interrupt, caches, delivered, kills, assertReleased } = await setup(t);
+    const { child, reportPath, done } = await launch({}, (host) => new InstanceHost(host));
+    if (signal !== undefined) interrupt(signal);
+    child.end(0);
+    assert.equal(errorOf(await done), outcome);
+    assert.deepEqual([caches(), kills()], [[], expectedKills]);
+    assert.deepEqual(delivered, signal === undefined ? [] : [{ signal, caches: [] }]);
     assert.equal(readFileSync(reportPath, 'utf8'), '{}');
     assertReleased();
   });
