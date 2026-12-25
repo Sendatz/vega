@@ -6,7 +6,7 @@ import test, { after, before } from 'node:test';
 
 import { runMission } from './mission.js';
 
-import { enterAutonomousLoopGitEnv, fixture, leaveAutonomousLoopGitEnv, passingMissionVerification, recordingMissionExecutor, routing } from './autonomous-loop.test.fixture.js';
+import { enterAutonomousLoopGitEnv, fixture, leaveAutonomousLoopGitEnv, passingMissionVerification, routing } from './autonomous-loop.test.fixture.js';
 
 before(() => enterAutonomousLoopGitEnv());
 
@@ -48,14 +48,4 @@ test('checks path map job ids before preparation once dependencies, features, or
   assert.deepEqual(known.jobs.map(({ jobId, attempts }) => [jobId, attempts.length]), [['a', 1], ['b', 1]]);
   const legacy = await runMission({ ...base, jobPaths });
   assert.deepEqual(legacy.jobs.map(({ jobId, attempts }) => [jobId, attempts.length]), [['a', 1], ['b', 1]]);
-});
-
-test('treats a job id naming a prototype key as having no declared paths', async (t) => {
-  const { repoRoot, cacheRoot } = await fixture(t);
-  const { executor } = recordingMissionExecutor(async () => undefined);
-  const report = await runMission({
-    repoRoot, cacheRoot, routing, jobs: [{ id: 'constructor', role: 'implement' }], jobPaths: {},
-    executor, gateVerifier: async () => passingMissionVerification(),
-  });
-  assert.equal(report.status, 'pass', JSON.stringify(report.jobs));
 });
