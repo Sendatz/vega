@@ -201,6 +201,12 @@ Exit 0 means healthy for the checks requested. Exit 2 means pending or incomplet
 Exit 1 signals a confirmed failure, regression or command error, including a hold recording error.
 Keep the JSON report outside the checkout. A revert recommendation is advice only.
 
+With `--recheck-features`, `verdict.status` is `investigate-feature` when CI is proven, requested release checks pass or
+none were requested, and the recheck confirms a feature regression. The exit code is 1 and no revert is recommended.
+Inspect `features.regressed` and `features.reasons` in the JSON report. Check `features.unproven` and `features.unscoped`
+for proof that is also missing. CI failures, release failures and incomplete checks keep their own status, so inspect
+`features` in those reports too.
+
 ### Resolve a hold with fresh proof
 
 ```text

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { assessLandedResult } from './cli-landed-result.js';
+import { assessLandedResult, landedSummaryText } from './cli-landed-result.js';
 import type { LandedChecks, PostMergeCheckRun, PostMergeWatchInput } from './core/post-merge-watch.js';
 import type { LandedRecheck } from './runners/post-merge-recheck.js';
 
@@ -197,4 +197,97 @@ test('keeps missing required checks unproven after cause normalization', () => {
   const result = assessLandedResult(input({ checks: [], expectedChecks: ['build'] }), [], features());
   assert.deepEqual(result.ci, checks('not-proven', [], ['build']));
   assert.equal(result.exitCode, 2);
+});
+
+test('reports a confirmed feature regression for investigation instead of healthy', () => {
+  const regressions: readonly Partial<LandedRecheck>[] = [
+    { status: 'regressed', regressed: ['search'] },
+    { status: 'regressed' },
+    { regressed: ['search'] },
+  ];
+  const watches = [
+    input(),
+    input({ checks: [completed('build', 'success'), completed('publish', 'success')], releaseChecks: ['publish'] }),
+  ];
+  for (const watch of watches) {
+    for (const regression of regressions) {
+      const result = assessLandedResult(watch, [], features({ ...regression, reasons: ['private driver output'] }));
+      assert.equal(result.verdict.status, 'investigate-feature');
+      assert.equal(result.verdict.summary, 'PR #12 on feature/example: feature regression confirmed, investigate the feature');
+      assert.deepEqual(result.verdict.failedChecks, []);
+      assert.deepEqual(result.verdict.causes.failed, []);
+      assert.equal(result.verdict.revertCommand, undefined);
+      assert.equal(result.verdict.revertBranch, undefined);
+      assert.equal(result.healthy, false);
+      assert.equal(result.exitCode, 1);
+    }
+  }
+});
+
+test('tells a regression with missing feature proof apart from missing proof alone', () => {
+  const gaps: readonly Partial<LandedRecheck>[] = [{ unproven: ['checkout'] }, { unscoped: true }];
+  for (const gap of gaps) {
+    const mixed = assessLandedResult(input(), [], features({ ...gap, status: 'regressed', regressed: ['search'] }));
+    assert.equal(mixed.verdict.status, 'investigate-feature');
+    assert.match(mixed.verdict.summary, /feature regression confirmed, investigate the feature\. Some feature proof is also missing\.$/);
+    assert.equal(mixed.exitCode, 1);
+
+    const missing = assessLandedResult(input(), [], features({ ...gap, status: 'not-proven' }));
+    assert.equal(missing.verdict.status, 'pending');
+    assert.doesNotMatch(missing.verdict.summary, /regression|all checks passed/);
+    assert.equal(missing.exitCode, 2);
+  }
+});
+
+test('keeps CI and release diagnoses ahead of a feature regression', () => {
+  const regression = features({ status: 'regressed', regressed: ['search'] });
+  const build = completed('build', 'success');
+  const cases: readonly {
+    readonly watch: PostMergeWatchInput;
+    readonly problems?: readonly string[];
+    readonly status: string;
+  }[] = [
+    { watch: input({ checks: [completed('build', 'failure')] }), status: 'revert-recommended' },
+    { watch: input({ checks: [build, completed('publish', 'failure')], releaseChecks: ['publish'] }), status: 'investigate-release' },
+    { watch: input({ checks: [build, running('publish')], releaseChecks: ['publish'] }), status: 'pending' },
+    { watch: input({ checks: [build, completed('publish', 'skipped')], releaseChecks: ['publish'] }), status: 'pending' },
+    { watch: input({ checks: [build, completed('docs', 'skipped')] }), status: 'pending' },
+    { watch: input(), problems: ['lookup failed'], status: 'pending' },
+  ];
+  for (const { watch, problems = [], status } of cases) {
+    const result = assessLandedResult(watch, problems, regression);
+    assert.equal(result.verdict.status, status, JSON.stringify(watch.checks));
+    assert.doesNotMatch(result.verdict.summary, /all checks passed/);
+    assert.equal(result.healthy, false);
+    assert.equal(result.exitCode, 1);
+  }
+});
+
+const mismatch = 'mismatch: Observed JSON does not match the expected value.';
+const missingObservation = 'missing: The observation is missing.';
+
+test('prints each recheck detail unchanged on its own line after the verdict', () => {
+  const cases: readonly {
+    readonly reasons: readonly string[];
+    readonly problems: readonly string[];
+    readonly details: readonly string[];
+  }[] = [
+    { reasons: [mismatch], problems: [], details: [mismatch] },
+    { reasons: [mismatch, missingObservation], problems: [], details: [mismatch, missingObservation] },
+    { reasons: [], problems: ['private transport error'], details: ['Check lookup incomplete (1 problem)'] },
+    { reasons: [missingObservation], problems: ['one', 'two'], details: [missingObservation, 'Check lookup incomplete (2 problems)'] },
+    { reasons: [], problems: [], details: [] },
+  ];
+  for (const { reasons, problems, details } of cases) {
+    const result = assessLandedResult(input(), problems, features({ reasons }));
+    assert.deepEqual(landedSummaryText(result, false).split('\n'), [result.verdict.summary, ...details]);
+  }
+});
+
+test('starts hold text on a new line only when recheck details precede it', () => {
+  const detailed = assessLandedResult(input(), [], features({ reasons: [mismatch] }));
+  assert.equal(landedSummaryText(detailed, true), `${detailed.verdict.summary}\n${mismatch}\n`);
+
+  const plain = assessLandedResult(input(), [], features());
+  assert.equal(landedSummaryText(plain, true), plain.verdict.summary);
 });

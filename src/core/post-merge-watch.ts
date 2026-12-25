@@ -19,7 +19,7 @@ export interface PostMergeWatchInput {
 }
 
 export interface PostMergeWatchVerdict {
-  readonly status: 'pending' | 'healthy' | 'revert-recommended' | 'investigate-release';
+  readonly status: 'pending' | 'healthy' | 'revert-recommended' | 'investigate-release' | 'investigate-feature';
   readonly failedChecks: readonly string[];
   readonly causes: PostMergeCauseSummary;
   readonly revertBranch?: string;
@@ -170,6 +170,10 @@ export interface LandedFeatureScope {
   readonly regressed: readonly string[];
   readonly unproven: readonly string[];
   readonly unscoped: boolean;
+}
+
+export function hasFeatureRegression({ status, regressed }: LandedFeatureScope): boolean {
+  return status === 'regressed' || regressed.length > 0;
 }
 
 export function planLandedHolds(
