@@ -41,7 +41,10 @@ test('creates Git worktrees under the cache and preserves dirty job files', asyn
   await assert.rejects(removeIsolatedWorktree(handle, { deleteBranch: true }), /modified|dirty/i);
   assert.equal(await readFile(join(handle.worktreeRoot, 'example.txt'), 'utf8'), 'job edit');
   await execGit(handle.worktreeRoot, ['restore', 'example.txt']);
-  await removeIsolatedWorktree(handle, { deleteBranch: true });
+  const otherHead = '0'.repeat(40);
+  await assert.rejects(removeIsolatedWorktree(handle, { deleteBranch: true, expectedHeadSha: otherHead }), new RegExp(`is no longer at ${otherHead}$`));
+  assert.equal(await readFile(join(handle.worktreeRoot, 'example.txt'), 'utf8'), 'base');
+  await removeIsolatedWorktree(handle, { deleteBranch: true, expectedHeadSha: handle.baseSha });
   await removeIsolatedWorktree(handle, { deleteBranch: true });
   assert.doesNotMatch(await execGit(repoRoot, ['worktree', 'list']), /audit-42/);
   assert.doesNotMatch(await execGit(repoRoot, ['branch', '--list']), /audit-42/);
