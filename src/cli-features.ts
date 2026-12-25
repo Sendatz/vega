@@ -200,7 +200,11 @@ export async function checkReviewedCandidate(
     verification = {
       valid: budgetCheck.valid && recoveryCurrent,
       reasons: budgetCheck.valid && !recoveryCurrent
-        ? ['Automation holds were resolved since this budget was issued. Run svega pr verify-features again.']
+        ? [
+            'This budget receipt does not cover the resolved global and release holds. '
+            + 'Its check started before a hold was resolved or came from svega pr verify-budget. '
+            + `Run svega pr verify-features --pr ${input.prNumber} --by <reviewer> before an unattended landing.`,
+          ]
         : budgetCheck.reasons,
       candidateTreeSha: budgetCheck.candidateTreeSha,
       requiredFeatures: [],

@@ -128,7 +128,12 @@ test('resolved global and release holds block direct and queued landings until v
     const allowed = { valid: true, reasons: [], writes: merges };
     const blocked = {
       valid: false, writes: [],
-      reasons: ['Automation holds were resolved since this budget was issued. Run svega pr verify-features again.', 'evidence-unverified'],
+      reasons: [
+        'This budget receipt does not cover the resolved global and release holds. '
+        + 'Its check started before a hold was resolved or came from svega pr verify-budget. '
+        + 'Run svega pr verify-features --pr 42 --by <reviewer> before an unattended landing.',
+        'evidence-unverified',
+      ],
     };
 
     const ordinary = await issue();
@@ -151,6 +156,15 @@ test('resolved global and release holds block direct and queued landings until v
     const recovered = await issue();
     assert.equal(new Set([ordinary, late, recovered].map(({ testBudgetDigest }) => testBudgetDigest)).size, 3);
     assert.deepEqual(await land(), allowed, 'a receipt issued after both resolutions');
+
+    const replacement = await issueManually();
+    assert.equal(replacement.valid, true, replacement.reasons.join('\n'));
+    assert.equal(replacement.receipt?.receiptDigest, ordinary.testBudgetDigest);
+    assert.deepEqual(await land(), blocked, 'a manual receipt issued after both resolutions that replaced a current one');
+
+    const reissued = await issue();
+    assert.equal(reissued.testBudgetDigest, recovered.testBudgetDigest);
+    assert.deepEqual(await land(), allowed, 'verify-features run again after the manual receipt');
     assert.equal(existsSync(driverLog), false);
   });
 });
