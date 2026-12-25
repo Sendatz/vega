@@ -44,6 +44,7 @@ const outcomes = [
   ['a failed exit', () => exit(1), 'fail'],
   ['a timeout', () => exit(0, true), 'error'],
   ['a thrown executor', () => { throw new Error('synthetic'); }, 'error'],
+  ['a thrown null-prototype record', () => { throw Object.create(null); }, 'error'],
 ] as const;
 
 for (const [name, settle, status] of outcomes) {
@@ -119,6 +120,7 @@ const replacements = [
   ['a pass', () => exit(0), ''],
   ['a timeout', () => exit(0, true), 'Timed out after 7ms\n'],
   ['a thrown executor', () => { throw new Error('synthetic'); }, 'synthetic\n'],
+  ['a thrown null-prototype record', () => { throw Object.create(null); }, 'Unprintable thrown value.\n'],
 ] as const;
 
 for (const [name, settle, primary] of replacements) {

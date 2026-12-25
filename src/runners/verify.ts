@@ -140,7 +140,11 @@ async function removeCache(cache: Awaited<ReturnType<typeof allocateCache>>): Pr
 }
 
 function messageOf(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  try {
+    return String(error instanceof Error ? error.message : error);
+  } catch {
+    return 'Unprintable thrown value.';
+  }
 }
 
 export async function runUiVerify(options: {
@@ -181,6 +185,7 @@ export async function runUiVerify(options: {
     const plan: VerifyPlan = run.plan;
     const cache = await allocateCache(evidenceDir);
     let report: VerifyReport;
+    let cleanup: string | undefined;
     try {
       const env = withoutReceiptSigningKeys({
         ...ambientEnv(),
@@ -205,8 +210,9 @@ export async function runUiVerify(options: {
     } catch (error) {
       const missing = custom === undefined && error instanceof Error && 'code' in error && error.code === 'ENOENT';
       report = { ...plan, status: 'error', error: missing ? 'Playwright CLI was not found in the project or on PATH.' : messageOf(error) };
+    } finally {
+      cleanup = await removeCache(cache);
     }
-    const cleanup = await removeCache(cache);
     if (cleanup === undefined) return report;
     return { ...plan, status: 'error', error: report.status === 'error' ? `${report.error}\n${cleanup}` : cleanup };
   } catch (error) {
