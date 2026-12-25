@@ -212,14 +212,15 @@ for proof that is also missing. CI failures, release failures and incomplete che
 When one recording has two or more distinct valid incidents, Vega first publishes them together as one immutable batch.
 From then on every listed feature is held, even if the process stops or an individual hold cannot be written.
 
-- `holds` contains only incidents whose own record was confirmed. An incident reported in `holdErrors` can still be active through its batch. `svega pr list-holds --json` shows what is active.
+- In the watch response, `holds` lists only the individual records confirmed by that attempt.
+- `svega pr list-holds --json` lists every active hold, including batch members whose individual writes reported errors.
 - If the batch cannot be published, no individual hold is written and every item is reported as an error. New incidents may then have no protection. Fix the storage problem and run the same watch command again.
 - Repeating the command writes the missing records. It does not duplicate holds or reopen resolved ones.
 - A hold listed only through its batch can be resolved by its full ID. Vega writes that hold's own record first, then the resolution. Other members stay active.
 - A corrupt, linked or misplaced batch record stops listing and resolution.
 
 Older Vega versions do not read batches, so they miss members without their own record. Upgrade every client that shares the store,
-or repeat the recording until `holdErrors` reports no failed writes. This covers interrupted processes and failed writes, not power loss.
+or repeat the recording until `holdErrors` reports no failed writes. These guarantees cover process interruptions and failed writes. Power loss is outside their scope.
 
 ### Resolve a hold with fresh proof
 
