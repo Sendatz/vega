@@ -37,6 +37,17 @@ class InstanceHost implements BoundedHost {
   reraise(signal: NodeJS.Signals): void { this.#host.reraise(signal); }
 }
 
+function sharedHost(): (host: BoundedHost) => BoundedHost {
+  const spawns: BoundedHost['spawn'][] = [];
+  let shared: BoundedHost | undefined;
+  return (host) => {
+    spawns.push(host.spawn);
+    return shared ??= new InstanceHost({
+      ...host, spawn: (request) => spawns.shift()?.(request) ?? assert.fail('no launch is pending'),
+    });
+  };
+}
+
 interface Launched {
   readonly child: FakeChild;
   readonly cacheDir: string;
@@ -98,6 +109,21 @@ async function setup(t: TestContext) {
 }
 
 const errorOf = (report: VerifyReport) => report.status === 'error' ? report.error : report.status;
+
+async function duringRemoval(t: TestContext, cacheDir: string, act: () => unknown, settle: () => Promise<VerifyReport>) {
+  const original = fsPromises.rm;
+  const mocked = t.mock.method(fsPromises, 'rm', async (path: PathLike, options?: RmOptions) => {
+    if (path === cacheDir) await act();
+    return original(path, options);
+  });
+  syncBuiltinESMExports();
+  try {
+    return await settle();
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
 
 test('an uninterrupted UI verification passes, removes its cache and delivers no signal', async (t) => {
   const { launch, caches, delivered, kills, assertReleased } = await setup(t);
@@ -193,23 +219,15 @@ for (const [name, earlier, outcome, signal] of duringCleanup) {
   test(`repeated interrupts while cleaning up ${name} deliver only the first signal`, async (t) => {
     const { launch, interrupt, delivered, assertReleased } = await setup(t);
     const { child, cacheDir, done } = await launch();
-    const original = fsPromises.rm;
-    const mocked = t.mock.method(fsPromises, 'rm', async (path: PathLike, options?: RmOptions) => {
-      if (path === cacheDir) {
-        interrupt('SIGTERM');
-        interrupt('SIGINT');
-      }
-      return original(path, options);
-    });
-    syncBuiltinESMExports();
-    try {
+    const report = await duringRemoval(t, cacheDir, () => {
+      interrupt('SIGTERM');
+      interrupt('SIGINT');
+    }, () => {
       if (earlier !== undefined) interrupt(earlier);
       child.end(0);
-      assert.equal(errorOf(await done), outcome);
-    } finally {
-      mocked.mock.restore();
-      syncBuiltinESMExports();
-    }
+      return done;
+    });
+    assert.equal(errorOf(report), outcome);
     assert.deepEqual(delivered, [{ signal, caches: [] }]);
     assertReleased();
   });
@@ -232,6 +250,75 @@ test('concurrent UI verifications all clean up before a shared interrupt is deli
   }
   assert.deepEqual(delivered, [{ signal: 'SIGINT', caches: [] }]);
   assertReleased();
+});
+
+for (const removing of [false, true]) {
+  for (const later of [undefined, 'SIGINT'] as const) {
+    const moment = removing ? 'removes its cache' : 'settles';
+    test(`a run started while an interrupted one ${moment} ${later === undefined ? 'passes' : `stops on ${later}`} before the first signal is delivered`, async (t) => {
+      const { launch, interrupt, delivered, assertReleased } = await setup(t);
+      const host = sharedHost();
+      const first = await launch({}, host);
+      const started: Launched[] = [];
+      const startSecond = async () => {
+        interrupt('SIGTERM');
+        started.push(await launch({}, host));
+      };
+      if (!removing) await startSecond();
+      const report = await duringRemoval(t, first.cacheDir, () => removing ? startSecond() : undefined, () => {
+        first.child.end(0);
+        return first.done;
+      });
+      assert.equal(errorOf(report), removing ? 'pass' : 'Interrupted by SIGTERM');
+      assert.deepEqual(delivered, []);
+      const [second] = started;
+      assert.ok(second);
+      if (later !== undefined) interrupt(later);
+      second.child.end(0);
+      assert.equal(errorOf(await second.done), later === undefined ? 'pass' : 'Interrupted by SIGINT');
+      assert.deepEqual(delivered, [{ signal: 'SIGTERM', caches: [] }]);
+      assertReleased();
+    });
+  }
+}
+
+test('a reused host delivers one signal per overlapping group and carries none into later runs', async (t) => {
+  const { launch, interrupt, delivered, assertReleased } = await setup(t);
+  const host = sharedHost();
+  const first = await launch({}, host);
+  const second = await launch({}, host);
+  interrupt('SIGTERM');
+  interrupt('SIGINT');
+  second.child.end(0);
+  await second.done;
+  assert.deepEqual(delivered, []);
+  first.child.end(0);
+  await first.done;
+  assert.deepEqual(delivered.splice(0), [{ signal: 'SIGTERM', caches: [] }]);
+  for (const [signal, outcome] of [[undefined, 'pass'], ['SIGHUP', 'Interrupted by SIGHUP']] as const) {
+    const { child, done } = await launch({}, host);
+    if (signal !== undefined) interrupt(signal);
+    child.end(0);
+    assert.equal(errorOf(await done), outcome);
+    assert.deepEqual(delivered, signal === undefined ? [] : [{ signal, caches: [] }]);
+  }
+  assertReleased();
+});
+
+test('an interrupted host delivers its signal without waiting for or affecting another host', async (t) => {
+  const interrupted = await setup(t);
+  const other = await setup(t);
+  const first = await interrupted.launch({}, sharedHost());
+  const second = await other.launch({}, sharedHost());
+  interrupted.interrupt('SIGTERM');
+  first.child.end(0);
+  await first.done;
+  assert.deepEqual(interrupted.delivered, [{ signal: 'SIGTERM', caches: [] }]);
+  second.child.end(0);
+  assert.equal(errorOf(await second.done), 'pass');
+  assert.deepEqual(other.delivered, []);
+  interrupted.assertReleased();
+  other.assertReleased();
 });
 
 test('other bounded commands wait for active UI cleanup and otherwise deliver as they settle', async (t) => {
