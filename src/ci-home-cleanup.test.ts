@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
-import {
-  existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync,
+import fs, {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync,
+  symlinkSync, writeFileSync, type PathLike, type StatSyncOptions,
 } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { syncBuiltinESMExports } from 'node:module';
+import { basename, dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { resolveCacheRoot } from './core/cache.js';
 
@@ -55,7 +57,26 @@ const unprepared: Outcome = {
   label: 'a preparation failure', changed: 'src/covered.ts', status: 1, stderr: /archive unavailable/,
   gate: () => { throw new Error('gate must not start'); },
 };
-const outcomes = [passed, failed, thrown, unprepared];
+const opaque: Outcome = {
+  label: 'an unprintable exception', changed: 'README.md', status: 1, stderr: /reason: 'opaque crash'/,
+  gate: () => { throw Object.assign(Object.create(null), { reason: 'opaque crash' }); },
+};
+const outcomes = [passed, failed, thrown, unprepared, opaque];
+
+const substitutes: readonly { readonly label: string; readonly place: (path: string, original: string) => void }[] = [
+  { label: 'a link to the original', place: (path, original) => symlinkSync(original, path, 'junction') },
+  { label: 'a file', place: path => writeFileSync(path, 'replacement') },
+];
+
+async function patched<T>(mocked: { readonly mock: { restore(): void } }, body: () => Promise<T>): Promise<T> {
+  try {
+    syncBuiltinESMExports();
+    return await body();
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
 
 function fixture(t: TestContext) {
   const cache = resolveCacheRoot();
@@ -75,7 +96,7 @@ function fixture(t: TestContext) {
     specs: [{ id: 'tiny', file: 'tiny.qnt', witnessTest: 'src/tiny.test.ts', coveredFiles: ['src/covered.ts'] }],
   }));
 
-  async function run(outcome: Outcome, options: RunOptions = {}) {
+  async function execute(outcome: Outcome, options: RunOptions = {}) {
     const homes: string[] = [];
     const homePresentAtPass: boolean[] = [];
     let stdout = '';
@@ -112,13 +133,40 @@ function fixture(t: TestContext) {
         return outcome.gate();
       },
     });
-    const [home] = homes;
-    assert.ok(home, stderr);
-    assert.equal(homes.length, 1);
-    return { status, stdout, stderr, home, homePresentAtPass };
+    return { status, stdout, stderr, homes, homePresentAtPass };
   }
 
-  return { outer, runner, neighbor, run };
+  async function run(outcome: Outcome, options: RunOptions = {}) {
+    const result = await execute(outcome, options);
+    const [home] = result.homes;
+    assert.ok(home, result.stderr);
+    assert.equal(result.homes.length, 1);
+    return { ...result, home };
+  }
+
+  async function failAcquisition(onFirstInspection: (home: string) => void) {
+    const inspected: string[] = [];
+    const real = fs.lstatSync;
+    const mocked = t.mock.method(fs, 'lstatSync', (path: PathLike, options?: StatSyncOptions) => {
+      const name = String(path);
+      if (inspected.length === 0 && dirname(name) === runner) {
+        inspected.push(name);
+        onFirstInspection(name);
+      }
+      return real(path, options);
+    });
+    const result = await patched(mocked, () => execute(passed));
+    const [home] = inspected;
+    assert.ok(home, result.stderr);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, '');
+    assert.deepEqual(result.homes, []);
+    assert.ok(result.stderr.includes(`CI home acquisition failed for ${home}; nothing was removed: `), result.stderr);
+    assert.deepEqual(readdirSync(runner).sort(), [basename(home), neighborName].sort());
+    return { ...result, home };
+  }
+
+  return { outer, runner, neighbor, run, failAcquisition };
 }
 
 for (const outcome of outcomes) {
@@ -148,7 +196,53 @@ for (const outcome of outcomes) {
   });
 }
 
-for (const outcome of [passed, thrown]) {
+for (const { label, place } of substitutes) {
+  test(`an automatic CI home that is ${label} at first inspection is neither used nor removed`, async t => {
+    const f = fixture(t);
+    const moved = join(f.outer, 'moved');
+    const result = await f.failAcquisition(home => {
+      renameSync(home, moved);
+      place(home, moved);
+    });
+    assert.match(result.stderr, /not a real directory/);
+    assert.equal(lstatSync(result.home).isDirectory(), false);
+    assert.deepEqual(readdirSync(moved), []);
+  });
+
+  test(`an automatic CI home replaced by ${label} during the check fails cleanup and is left intact`, async t => {
+    const f = fixture(t);
+    const moved = join(f.outer, 'moved');
+    const result = await f.run(passed, {
+      onUse(home) {
+        renameSync(home, moved);
+        place(home, moved);
+      },
+    });
+    assert.equal(result.status, 1);
+    assert.doesNotMatch(result.stdout, /ci-self-check pass/);
+    assert.ok(result.stderr.includes(`CI home cleanup failed for ${result.home}: another entry replaced`), result.stderr);
+    assert.equal(lstatSync(result.home).isDirectory(), false);
+    assert.equal(readFileSync(join(moved, 'nested', 'evidence'), 'utf8'), 'used');
+  });
+}
+
+test('an automatic CI home that cannot be inspected is reported and left in place', async t => {
+  const f = fixture(t);
+  const result = await f.failAcquisition(() => { throw new Error('EIO: i/o error, lstat'); });
+  assert.match(result.stderr, /: EIO: i\/o error, lstat$/m);
+  assert.deepEqual(readdirSync(result.home), []);
+});
+
+test('an automatic CI home that survives removal fails cleanup', async t => {
+  const f = fixture(t);
+  const result = await patched(t.mock.method(fs, 'rmSync', () => undefined), () => f.run(passed));
+  assert.equal(result.status, 1);
+  assert.doesNotMatch(result.stdout, /ci-self-check pass/);
+  assert.ok(result.stderr.includes(`CI home cleanup failed for ${result.home}: an entry remains after removal`), result.stderr);
+  assert.equal(existsSync(result.home), true);
+});
+
+for (const outcome of [passed, thrown, opaque]) {
   for (const replaced of [true, false]) {
     test(`a ${replaced ? 'replaced' : 'missing'} automatic CI home fails cleanup after ${outcome.label}`, async t => {
       const f = fixture(t);
@@ -165,7 +259,7 @@ for (const outcome of [passed, thrown]) {
       assert.doesNotMatch(result.stdout, /ci-self-check pass/);
       assert.ok(result.stderr.includes(`CI home cleanup failed for ${result.home}: `), result.stderr);
       assert.match(result.stderr, replaced ? /replaced the created directory/ : /no longer at this path/);
-      if (outcome === thrown) assert.match(result.stderr, outcome.stderr);
+      if (outcome !== passed) assert.match(result.stderr, outcome.stderr);
       assert.equal(readFileSync(join(moved, 'nested', 'evidence'), 'utf8'), 'used');
       assert.equal(existsSync(result.home), replaced);
       if (replaced) assert.equal(readFileSync(join(result.home, 'evidence'), 'utf8'), 'replacement');

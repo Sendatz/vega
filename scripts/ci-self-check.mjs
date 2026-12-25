@@ -9,6 +9,7 @@ import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { approvalVariable, evaluateIndependentApproval, independentApprovalError } from './ci-executable-config.mjs';
+import { acquireTemporaryDirectory, errorText } from './temporary-directory.mjs';
 
 const apalacheVersion = '0.62.4';
 const archiveSha256 = '8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2';
@@ -26,6 +27,7 @@ const gateFiles = new Set([
   'scripts/ci-executable-config.mjs',
   'scripts/ci-config-digest.mjs',
   'scripts/ci-self-check.mjs',
+  'scripts/temporary-directory.mjs',
 ]);
 
 function changedScope(root, env, args, command) {
@@ -137,27 +139,8 @@ function prepareHome(root, env, input) {
   mkdirSync(dir, { recursive: true });
   const canonical = outside(realpathSync(dir));
   if (input !== undefined) return { home: canonical };
-  const home = mkdtempSync(join(canonical, 'svega-ci-home-'));
-  return { home, created: lstatSync(home, { bigint: true }) };
-}
-
-function errorText(error) {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function removeCreatedHome(home, created) {
-  try {
-    const current = lstatSync(home, { bigint: true, throwIfNoEntry: false });
-    if (!current) throw new Error('the created directory is no longer at this path');
-    if (current.dev !== created.dev || current.ino !== created.ino) {
-      throw new Error('another entry replaced the created directory and was left intact');
-    }
-    rmSync(home, { recursive: true });
-    if (lstatSync(home, { throwIfNoEntry: false })) throw new Error('an entry remains after removal');
-    return undefined;
-  } catch (error) {
-    return `CI home cleanup failed for ${home}: ${errorText(error)}`;
-  }
+  const temporary = acquireTemporaryDirectory(join(canonical, 'svega-ci-home-'), 'CI home');
+  return { home: temporary.path, temporary };
 }
 
 async function approveExactHash(root, home, configHash) {
@@ -256,7 +239,7 @@ export async function runCiSelfCheck(argv, deps = {}) {
       throw new Error(independentApprovalError(approval));
     }
     const { baseSha, full, files, ids } = changedScope(root, env, values, command);
-    const { home, created } = prepareHome(root, env, values.home);
+    const { home, temporary } = prepareHome(root, env, values.home);
     const failures = [];
     let models;
     try {
@@ -283,11 +266,13 @@ export async function runCiSelfCheck(argv, deps = {}) {
       }
     } catch (error) {
       failures.push(errorText(error));
-      throw error;
-    } finally {
-      const cleanupFailure = created && removeCreatedHome(home, created);
-      if (cleanupFailure) throw new Error([...failures, cleanupFailure].join('\n'));
     }
+    try {
+      temporary?.remove();
+    } catch (error) {
+      failures.push(errorText(error));
+    }
+    if (failures.length) throw new Error(failures.join('\n'));
     stdout(`ci-self-check pass (mode=${full ? 'full' : 'mapped'}, base=${baseSha}, models=${ids.join(',') || 'none'})\n`);
     for (const model of models) {
       stdout(`${model.id} solver=${model.solverStatus} witness=${model.witnessStatus} mutant=${model.mutantStatus} drift=${model.driftStatus}\n`);
