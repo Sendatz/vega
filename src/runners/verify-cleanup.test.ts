@@ -174,6 +174,35 @@ test('UI verification reports a transform cache it cannot remove instead of pass
   assert.equal(await readFile(join(moved, basename(cacheDir), 'nested', 'transient.js'), 'utf8'), 'transient');
 });
 
+const relocations = [
+  ['nothing', async () => undefined, undefined],
+  ['an empty directory', async (evidenceDir: string) => { await mkdir(evidenceDir); }, 0],
+  ['another occupant at the cache path', async (_evidenceDir: string, cacheDir: string) => {
+    await mkdir(cacheDir, { recursive: true });
+    await writeFile(join(cacheDir, 'different-owner'), 'keep');
+  }, 2],
+] as const;
+
+for (const [name, occupy, entries] of relocations) {
+  test(`UI verification reports a moved evidence directory that left ${name}`, async (t) => {
+    const { root, cachePaths, verify } = await setup(t);
+    const moved = join(root, 'moved-evidence');
+    let cacheDir = '';
+    const report = await verify(async (_command, _args, _cwd, env) => {
+      ({ cacheDir } = await produce(env));
+      await rename(cachePaths.evidenceDir, moved);
+      await occupy(cachePaths.evidenceDir, cacheDir);
+      return exit(0);
+    });
+    assert.ok(report.status === 'error');
+    assert.equal(report.error,
+      `Could not remove Playwright transform cache ${cacheDir}: Error: parent directory changed`);
+    assert.equal(await readFile(join(moved, basename(cacheDir), 'nested', 'transient.js'), 'utf8'), 'transient');
+    assert.equal(await readdir(cachePaths.evidenceDir, { recursive: true })
+      .then((names) => names.length, () => undefined), entries);
+  });
+}
+
 async function verifyWithRemoval(t: TestContext, remove: (path: string, real: () => Promise<void>) => Promise<void>) {
   const { verify } = await setup(t);
   let cacheDir = '';
