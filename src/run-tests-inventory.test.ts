@@ -12,6 +12,7 @@ interface Selection {
 
 interface InventoryModule {
   readonly gitPaths: (args: readonly string[], git: (args: readonly string[]) => string) => readonly string[];
+  readonly inexactTests: (targets: readonly string[], root: string) => Promise<readonly string[]>;
   readonly missingTests: (selection: Selection, root: string) => Promise<readonly string[]>;
 }
 
@@ -63,6 +64,25 @@ test('every missing explicit selection is named, alone or beside an existing fil
 test('a file name that the runner would read as a different glob is reported', async (t) => {
   const root = createRoot(t, ['dist/[id].test.js', 'dist/i.test.js']);
   assert.deepEqual(await findMissing(root, { explicit: ['dist/[id].test.js'] }), ['dist/[id].test.js']);
+});
+
+test('explicit and inventory targets that would run other files are reported', async (t) => {
+  const { inexactTests } = await loadInventory();
+  const decoys = ['dist/i.test.js', 'dist/a.test.js', 'dist/wide.test.js', 'dist/back/slash.test.js'];
+  const names = ['[id]', '{a,b}', ...(process.platform === 'win32' ? [] : ['w*', 'back\\slash'])];
+  const ambiguous = names.map((name) => `dist/${name}.test.js`);
+  const root = createRoot(t, [phase5, ...decoys, ...ambiguous]);
+  for (const file of ambiguous) assert.deepEqual(await inexactTests([file], root), [file]);
+  assert.deepEqual(await inexactTests([phase5, ...decoys, ...ambiguous], root), ambiguous);
+  assert.deepEqual(await inexactTests([phase5, ...decoys], root), []);
+});
+
+test('exact names, true globs and missing files are not reported as inexact', async (t) => {
+  const { inexactTests } = await loadInventory();
+  const files = [here, 'dist/two words.test.js', 'dist/日付.test.js', 'dist/copy (1).test.js', 'dist/{x}.test.js'];
+  const root = createRoot(t, files);
+  const others = ['dist/*.test.js', 'dist/{here,absent}.test.js', 'dist/[id].test.js', 'dist/missing.test.js'];
+  assert.deepEqual(await inexactTests([...files, ...others], root), []);
 });
 
 test('a changed test that is present but not compiled is reported', async (t) => {

@@ -1,4 +1,5 @@
-import { glob, stat } from 'node:fs/promises';
+import { globSync } from 'node:fs';
+import { stat } from 'node:fs/promises';
 import { resolve, sep } from 'node:path';
 
 export const phase5File = 'dist/phase5-mutants.test.js';
@@ -9,13 +10,32 @@ export function gitPaths([command, ...args], git) {
   return git([command, '-z', ...args]).split('\0').filter(Boolean);
 }
 
+function runnerMatches(pattern, root) {
+  return globSync(pattern, { cwd: root, exclude: (name) => name === 'node_modules' })
+    .map((match) => match.split(sep).join('/'));
+}
+
+function selectsOnlyItself(file, root) {
+  if (!/[*?[{(\\]|node_modules/.test(file)) return true;
+  const matches = runnerMatches(file, root);
+  return matches.length === 1 && matches[0] === file;
+}
+
 async function selectsFile(selection, root) {
-  const literal = await isFile(resolve(root, selection));
-  if (!/[*?[{(]/.test(selection)) return literal;
-  for await (const match of glob(selection, { cwd: root, exclude: (name) => name === 'node_modules' })) {
-    if (literal ? match.split(sep).join('/') === selection : await isFile(resolve(root, match))) return true;
+  if (await isFile(resolve(root, selection))) return selectsOnlyItself(selection, root);
+  if (!/[*?[{(]/.test(selection)) return false;
+  for (const match of runnerMatches(selection, root)) {
+    if (await isFile(resolve(root, match))) return true;
   }
   return false;
+}
+
+export async function inexactTests(targets, root) {
+  const inexact = [];
+  for (const file of targets) {
+    if (!selectsOnlyItself(file, root) && await isFile(resolve(root, file))) inexact.push(file);
+  }
+  return inexact;
 }
 
 export async function missingTests({ explicit, changed, inventory }, root) {
