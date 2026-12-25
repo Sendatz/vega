@@ -1,5 +1,5 @@
 import {
-  assessLandedChecks, evaluatePostMergeWatch, summarizePostMergeCauses,
+  assessLandedChecks, evaluatePostMergeWatch, hasFeatureRegression, summarizePostMergeCauses,
   type LandedChecks, type PostMergeCheckRun, type PostMergeJobEvidence, type PostMergeWatchInput, type PostMergeWatchVerdict,
 } from './core/post-merge-watch.js';
 import type { LandedRecheck } from './runners/post-merge-recheck.js';
@@ -38,8 +38,25 @@ function safeProblems(problems: readonly string[]): readonly string[] {
   return [`Check lookup incomplete (${count} problem${count === 1 ? '' : 's'})`];
 }
 
-function pendingVerdict(verdict: PostMergeWatchVerdict, summary: string): PostMergeWatchVerdict {
-  return { status: 'pending', failedChecks: verdict.failedChecks, causes: verdict.causes, summary };
+function restated(
+  verdict: PostMergeWatchVerdict, status: 'pending' | 'investigate-feature', summary: string,
+): PostMergeWatchVerdict {
+  return { status, failedChecks: verdict.failedChecks, causes: verdict.causes, summary };
+}
+
+function withLandedEvidence(
+  base: PostMergeWatchVerdict, subject: string, checksProven: boolean, features: LandedRecheck,
+): PostMergeWatchVerdict {
+  if (base.status !== 'healthy') return base;
+  const missingFeatureProof = features.unproven.length > 0 || features.unscoped;
+  if (checksProven && hasFeatureRegression(features)) {
+    const missing = missingFeatureProof ? '; some feature proof is also missing' : '';
+    return restated(base, 'investigate-feature', `${subject}: feature regression confirmed, investigate the feature${missing}`);
+  }
+  if (!checksProven || features.status === 'not-proven' || missingFeatureProof) {
+    return restated(base, 'pending', 'Landed evidence is incomplete; waiting for CI, release, and feature proof');
+  }
+  return base;
 }
 
 export function assessLandedResult(
@@ -50,17 +67,12 @@ export function assessLandedResult(
   const baseVerdict = evaluatePostMergeWatch(observedInput);
   const assessed = assessLandedChecks({ ...observedInput, checks: normalizedChecks(observedInput) });
   const { ci, release } = assessed;
+  const checksProven = ci.status === 'passed' && (release.status === 'passed' || release.status === 'not-required');
   const verdict = hasLookupProblems
-    ? pendingVerdict(baseVerdict, 'Check lookup is incomplete; waiting for complete check evidence')
-    : baseVerdict.status === 'healthy'
-      && (ci.status !== 'passed' || (release.status !== 'passed' && release.status !== 'not-required')
-        || features.status === 'not-proven' || features.unproven.length > 0 || features.unscoped)
-      ? pendingVerdict(baseVerdict, 'Landed evidence is incomplete; waiting for CI, release, and feature proof')
-      : baseVerdict;
-  const failed = ci.status === 'failed' || release.status === 'failed'
-    || features.status === 'regressed' || features.regressed.length > 0;
-  const healthy = verdict.status === 'healthy' && ci.status === 'passed'
-    && (release.status === 'passed' || release.status === 'not-required')
+    ? restated(baseVerdict, 'pending', 'Check lookup is incomplete; waiting for complete check evidence')
+    : withLandedEvidence(baseVerdict, `PR #${input.prNumber} on ${input.branch}`, checksProven, features);
+  const failed = ci.status === 'failed' || release.status === 'failed' || hasFeatureRegression(features);
+  const healthy = verdict.status === 'healthy' && checksProven
     && features.status === 'passed' && features.regressed.length === 0
     && features.unproven.length === 0 && !features.unscoped;
   const exitCode = healthy ? 0 : failed ? 1 : 2;
