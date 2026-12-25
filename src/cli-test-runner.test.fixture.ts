@@ -690,57 +690,6 @@ function tryEvalSimpleGhShimOnPath(
         }
       }
       if (
-        text.includes('SVEGA_TEST_GH_BRANCH')
-        && text.includes('SVEGA_TEST_GH_NUMBER')
-        && text.includes('repos/lab/repo/branches/main')
-      ) {
-        const logPath = options.env.SVEGA_TEST_GH_LOG;
-        if (logPath) appendFileSync(logPath, `${JSON.stringify(args)}\n`);
-        const reject = () => buildWorkExecResult(1, '', 'unexpected gh call');
-        const branchFile = options.env.SVEGA_TEST_GH_BRANCH;
-        if (!branchFile || !statSync(branchFile, { throwIfNoEntry: false })?.isFile()) return reject();
-        const branch = readFileSync(branchFile, 'utf8').split(/\r?\n/)[0] ?? '';
-        const curBranch = (tryExecGitSyncInProcess(options.cwd, ['symbolic-ref', '--short', 'HEAD'], options.env) ?? '').trim();
-        if (!curBranch || curBranch !== branch) return reject();
-        const head = (tryExecGitSyncInProcess(options.cwd, ['rev-parse', 'HEAD'], options.env) ?? '').trim();
-        const trunk = (tryExecGitSyncInProcess(options.cwd, ['rev-parse', 'refs/heads/main'], options.env) ?? '').trim();
-        if (!head || !trunk) return undefined;
-        const numFile = options.env.SVEGA_TEST_GH_NUMBER;
-        const hasLinked = Boolean(numFile && statSync(numFile, { throwIfNoEntry: false })?.isFile());
-        const linked = hasLinked && numFile ? (readFileSync(numFile, 'utf8').split(/\r?\n/)[0] ?? '') : '';
-        if (
-          args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === branch && args[3] === '--json'
-          && (args[4] === 'number,state,headRefOid' || args[4] === 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup')
-        ) {
-          if (!hasLinked) return buildWorkExecResult(1, '', 'no pull requests found');
-          return buildWorkExecResult(0, `{"number":${linked},"state":"OPEN","headRefOid":"${head}","mergedAt":null,"mergeCommit":null,"statusCheckRollup":[]}`);
-        }
-        if (linked !== '42' && linked !== '43') return reject();
-        if (args[0] === 'api') {
-          if (args.length === 4 && args[1] === 'repos/lab/repo/branches/main' && args[2] === '--hostname' && args[3] === 'github.com') {
-            return buildWorkExecResult(0, `{"name":"main","commit":{"sha":"${trunk}"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}`);
-          }
-          if (args.length === 6 && args[1] === 'repos/lab/repo/rules/branches/main?per_page=100' && args[2] === '--paginate' && args[3] === '--slurp' && args[4] === '--hostname' && args[5] === 'github.com') {
-            return buildWorkExecResult(0, '[[]]');
-          }
-          if (
-            args.length === 14 && args[1] === 'graphql' && args[2] === '--paginate' && args[3] === '--slurp'
-            && args[4] === '-f' && args[6] === '-f' && args[7] === 'owner=lab' && args[8] === '-f' && args[9] === 'repo=repo'
-            && args[10] === '-f' && args[11] === `oid=${head}` && args[12] === '--hostname' && args[13] === 'github.com'
-          ) {
-            return buildWorkExecResult(0, `[{"data":{"repository":{"object":{"oid":"${head}","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]`);
-          }
-          return reject();
-        }
-        if (args.length === 4 && args[0] === 'repo' && args[1] === 'view' && args[2] === '--json' && args[3] === 'defaultBranchRef,nameWithOwner,url') {
-          return buildWorkExecResult(0, `{"defaultBranchRef":{"name":"main","target":{"oid":"${trunk}"}},"nameWithOwner":"lab/repo","url":"https://github.com/lab/repo"}`);
-        }
-        if (args.length === 5 && args[0] === 'pr' && args[1] === 'view' && args[2] === linked && args[3] === '--json' && args[4] === 'state,mergedAt,baseRefName,headRefOid,baseRefOid') {
-          return buildWorkExecResult(0, `{"state":"OPEN","mergedAt":null,"baseRefName":"main","headRefOid":"${head}","baseRefOid":"${trunk}"}`);
-        }
-        return reject();
-      }
-      if (
         text === '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$SVEGA_TEST_GH_LOG"\nexit 1\n'
         || text === '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$SVEGA_TEST_GH_LOG"\nexit 1'
       ) {
