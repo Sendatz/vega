@@ -1,0 +1,127 @@
+import assert from 'node:assert/strict';
+import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { basename, dirname, join } from 'node:path';
+import { test, type TestContext } from 'node:test';
+import { fixture } from './specialized-runners.test.fixture.js';
+import { runUiVerify } from './verify.js';
+
+type VerifyOptions = Parameters<typeof runUiVerify>[0];
+type Executor = NonNullable<VerifyOptions['executor']>;
+
+const exit = (exitCode: number, timedOut = false) => ({ exitCode, timedOut, stdout: '', stderr: '' });
+
+async function setup(t: TestContext) {
+  const { root, worktreeRoot, cachePaths } = await fixture(t);
+  const configPath = join(root, 'external.config.mjs');
+  await writeFile(configPath, 'export default {};');
+  const verify = (executor: Executor, options: Partial<VerifyOptions> = {}) =>
+    runUiVerify({ worktreeRoot, cachePaths, configPath, executor, ...options });
+  return { root, worktreeRoot, cachePaths, verify };
+}
+
+async function produce(env: NodeJS.ProcessEnv) {
+  const cacheDir = env.PLAYWRIGHT_TRANSFORM_CACHE_DIR;
+  const reportPath = env.SVEGA_REPORT_PATH;
+  const artifactDir = env.SVEGA_ARTIFACT_DIR;
+  assert.ok(cacheDir && reportPath && artifactDir);
+  const transient = join(cacheDir, 'nested', 'transient.js');
+  await mkdir(dirname(transient), { recursive: true });
+  await writeFile(transient, 'transient');
+  await mkdir(artifactDir);
+  await writeFile(join(artifactDir, 'trace.txt'), 'trace');
+  await writeFile(reportPath, '{}');
+  return { cacheDir, transient, reportPath, artifactDir };
+}
+
+function gate() {
+  let open: () => void = () => undefined;
+  const opened = new Promise<void>((resolve) => { open = resolve; });
+  return { open: () => { open(); }, opened };
+}
+
+const outcomes = [
+  ['a pass', () => exit(0), 'pass'],
+  ['a failed exit', () => exit(1), 'fail'],
+  ['a timeout', () => exit(0, true), 'error'],
+  ['a thrown executor', () => { throw new Error('synthetic'); }, 'error'],
+] as const;
+
+for (const [name, settle, status] of outcomes) {
+  test(`UI verification removes only its transform cache after ${name}`, async (t) => {
+    const { cachePaths, verify } = await setup(t);
+    const sibling = join(cachePaths.evidenceDir, 'sibling');
+    await mkdir(sibling, { recursive: true });
+    await writeFile(join(sibling, 'keep.txt'), 'keep');
+    let produced: Awaited<ReturnType<typeof produce>> | undefined;
+    const report = await verify(async (_command, _args, _cwd, env) => {
+      produced = await produce(env);
+      return settle();
+    });
+    assert.equal(report.status, status);
+    assert.ok(produced);
+    await assert.rejects(stat(produced.cacheDir), { code: 'ENOENT' });
+    assert.deepEqual((await readdir(cachePaths.evidenceDir)).sort(),
+      [basename(dirname(produced.reportPath)), 'sibling'].sort());
+    assert.equal(await readFile(produced.reportPath, 'utf8'), '{}');
+    assert.equal(await readFile(join(produced.artifactDir, 'trace.txt'), 'utf8'), 'trace');
+    assert.equal(await readFile(join(sibling, 'keep.txt'), 'utf8'), 'keep');
+  });
+}
+
+test('UI verification keeps the transform cache of an invocation that is still running', async (t) => {
+  const { verify } = await setup(t);
+  const started = gate();
+  const release = gate();
+  let held: Awaited<ReturnType<typeof produce>> | undefined;
+  let quick: Awaited<ReturnType<typeof produce>> | undefined;
+  const running = verify(async (_command, _args, _cwd, env) => {
+    held = await produce(env);
+    started.open();
+    await release.opened;
+    return exit(0);
+  });
+  await Promise.race([started.opened, running]);
+  const finished = await verify(async (_command, _args, _cwd, env) => {
+    quick = await produce(env);
+    return exit(1);
+  });
+  assert.equal(finished.status, 'fail');
+  assert.ok(held && quick);
+  assert.notEqual(held.cacheDir, quick.cacheDir);
+  await assert.rejects(stat(quick.cacheDir), { code: 'ENOENT' });
+  assert.equal(await readFile(held.transient, 'utf8'), 'transient');
+  release.open();
+  assert.equal((await running).status, 'pass');
+  await assert.rejects(stat(held.cacheDir), { code: 'ENOENT' });
+});
+
+test('UI verification creates no transform cache for dry runs or rejected requests', async (t) => {
+  const { root, worktreeRoot, verify } = await setup(t);
+  const local = join(worktreeRoot, 'local.config.mjs');
+  await writeFile(local, 'export default {};');
+  const never: Executor = async () => assert.fail('must not execute');
+  const reports = [
+    await verify(never, { dryRun: true }),
+    await verify(never, { configPath: local }),
+    await verify(never, { configPath: 'missing.mjs' }),
+    await verify(never, { packConfig: { command: 'synthetic' } }),
+  ];
+  assert.deepEqual(reports.map(({ status }) => status), ['dry-run', 'error', 'error', 'error']);
+  assert.deepEqual((await readdir(root)).sort(), ['external.config.mjs', 'target']);
+});
+
+test('UI verification reports a transform cache it cannot remove instead of passing', async (t) => {
+  const { root, cachePaths, verify } = await setup(t);
+  const moved = join(root, 'moved-evidence');
+  let cacheDir = '';
+  const report = await verify(async (_command, _args, _cwd, env) => {
+    ({ cacheDir } = await produce(env));
+    await rename(cachePaths.evidenceDir, moved);
+    await writeFile(cachePaths.evidenceDir, '');
+    return exit(0);
+  });
+  assert.ok(report.status === 'error');
+  assert.ok(report.error.startsWith(`Could not remove Playwright transform cache ${cacheDir}: `));
+  assert.ok(report.reportPath);
+  assert.equal(await readFile(join(moved, basename(cacheDir), 'nested', 'transient.js'), 'utf8'), 'transient');
+});

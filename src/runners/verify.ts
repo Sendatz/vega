@@ -1,4 +1,4 @@
-import { lstat, mkdtemp, realpath, stat } from 'node:fs/promises';
+import { lstat, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { ensureDir } from '../core/cache.js';
@@ -158,26 +158,33 @@ export async function runUiVerify(options: {
     const runDir = await mkdtemp(join(evidenceDir, 'playwright-'));
     const run = planRun(target, runDir, options.specFilter);
     plan = run.plan;
-    const env = withoutReceiptSigningKeys({
-      ...ambientEnv(),
-      ...options.packConfig?.env,
-      SVEGA_EVIDENCE_DIR: runDir,
-      SVEGA_ARTIFACT_DIR: plan.artifactDir,
-      SVEGA_REPORT_PATH: plan.reportPath,
-      SVEGA_SPEC_FILTER: options.specFilter,
-      SVEGA_VERIFY_CONFIG: plan.configPath,
-      PLAYWRIGHT_JSON_OUTPUT_FILE: plan.reportPath,
-      PLAYWRIGHT_LAST_RUN_OUTPUT_FILE: join(runDir, 'last-run.json'),
-      PLAYWRIGHT_TRANSFORM_CACHE_DIR: join(runDir, 'transform-cache'),
-    });
-    const start = Date.now();
-    const command = custom ?? 'playwright';
-    const timeoutMs = options.packConfig?.timeoutMs ?? MISSION_PROCESS_LIMITS.timeout;
-    const { timedOut, ...result } = await (options.executor === undefined
-      ? execute(command, run.args, cwd, env, timeoutMs, custom !== undefined, repositoryTrusted, options.host)
-      : options.executor(command, run.args, cwd, env, timeoutMs));
-    if (timedOut) throw new Error(`Timed out after ${timeoutMs}ms`);
-    return { ...plan, ...result, status: result.exitCode === 0 ? 'pass' : 'fail', durationMs: Date.now() - start };
+    const cacheDir = await mkdtemp(join(evidenceDir, 'transform-cache-'));
+    try {
+      const env = withoutReceiptSigningKeys({
+        ...ambientEnv(),
+        ...options.packConfig?.env,
+        SVEGA_EVIDENCE_DIR: runDir,
+        SVEGA_ARTIFACT_DIR: plan.artifactDir,
+        SVEGA_REPORT_PATH: plan.reportPath,
+        SVEGA_SPEC_FILTER: options.specFilter,
+        SVEGA_VERIFY_CONFIG: plan.configPath,
+        PLAYWRIGHT_JSON_OUTPUT_FILE: plan.reportPath,
+        PLAYWRIGHT_LAST_RUN_OUTPUT_FILE: join(runDir, 'last-run.json'),
+        PLAYWRIGHT_TRANSFORM_CACHE_DIR: cacheDir,
+      });
+      const start = Date.now();
+      const command = custom ?? 'playwright';
+      const timeoutMs = options.packConfig?.timeoutMs ?? MISSION_PROCESS_LIMITS.timeout;
+      const { timedOut, ...result } = await (options.executor === undefined
+        ? execute(command, run.args, cwd, env, timeoutMs, custom !== undefined, repositoryTrusted, options.host)
+        : options.executor(command, run.args, cwd, env, timeoutMs));
+      if (timedOut) throw new Error(`Timed out after ${timeoutMs}ms`);
+      return { ...plan, ...result, status: result.exitCode === 0 ? 'pass' : 'fail', durationMs: Date.now() - start };
+    } finally {
+      await rm(cacheDir, { recursive: true, force: true }).catch((cause: unknown) => {
+        throw new Error(`Could not remove Playwright transform cache ${cacheDir}: ${String(cause)}`, { cause });
+      });
+    }
   } catch (error) {
     const missing = custom === undefined && plan !== undefined && error instanceof Error && 'code' in error && error.code === 'ENOENT';
     return { ...plan, status: 'error', error: missing ? 'Playwright CLI was not found in the project or on PATH.'
