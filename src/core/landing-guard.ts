@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import type {
   GuardVerdict, LandingAction, ResolvedPolicySet, VerdictAuthPolicy, VerdictRecord, WorkItem,
 } from '../types.js';
+import { landingVerdict } from './candidate-verdict.js';
 import {
   execGit, resolveLocalGitDirs, tryCheckGitRefFormat, tryIsLooseCommitAncestor, tryResolveLooseCommit,
   tryResolveSymbolicRef,
@@ -11,7 +12,7 @@ import type { LandingIntent, PullRequestSelector, PushTarget } from './guard-eng
 import { evaluateTrunkImpact } from './landing.js';
 import { matchesPolicyPattern } from './policy-pack.js';
 import {
-  checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, detectGateLoosening, resolveCommit, resolveFirstExistingCommitRef, verdictPrKey,
+  checkVerdictValidity, computeDeltaFingerprint, computeGitPatchId, detectGateLoosening, resolveCommit, resolveFirstExistingCommitRef,
 } from './verdict-ledger.js';
 import { formatTaskDisplayId } from './work.js';
 
@@ -231,25 +232,6 @@ function exceptionLandingBlock(
   return landingBlock(rule, `${cause} Use ${check}, then svega task merge ${task}.`, check);
 }
 
-function findVerdictForPr(
-  ledger: readonly VerdictRecord[],
-  prNumber: number,
-  workItem: WorkItem | undefined,
-  patchId: string,
-): VerdictRecord | undefined {
-  const key = verdictPrKey(String(prNumber));
-  const byNumber = ledger.find((record) => verdictPrKey(record.prRef) === key);
-  if (byNumber !== undefined) return byNumber;
-  if (workItem !== undefined && 'verdict' in workItem) {
-    const workKey = verdictPrKey(workItem.verdict.prRef);
-    const byWork = ledger.find((record) => record.prRef === workItem.verdict.prRef || verdictPrKey(record.prRef) === workKey);
-    if (byWork !== undefined) return byWork;
-  }
-  const byPatch = ledger.filter((record) => record.patchId === patchId);
-  const passing = byPatch.find((record) => record.decision === 'pass' || record.decision === 'pass-notes');
-  return passing ?? byPatch[0];
-}
-
 function messageForLandingAction(
   action: Exclude<LandingAction, 'merge'>,
   prNumber: number,
@@ -352,7 +334,9 @@ async function evaluatePrMerge(
     detectGateLoosening(repoRoot, baseSha, localHead.sha, { verifiedCommits: true }),
   ]);
 
-  const verdictRecord = findVerdictForPr(ledger, pr.number, workItem, patchId);
+  const verdictRecord = landingVerdict(ledger, workItems, {
+    prNumber: pr.number, headBranch: pr.headBranch, headSha: localHead.sha, patchId,
+  });
   const impact = await evaluateTrunkImpact({
     worktreeRoot: repoRoot,
     baseRef: baseSha,

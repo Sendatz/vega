@@ -509,6 +509,58 @@ test('evaluateLandingGuard resolves a task remote default branch before matching
   assert.deepEqual((await evaluateBase(remoteHead)).outcome, ['allow', 1]);
 });
 
+test('evaluateLandingGuard checks budgets only for the review selected in either ledger order', async (t) => {
+  const { root, git } = await gitFixture(t);
+  git('checkout', '-q', '-b', 'feat/retry');
+  await writeFile(join(root, 'feature.ts'), 'export const retry = true;\n');
+  git('add', 'feature.ts');
+  git('commit', '-q', '-m', 'add retry');
+  const direct = await makeVerdict(root, 'refs/remotes/origin/main', 'refs/heads/feat/retry', { prRef: '42' });
+  const { headSha, patchId, verifierId, recordedAt } = direct;
+  const withdrawn: VerdictRecord = { ...direct, retired: true };
+  const alias: VerdictRecord = { ...direct, prRef: '#42' };
+  const linked: VerdictRecord = { ...direct, prRef: 'work:task-1' };
+  const otherPr: VerdictRecord = { ...direct, prRef: '41' };
+  const item = makeWorkItem({ id: 'task-1', pr: 42, branch: 'feat/retry' });
+  assert.ok(item.stage === 'checks-passed');
+  const task: WorkItem = {
+    ...item, stage: 'review-passed',
+    verdict: { prRef: 'work:task-1', headSha, patchId, verifierId, recordedAt, decision: 'pass' },
+  };
+
+  const cases: readonly {
+    readonly name: string;
+    readonly ledger: readonly VerdictRecord[];
+    readonly workItems: readonly WorkItem[];
+    readonly expected?: VerdictRecord;
+  }[] = [
+    { name: 'refusal under the other alias', ledger: [direct, { ...alias, decision: 'fail' }], workItems: [] },
+    { name: 'live alias', ledger: [withdrawn, alias], workItems: [], expected: alias },
+    { name: 'live task review', ledger: [withdrawn, linked], workItems: [task], expected: linked },
+    { name: 'withdrawn review beside another PR', ledger: [withdrawn, otherPr], workItems: [] },
+    { name: 'single unbound patch review', ledger: [otherPr], workItems: [], expected: otherPr },
+  ];
+  for (const { name, ledger, workItems, expected } of cases) {
+    for (const [selector, records] of [
+      [{ type: 'number', number: 42 }, ledger],
+      [{ type: 'branch', branch: 'feat/retry' }, ledger.toReversed()],
+    ] as const) {
+      const budgetRecords: VerdictRecord[] = [];
+      const verdict = await evaluateLandingGuard({
+        intent: { kind: 'pr-merge', selector }, repoRoot: root, rule: makeRule(), ledger: records, workItems,
+        policyHash: 'policy-hash-1', deadlineMs: 5_000,
+        resolvePullRequest: async () => ({ number: 42, headBranch: 'feat/retry', baseBranch: 'main', headSha }),
+        verifyTestBudget: async ({ record }) => {
+          budgetRecords.push(record);
+          return { valid: true, receiptDigest: 'd'.repeat(64) };
+        },
+      });
+      assert.equal(verdict.action, expected === undefined ? 'block' : 'allow', `${name} by ${selector.type}`);
+      assert.deepEqual(budgetRecords, expected === undefined ? [] : [expected], `${name} by ${selector.type}`);
+    }
+  }
+});
+
 test('evaluateLandingGuard reports rebase-required, hold-third-rebase, and check-merge-result on trunk drift', async (t) => {
   const { root, git } = await gitFixture(t);
   git('checkout', '-q', '-b', 'feat/overlap');

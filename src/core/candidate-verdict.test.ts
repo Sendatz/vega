@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { VerdictRecord, WorkVerdictRef } from '../types.js';
-import { candidateVerdict } from './candidate-verdict.js';
+import { candidateVerdict, landingVerdict } from './candidate-verdict.js';
 
 const head = 'a'.repeat(40);
 const earlier = 'b'.repeat(40);
@@ -122,6 +122,140 @@ test('stale diagnostics prefer a numeric PR review, then its alias, then a singl
   expectChoice(undefined, [stale, review('work:b', { headSha: earlier })], items);
   const current = review('work:c');
   expectChoice(current, [stale, current], [...items, task('c')]);
+});
+
+const binding = { branch: 'change' };
+
+function landingTask(id: string, headSha = head) {
+  return { ...task(id, headSha), binding };
+}
+
+function expectLanding(
+  expected: VerdictRecord | undefined, records: readonly VerdictRecord[],
+  items: Parameters<typeof landingVerdict>[1] = [],
+) {
+  const target = { prNumber: 7, headBranch: 'change', headSha: head, patchId: 'patch' };
+  for (const ledger of [records, records.toReversed()]) {
+    for (const work of [items, items.toReversed()]) {
+      assert.strictEqual(landingVerdict(ledger, work, target), expected);
+    }
+  }
+}
+
+test('landing ignores withdrawn aliases and blocks contradictions in every ledger order', () => {
+  for (const [first, second] of [['7', '#7'], ['#7', '7']] as const) {
+    const live = review(second);
+    const refusal = review(second, { decision: 'fail' });
+    expectLanding(live, [review(first, { retired: true }), live]);
+    expectLanding(refusal, [review(first), refusal]);
+    expectLanding(refusal, [review(first), refusal, review('work:a')], [landingTask('a')]);
+    expectLanding(undefined, [review(first), live]);
+  }
+});
+
+test('landing considers every task linked by PR or by branch and ignores conflicting links', () => {
+  const { id, pr, verdict } = task('a');
+  const withdrawn = review('7', { retired: true });
+  const linked = review('work:a');
+  for (const item of [{ id, pr, verdict, binding: { branch: 'other' } }, { id, verdict, binding }]) {
+    expectLanding(linked, [withdrawn, linked], [landingTask('b'), item]);
+  }
+  for (const item of [
+    { id, pr: 8, verdict, binding }, { id, verdict, binding: { branch: 'other' } }, { id, pr, binding },
+    { id: 'b', pr, verdict, binding }, landingTask('a', earlier),
+  ]) {
+    expectLanding(undefined, [withdrawn, linked], [item]);
+  }
+  const items = [landingTask('a'), landingTask('b')];
+  const direct = review('7');
+  const refusal = review('work:b', { decision: 'fail' });
+  expectLanding(direct, [direct, linked, review('work:b')], items);
+  expectLanding(refusal, [direct, linked, refusal], items);
+  expectLanding(undefined, [linked, review('work:b')], items);
+});
+
+test('landing carries one same-patch review only when the ledger has no direct or linked record', () => {
+  const carried = review('8', { headSha: earlier });
+  expectLanding(carried, [carried], [landingTask('a')]);
+  expectLanding(carried, [carried, review('9', { retired: true }), review('10', { patchId: 'other' })]);
+  const refusal = review('9', { decision: 'fail' });
+  expectLanding(refusal, [refusal]);
+  expectLanding(undefined, [carried, refusal]);
+  expectLanding(undefined, [carried, review('9')]);
+  expectLanding(undefined, [review('8', { retired: true })]);
+
+  expectLanding(undefined, [carried, review('7'), review('#7')]);
+  for (const prRef of ['7', '#7']) expectLanding(undefined, [carried, review(prRef, { retired: true })]);
+  const unreviewed = { id: 'a', pr: 7, binding };
+  for (const item of [unreviewed, landingTask('a')]) {
+    expectLanding(undefined, [carried, review('work:a', { retired: true })], [item]);
+  }
+  expectLanding(undefined, [carried, review('work:a')], [unreviewed]);
+});
+
+test('landing keeps an earlier linked review after its task records the rebased head', () => {
+  const item = { ...landingTask('a'), verdict: { ...task('a').verdict, patchId: 'patch' } };
+  const stale = review('work:a', { headSha: earlier });
+  expectLanding(stale, [stale, review('8')], [item]);
+  for (const fields of [{ patchId: 'other' }, { recordedAt: 'other' }, { retired: true as const }]) {
+    expectLanding(undefined, [{ ...stale, ...fields }, review('8')], [item]);
+  }
+});
+
+test('landing never carries an earlier approval past a refusal of the same patch', () => {
+  const approval = review('7', { headSha: earlier });
+  const refusal = review('#7', { headSha: earlier, decision: 'fail' });
+  expectLanding(refusal, [approval, refusal]);
+  expectLanding(approval, [approval, { ...refusal, patchId: 'other' }]);
+  const current = review('7');
+  expectLanding(current, [current, refusal]);
+});
+
+const moved = 'c'.repeat(40);
+
+function carriedTask(id: string) {
+  return { ...landingTask(id), verdict: { ...task(id, moved).verdict, patchId: 'patch' } };
+}
+
+test('landing follows the stored review after a second move or a return to its original head', () => {
+  const item = carriedTask('a');
+  const byBranch = { id: 'a', binding, verdict: item.verdict };
+  for (const headSha of [earlier, head]) {
+    const original = review('work:a', { headSha, signature: 'signed' });
+    for (const work of [item, byBranch]) {
+      expectLanding(original, [original, review('7', { retired: true }), review('8')], [work]);
+    }
+  }
+});
+
+test('landing never replaces the stored review with another record of the task', () => {
+  const item = carriedTask('a');
+  for (const headSha of [earlier, head, moved]) {
+    const original = review('work:a', { headSha });
+    const withdrawn = review('work:a', { headSha, retired: true });
+    const unrelated = review('work:a', { headSha, recordedAt: 'other' });
+    for (const record of [withdrawn, unrelated, review('work:a', { headSha, patchId: 'other' })]) {
+      expectLanding(undefined, [record, review('8')], [item]);
+    }
+    expectLanding(undefined, [withdrawn, unrelated], [item]);
+    expectLanding(undefined, [original, unrelated], [item]);
+    expectLanding(undefined, [original], [{ ...item, id: 'b' }]);
+    expectLanding(undefined, [original, review('work:b', { headSha })], [item, carriedTask('b')]);
+  }
+});
+
+test('landing never carries the stored review past a refusal of its task', () => {
+  const item = carriedTask('a');
+  const original = review('work:a', { headSha: earlier });
+  const returned = review('work:a');
+  const refusal = review('work:a', { decision: 'fail', recordedAt: 'later' });
+  const samePatch = { ...refusal, headSha: 'd'.repeat(40) };
+  const otherPatch = { ...refusal, patchId: 'other' };
+  for (const refused of [refusal, samePatch, otherPatch, review('#7', { headSha: earlier, decision: 'fail' })]) {
+    expectLanding(refused, [original, refused], [item]);
+  }
+  expectLanding(refusal, [returned, refusal], [item]);
+  expectLanding(original, [original, { ...samePatch, patchId: 'other' }], [item]);
 });
 
 test('current linked decisions survive earlier history and unrelated current PR refusals', () => {
