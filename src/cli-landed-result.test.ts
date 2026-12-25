@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { assessLandedResult } from './cli-landed-result.js';
+import { assessLandedResult, landedSummaryText } from './cli-landed-result.js';
 import type { LandedChecks, PostMergeCheckRun, PostMergeWatchInput } from './core/post-merge-watch.js';
 import type { LandedRecheck } from './runners/post-merge-recheck.js';
 
@@ -229,7 +229,7 @@ test('tells a regression with missing feature proof apart from missing proof alo
   for (const gap of gaps) {
     const mixed = assessLandedResult(input(), [], features({ ...gap, status: 'regressed', regressed: ['search'] }));
     assert.equal(mixed.verdict.status, 'investigate-feature');
-    assert.match(mixed.verdict.summary, /feature regression confirmed.*some feature proof is also missing$/);
+    assert.match(mixed.verdict.summary, /feature regression confirmed, investigate the feature\. Some feature proof is also missing\.$/);
     assert.equal(mixed.exitCode, 1);
 
     const missing = assessLandedResult(input(), [], features({ ...gap, status: 'not-proven' }));
@@ -261,4 +261,33 @@ test('keeps CI and release diagnoses ahead of a feature regression', () => {
     assert.equal(result.healthy, false);
     assert.equal(result.exitCode, 1);
   }
+});
+
+const mismatch = 'mismatch: Observed JSON does not match the expected value.';
+const missingObservation = 'missing: The observation is missing.';
+
+test('prints each recheck detail unchanged on its own line after the verdict', () => {
+  const cases: readonly {
+    readonly reasons: readonly string[];
+    readonly problems: readonly string[];
+    readonly details: readonly string[];
+  }[] = [
+    { reasons: [mismatch], problems: [], details: [mismatch] },
+    { reasons: [mismatch, missingObservation], problems: [], details: [mismatch, missingObservation] },
+    { reasons: [], problems: ['private transport error'], details: ['Check lookup incomplete (1 problem)'] },
+    { reasons: [missingObservation], problems: ['one', 'two'], details: [missingObservation, 'Check lookup incomplete (2 problems)'] },
+    { reasons: [], problems: [], details: [] },
+  ];
+  for (const { reasons, problems, details } of cases) {
+    const result = assessLandedResult(input(), problems, features({ reasons }));
+    assert.deepEqual(landedSummaryText(result, false).split('\n'), [result.verdict.summary, ...details]);
+  }
+});
+
+test('starts hold text on a new line only when recheck details precede it', () => {
+  const detailed = assessLandedResult(input(), [], features({ reasons: [mismatch] }));
+  assert.equal(landedSummaryText(detailed, true), `${detailed.verdict.summary}\n${mismatch}\n`);
+
+  const plain = assessLandedResult(input(), [], features());
+  assert.equal(landedSummaryText(plain, true), plain.verdict.summary);
 });

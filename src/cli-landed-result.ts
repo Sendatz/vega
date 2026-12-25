@@ -38,6 +38,13 @@ function safeProblems(problems: readonly string[]): readonly string[] {
   return [`Check lookup incomplete (${count} problem${count === 1 ? '' : 's'})`];
 }
 
+export function landedSummaryText(
+  { verdict, features, problems }: Pick<LandedResult, 'verdict' | 'features' | 'problems'>, holdsFollow: boolean,
+): string {
+  const lines = [verdict.summary, ...features.reasons, ...problems];
+  return `${lines.join('\n')}${holdsFollow && lines.length > 1 ? '\n' : ''}`;
+}
+
 function restated(
   verdict: PostMergeWatchVerdict, status: 'pending' | 'investigate-feature', summary: string,
 ): PostMergeWatchVerdict {
@@ -50,7 +57,7 @@ function withLandedEvidence(
   if (base.status !== 'healthy') return base;
   const missingFeatureProof = features.unproven.length > 0 || features.unscoped;
   if (checksProven && hasFeatureRegression(features)) {
-    const missing = missingFeatureProof ? '; some feature proof is also missing' : '';
+    const missing = missingFeatureProof ? '. Some feature proof is also missing.' : '';
     return restated(base, 'investigate-feature', `${subject}: feature regression confirmed, investigate the feature${missing}`);
   }
   if (!checksProven || features.status === 'not-proven' || missingFeatureProof) {

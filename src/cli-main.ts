@@ -33,7 +33,7 @@ import { checkReviewedCandidate, issueReviewedCandidate, type FeaturePatch } fro
 import { assertFeatureSources } from './cli-feature-sources.js';
 import { prepareLandedSources } from './cli-feature-sources.js';
 import { toLandedPolicy } from './cli-landed-policy.js';
-import { assessLandedResult } from './cli-landed-result.js';
+import { assessLandedResult, landedSummaryText } from './cli-landed-result.js';
 import { listAutomationHolds, resolveAutomationHold } from './core/automation-hold.js';
 import { assertHoldOperator } from './cli-hold-operator.js';
 import { parseHoldResolution } from './cli-hold-resolution.js';
@@ -3779,11 +3779,8 @@ async function watchPostMerge(args: Invocation): Promise<number> {
       features: changedConfiguration ? changedFeatures : features, healthy: assessed.healthy && !changedConfiguration,
       problems: changedConfiguration ? ['Repository configuration changed since it was approved.', ...assessed.problems] : assessed.problems,
     };
-    const featureReasons = result.features.reasons.length > 0 ? ` Feature reasons: ${result.features.reasons.join('; ')}.` : '';
-    const lookupReasons = result.problems.length > 0 ? ` ${result.problems.join('; ')}.` : '';
-    const summary = `${landedVerdict.summary}${featureReasons}${lookupReasons}`;
     const stored = await record({ ci: assessed.ci, release: assessed.release, features: result.features });
-    const recordingFailed = printWithHolds(result, summary, stored, result.healthy);
+    const recordingFailed = printWithHolds(result, landedSummaryText(result, stored !== undefined), stored, result.healthy);
     return recordingFailed ? 1 : changedConfiguration ? 1 : assessed.exitCode;
   }
   const verdict = evaluatePostMergeWatch({
