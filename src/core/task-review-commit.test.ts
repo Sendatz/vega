@@ -22,9 +22,9 @@ const MOVED = 'c'.repeat(40);
 const NEXT = 'd'.repeat(40);
 const TREE = 'e'.repeat(40);
 const DELTA = `v2:${'1'.repeat(64)}`;
-const FIRST = '11111111-1111-4111-8111-111111111111';
-const SECOND = '22222222-2222-4222-8222-222222222222';
-const THIRD = '33333333-3333-4333-8333-333333333333';
+const FIRST = 'task-1:11111111-1111-4111-8111-111111111111';
+const SECOND = 'task-1:22222222-2222-4222-8222-222222222222';
+const THIRD = 'task-1:33333333-3333-4333-8333-333333333333';
 const ALL = [true, true, true, true];
 const NONE = [false, false, false, false];
 const at = (hour: number) => `2026-01-01T0${hour}:00:00.000Z`;
@@ -39,8 +39,8 @@ function workspace(t: TestContext) {
   const root = mkdtempSync(join(tmpdir(), 'svega-task-review-commit-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const ledger = join(root, 'verdicts.json');
-  const save = (item: unknown) => writeFileSync(
-    defaultWorkStorePath(root), JSON.stringify({ ...emptyWorkStore(at(1)), nextSeq: 2, items: [item] }),
+  const save = (...items: readonly unknown[]) => writeFileSync(
+    defaultWorkStorePath(root), JSON.stringify({ ...emptyWorkStore(at(1)), nextSeq: 2, items }),
   );
   const load = async () => {
     const { records } = await loadSharedVerdictLedgerReadOnly(ledger, []);
@@ -64,11 +64,11 @@ function checked(item: WorkItem, overLimit: boolean): WorkItem {
   return applyGate(item, { passed: true, proof: withScopeReview(proof, overLimit ? scope : undefined) }, at(2));
 }
 
-function pendingTask(overLimit = false): WorkItem {
+function pendingTask(overLimit = false, id = 'task-1'): WorkItem {
   const created = createWork({
     title: 'Task', kind: 'change', ownerId: 'owner',
     binding: { ownership: 'vega', worktreeRoot: '/tmp/task', branch: 'svega/task-1', baseRef: 'refs/heads/main', baseSha: BASE },
-  }, 'task-1', at(1));
+  }, id, at(1));
   return { ...checked(reconcile(created, seen(HEAD), at(1)).item, overLimit), pr: 42 };
 }
 
@@ -172,6 +172,38 @@ test('an interrupted receipt stays refused under another reference while unrelat
   }
 });
 
+test('an approval event copied onto another task never stands in for the missing one', async (t) => {
+  for (const [ownId, otherId] of [['task-1', 'task-10'], ['w1', 'w10']] as const) {
+    const { ledger, save, load, record } = workspace(t);
+    const pending = pendingTask(false, ownId);
+    const receipt = await record({ approvalId: FIRST.replace('task-1', ownId) });
+    const saved = approve(pending, receipt);
+    const otherReceipt = await recordVerdict(ledger, {
+      ...RECEIPT, prRef: '71', patchId: 'other', approvalId: SECOND.replace('task-1', otherId),
+    });
+    const other = approve({ ...pendingTask(false, otherId), pr: 71 }, otherReceipt);
+    const borrowed: WorkItem = { ...other, history: [...other.history, ...saved.history.slice(-1)] };
+
+    for (const [own, neighbour, approved] of [
+      [pending, other, false], [pending, borrowed, false], [saved, borrowed, true],
+    ] as const) {
+      const items = [own, neighbour];
+      save(...items);
+      const records = await load();
+      assert.deepEqual(records.map(({ prRef, retired }) => [prRef, retired]), [
+        ['42', approved ? undefined : 'unsaved'], ['71', undefined],
+      ]);
+      const expected = approved ? receipt : undefined;
+      for (const headSha of [HEAD, MOVED]) {
+        const target = { prNumber: 42, headBranch: 'svega/task-1', headSha, patchId: 'patch' };
+        assert.deepEqual(candidateVerdict(records, items, 42, headSha), expected);
+        assert.deepEqual(landingVerdict(records, items, target), expected);
+      }
+      assert.deepEqual(candidateVerdict(records, items, 71, HEAD), otherReceipt);
+    }
+  }
+});
+
 test('an interrupted approval keeps the refusals recorded before it', async (t) => {
   const { load, record } = workspace(t);
   await record({ decision: 'fail' });
@@ -193,7 +225,8 @@ test('approval identifiers are bound by the receipt digest and malformed or misp
   const withId = (stage: string, approvalId: unknown) => ({
     ...saved, history: saved.history.map((event) => event.to === stage ? { ...event, approvalId } : event),
   });
-  for (const item of [withId('checks-passed', FIRST), ...['', 'guess', null, 1].map((id) => withId('review-passed', id))]) {
+  const malformed = ['', 'guess', FIRST.replace('task-1:', ''), null, 1];
+  for (const item of [withId('checks-passed', FIRST), ...malformed.map((id) => withId('review-passed', id))]) {
     save(item);
     await assert.rejects(load(), /Invalid work store/);
   }

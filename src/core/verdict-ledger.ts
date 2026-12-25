@@ -1829,7 +1829,9 @@ async function persistVerdict(
   if (Object.hasOwn(record, 'rejectionHistory')) throw new TypeError('rejectionHistory is derived and cannot be supplied.');
   if (Object.hasOwn(record, 'retired')) throw new TypeError('retired is derived and cannot be supplied.');
   if (Object.hasOwn(record, 'scopeBound')) throw new TypeError('scopeBound is derived and cannot be supplied.');
-  if (record.approvalId !== undefined && !isApprovalId(record.approvalId)) throw new TypeError('approvalId must be a random UUID.');
+  if (record.approvalId !== undefined && !isApprovalId(record.approvalId)) {
+    throw new TypeError('approvalId must be a random UUID qualified by its task ID.');
+  }
   if (record.ownerId.trim() === record.verifierId.trim()) throw new Error('A verdict requires an independent verifier');
   if (!isAuthorized(record.verifierId, authPolicy?.authorizedVerifiers)) throw new Error('Verdict requires an authorized verifier.');
   const evidenceError = verdictEvidenceError(record);

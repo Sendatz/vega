@@ -118,6 +118,7 @@ import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './c
 import { exceptionTargetId } from './core/task-exception-target.js';
 import { exceptionFindingText, exceptionSummary } from './core/task-exception-text.js';
 import { taskExceptionValid } from './core/task-exception.js';
+import { newApprovalId } from './core/task-review-commit.js';
 import { appendTaskException } from './core/work-exception.js';
 import { matchesRejectedChange } from './core/review-rejection.js';
 import { DEFAULT_HARD_MAX_DIFF_LINES, DEFAULT_MAX_DIFF_LINES } from './core/scope-budget.js';
@@ -5511,7 +5512,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     ...(exception === undefined ? {} : { exception }),
     ...patch,
   };
-  const approval = decision === 'fail' ? {} : { approvalId: randomUUID() };
+  const approval = decision === 'fail' ? {} : { approvalId: newApprovalId(storedId) };
   const ledgerInput = {
     ...input,
     ...approval,
