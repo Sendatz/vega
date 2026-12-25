@@ -56,9 +56,7 @@ test('keeps usable plans clean with and without a before observation', () => {
 
 test('names each actionable plan problem while keeping runtime messages', () => {
   const need = (what: string): string => `A valid trusted verification plan needs ${what}.`;
-  const before = need('a usable before observation that differs from the expected one');
-  const observation = need('a usable expected observation');
-  const selection = need('exactly one matching driver');
+  const malformedBefore = need('valid JSON in SVEGA_BEFORE_JSON');
   const unselected = 'Feature app needs exactly one driver named secret-driver.';
   const noBefore = 'Driver secret-driver has no approved before observation that differs from the expected value.';
   const noExpected = 'Driver secret-driver has no valid expected JSON.';
@@ -68,19 +66,20 @@ test('names each actionable plan problem while keeping runtime messages', () => 
     [{ featureMap: [{ ...entry, origin: untrusted }] }, need('a trusted feature'),
       'Feature app comes from a pack that is not trusted.'],
     [{ drivers: [{ ...driver, origin: untrusted }] }, need('a trusted driver'), 'Driver secret-driver is not trusted.'],
-    [{ drivers: [] }, selection, unselected],
-    [{ drivers: [driver, driver] }, selection, unselected],
+    [{ drivers: [] }, need('a matching driver, but none exists'), unselected],
+    [{ drivers: [driver, driver] }, need('only one matching driver, but several exist'), unselected],
     [{ drivers: [{ id: 'secret-driver', kind: 'cli', exercise: 'secret-command', origin: trusted }] },
-      observation, noExpected],
-    [{ drivers: [observing('{secret')] }, observation, noExpected],
-    [{ drivers: [observing('9007199254740993')] }, observation,
+      need('SVEGA_EXPECTED_JSON to be set'), noExpected],
+    [{ drivers: [observing('{secret')] }, need('valid JSON in SVEGA_EXPECTED_JSON'), noExpected],
+    [{ drivers: [observing('9007199254740993')] }, need('exactly comparable numbers in SVEGA_EXPECTED_JSON'),
       `Driver secret-driver expected JSON ${INEXACT_NUMBER}`],
-    [{ bug: true }, before, noBefore],
-    [{ drivers: [observing(expected, expected)] }, before, noBefore],
-    [{ drivers: [observing(expected, '{secret')], bug: true }, before, noBefore],
-    [{ drivers: [observing(expected, '1e400')] }, before,
+    [{ bug: true }, need('SVEGA_BEFORE_JSON to be set'), noBefore],
+    [{ drivers: [observing(expected, expected)] }, need('SVEGA_BEFORE_JSON to differ from SVEGA_EXPECTED_JSON'), noBefore],
+    [{ drivers: [observing(expected, '{secret')], bug: true }, malformedBefore, noBefore],
+    [{ drivers: [observing(expected, '1e400')] }, need('exactly comparable numbers in SVEGA_BEFORE_JSON'),
       `Driver secret-driver before observation ${INEXACT_NUMBER}`],
   ];
+  assert.equal(new Set(cases.map(([, reason]) => reason)).size, cases.length);
   for (const [overrides, reason, detail] of cases) {
     const planOptions = options(overrides);
     const [candidate] = planOptions.featureMap;
@@ -88,6 +87,7 @@ test('names each actionable plan problem while keeping runtime messages', () => 
     assert.equal(planFeature(candidate, planOptions), detail);
     assertFinding(planOptions, reason);
   }
+  assertFinding(options({ drivers: [observing(expected, '{secret')] }), malformedBefore);
 });
 
 test('keeps the missing scenario and exercise reasons', () => {
