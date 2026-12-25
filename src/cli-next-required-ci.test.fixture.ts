@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { TestContext } from 'node:test';
+import { isDeepStrictEqual } from 'node:util';
+import { inProcessCliWorkExecutor } from './cli-test-runner.test.fixture.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { defaultWorkStorePath } from './core/work.js';
+import { immediateWorkExecResult, markImmediateWorkExecutor } from './runners/work.js';
 import { makeFixture } from './work-cli.test.fixture.js';
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -58,156 +60,87 @@ export const PREVIEW_SCENARIOS: readonly Scenario[] = [
   { name: 'unreadable runs', runsReadable: false, expectedCommand: false, expectedCheckCalls: 3, expectedReason: 'required CI data is unreadable', expectedDetail: 'Check result pages are malformed or incomplete.' },
 ];
 
-function fixtureResponses(trunk: string, head: string, scenario: Scenario): Readonly<Record<string, unknown>> {
-  const branchArgs = ['api', 'repos/org/repo/branches/main'];
-  const rulesArgs = ['api', 'repos/org/repo/rules/branches/main?per_page=100', '--paginate', '--slurp'];
-  const graphqlArgs = ['api', 'graphql'];
-  const branch = requiredCiFixture(branchArgs, { repo: 'org/repo', branch: 'main', trunk, head });
-  const rules = requiredCiFixture(rulesArgs, { repo: 'org/repo', branch: 'main', trunk, head });
-  const query = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }';
-  const graphql = requiredCiFixture([
-    ...graphqlArgs,
-    '--paginate', '--slurp', '-f', `query=${query}`, '-f', 'owner=org', '-f', 'repo=repo', '-f', `oid=${head}`,
-  ], {
-    repo: 'org/repo', branch: 'main', trunk, head,
-    ...(scenario.conclusion === undefined ? {} : { conclusion: scenario.conclusion }),
-    ...(scenario.appId === undefined ? {} : { appId: scenario.appId }),
-  });
-  const branchValue = scenario.required === false
-    ? { name: 'main', commit: { sha: trunk }, protection: { required_status_checks: { contexts: [], checks: [] } } }
-    : scenario.branchReadable === false ? null : branch;
-  const runsValue = scenario.runsReadable === false ? null : graphql;
-  const alteredRuns = Array.isArray(runsValue) ? structuredClone(runsValue) as unknown[] : runsValue;
-  if (Array.isArray(alteredRuns) && alteredRuns[0] !== undefined && scenario.runHead !== undefined) {
-    const first = alteredRuns[0] as { data: { repository: { object: { oid: string } } } };
-    first.data.repository.object.oid = scenario.runHead;
+interface GhReply {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+interface RunsPage {
+  readonly data: { readonly repository: { readonly object: {
+    oid: string;
+    readonly statusCheckRollup: { readonly contexts: { nodes: unknown[]; totalCount: number } };
+  } } };
+}
+
+const NO_PULL_REQUEST: GhReply = { exitCode: 1, stdout: '', stderr: 'no pull requests found' };
+
+function answer(body: unknown): GhReply {
+  return { exitCode: 0, stdout: JSON.stringify(body), stderr: '' };
+}
+
+function ghReply(args: readonly string[], trunk: string, head: string, scenario: Scenario): GhReply {
+  const asks = (...expected: string[]) => isDeepStrictEqual(args, expected);
+
+  if (asks('repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url')) {
+    return answer(scenario.repoReadable === false
+      ? { nameWithOwner: 'wrong/repo' }
+      : { defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'org/repo', url: 'https://github.com/org/repo' });
   }
-  if (Array.isArray(alteredRuns) && alteredRuns[0] !== undefined && scenario.emptyRuns === true) {
-    const first = alteredRuns[0] as { data: { repository: { object: { statusCheckRollup: { contexts: { nodes: unknown[]; totalCount: number } } } } } };
-    first.data.repository.object.statusCheckRollup.contexts.nodes = [];
-    first.data.repository.object.statusCheckRollup.contexts.totalCount = 0;
+  if (asks('pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid')) {
+    if (scenario.prReadable === false) return NO_PULL_REQUEST;
+    return answer({ state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: head, baseRefOid: trunk });
   }
-  return {
-    'repos/org/repo/branches/main': branchValue,
-    'repos/org/repo/rules/branches/main?per_page=100': rules,
-    graphql: alteredRuns,
-  };
+  if (asks('pr', 'view', 'svega/task-1', '--json', 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup')) {
+    if (scenario.prReadable === false) return NO_PULL_REQUEST;
+    return answer({ number: 42, state: 'OPEN', headRefOid: head, mergedAt: null, mergeCommit: null, statusCheckRollup: [] });
+  }
+
+  const ci = isDeepStrictEqual(args.slice(-2), ['--hostname', 'github.com'])
+    ? requiredCiFixture(args, {
+      repo: 'org/repo', branch: 'main', trunk, head,
+      ...(scenario.conclusion === undefined ? {} : { conclusion: scenario.conclusion }),
+      ...(scenario.appId === undefined ? {} : { appId: scenario.appId }),
+    })
+    : undefined;
+  if (ci === undefined) {
+    return { exitCode: 97, stdout: '', stderr: `write or unexpected gh operation blocked: ${args.join(' ')}` };
+  }
+  if (args[1] === 'repos/org/repo/branches/main') {
+    if (scenario.branchReadable === false) return { exitCode: 1, stdout: '', stderr: 'branch unavailable' };
+    return answer(scenario.required === false
+      ? { name: 'main', commit: { sha: trunk }, protection: { required_status_checks: { contexts: [], checks: [] } } }
+      : ci);
+  }
+  if (args[1] !== 'graphql') return answer(ci);
+  if (scenario.runsReadable === false) return answer(null);
+  const pages = ci as RunsPage[];
+  for (const { data: { repository: { object } } } of pages) {
+    if (scenario.runHead !== undefined) object.oid = scenario.runHead;
+    if (scenario.emptyRuns === true) {
+      object.statusCheckRollup.contexts.nodes = [];
+      object.statusCheckRollup.contexts.totalCount = 0;
+    }
+  }
+  return answer(pages);
 }
 
-let sharedNextReqCiGhShim: string | undefined;
-
-function getSharedNextReqCiGhShim(): string {
-  if (sharedNextReqCiGhShim !== undefined) return sharedNextReqCiGhShim;
-  const tmp = mkdtempSync(join(tmpdir(), 'svega-next-req-ci-gh-'));
-  process.once('exit', () => {
-    try { rmSync(tmp, { recursive: true, force: true }); } catch {}
+function fakeGh(trunk: string, head: string, scenario: Scenario) {
+  const calls: string[][] = [];
+  const workExecutor = markImmediateWorkExecutor((command, args, options) => {
+    if (command !== 'gh') return inProcessCliWorkExecutor(command, args, options);
+    calls.push([...args]);
+    const reply = ghReply(args, trunk, head, scenario);
+    return immediateWorkExecResult({
+      exitCode: reply.exitCode,
+      signal: null,
+      timedOut: false,
+      stdout: Buffer.from(reply.stdout),
+      stderr: Buffer.from(reply.stderr),
+      durationMs: 0,
+    });
   });
-  const shim = join(tmp, 'gh');
-  writeFileSync(shim, `#!/bin/sh
-set -eu
-PATH="/usr/bin:/bin:\${PATH-}"
-dir="\${0%/*}"
-emit_file() {
-  IFS= read -r _out < "$1" || [ -n "$_out" ]
-  printf '%s' "$_out"
-}
-nl='
-'
-tb='	'
-simple_json=1
-for _a in "$@"; do
-  case "$_a" in *\\"*|*\\\\*|*"$nl"*|*"$tb"*) simple_json=0; break ;; esac
-done
-if [ "$simple_json" = 1 ]; then
-  _row='['; _sep=''
-  for _a in "$@"; do _row="$_row$_sep\\"$_a\\""; _sep=','; done
-  printf '%s]\\n' "$_row" >> "$dir/calls.jsonl"
-else
-  awk '
-function esc(s) {
-  gsub(/\\\\/, "\\\\\\\\", s); gsub(/"/, "\\\\\\"", s); gsub(/\\r/, "\\\\r", s); gsub(/\\n/, "\\\\n", s); gsub(/\\t/, "\\\\t", s);
-  return "\\"" s "\\"";
-}
-BEGIN {
-  printf "["
-  for (i = 1; i < ARGC; i++) printf "%s%s", (i > 1 ? "," : ""), esc(ARGV[i])
-  printf "]\\n"
-  exit 0
-}' "$@" >> "$dir/calls.jsonl"
-fi
-if [ "\${1-}" = repo ] && [ "\${2-}" = view ]; then
-  emit_file "$dir/repo.out"
-  exit 0
-fi
-if [ "\${1-}" = pr ] && [ "\${2-}" = view ]; then
-  if [ "\${3-}" != 42 ] && [ "\${3-}" != 'svega/task-1' ]; then
-    printf 'no pull requests found' >&2; exit 1
-  fi
-  if [ -f "$dir/pr.unreadable" ]; then
-    printf 'no pull requests found' >&2; exit 1
-  fi
-  if [ "\${3-}" = 42 ]; then emit_file "$dir/pr42.out"; else emit_file "$dir/prBranch.out"; fi
-  exit 0
-fi
-if [ "\${1-}" = api ]; then
-  shift
-  req_key="\${1-}"
-  if [ "$req_key" = graphql ]; then
-    emit_file "$dir/resp_graphql.out"
-    exit 0
-  fi
-  if [ "$req_key" = 'repos/org/repo/branches/main' ]; then
-    if [ -f "$dir/branch.unreadable" ]; then printf 'branch unavailable' >&2; exit 1; fi
-    emit_file "$dir/resp_branch.out"
-    exit 0
-  fi
-  if [ "$req_key" = 'repos/org/repo/rules/branches/main?per_page=100' ]; then
-    emit_file "$dir/resp_rules.out"
-    exit 0
-  fi
-  printf 'null'
-  exit 0
-fi
-printf 'write or unexpected gh operation blocked: %s' "$*" >&2
-exit 97
-`, { mode: 0o755 });
-  sharedNextReqCiGhShim = shim;
-  return shim;
-}
-
-function fakeGh(root: string, trunk: string, head: string) {
-  const bin = join(root, 'gh-bin');
-  const calls = join(bin, 'calls.jsonl');
-  mkdirSync(bin, { recursive: true });
-  const scriptPath = join(bin, 'gh');
-  rmSync(scriptPath, { force: true });
-  symlinkSync(getSharedNextReqCiGhShim(), scriptPath);
-  writeFileSync(join(bin, 'pr42.out'), JSON.stringify({
-    state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: head, baseRefOid: trunk,
-  }));
-  writeFileSync(join(bin, 'prBranch.out'), JSON.stringify({
-    number: 42, state: 'OPEN', headRefOid: head, mergedAt: null, mergeCommit: null, statusCheckRollup: [],
-  }));
-  return {
-    env: (base: NodeJS.ProcessEnv, scenario: Scenario) => {
-      const responses = fixtureResponses(trunk, head, scenario);
-      writeFileSync(join(bin, 'repo.out'), JSON.stringify(
-        scenario.repoReadable === false
-          ? { nameWithOwner: 'wrong/repo' }
-          : { defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'org/repo', url: 'https://github.com/org/repo' },
-      ));
-      rmSync(join(bin, 'pr.unreadable'), { force: true });
-      if (scenario.prReadable === false) writeFileSync(join(bin, 'pr.unreadable'), '1');
-      rmSync(join(bin, 'branch.unreadable'), { force: true });
-      if (scenario.branchReadable === false) writeFileSync(join(bin, 'branch.unreadable'), '1');
-      writeFileSync(join(bin, 'resp_branch.out'), JSON.stringify(responses['repos/org/repo/branches/main'] ?? null));
-      writeFileSync(join(bin, 'resp_rules.out'), JSON.stringify(responses['repos/org/repo/rules/branches/main?per_page=100'] ?? null));
-      writeFileSync(join(bin, 'resp_graphql.out'), JSON.stringify(responses.graphql ?? null));
-      writeFileSync(calls, '');
-      return { ...base, PATH: `${bin}${delimiter}${base.PATH ?? ''}` };
-    },
-    readCalls: () => readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line) as string[]),
-  };
+  return { workExecutor, readCalls: () => [...calls] };
 }
 
 function stateSnapshot(root: string): string {
@@ -241,12 +174,11 @@ async function seedReviewedTask(t: TestContext, title: string) {
   assert.match(head, SHA);
   const reviewed = JSON.parse(readFileSync(storePath, 'utf8')) as { items: Record<string, unknown>[] };
   const baseline = JSON.stringify({ ...reviewed, items: reviewed.items.map(item => ({ ...item, pr: 42 })) });
-  const gh = fakeGh(fx.root, trunk, head);
-  return { fx, storePath, worktree, baseline, gh };
+  return { fx, storePath, worktree, baseline, trunk, head };
 }
 
 export async function runWorkNextScenarios(t: TestContext, scenarios: readonly Scenario[]): Promise<void> {
-  const { fx, storePath, worktree, baseline, gh } = await seedReviewedTask(t, 'Observe CI');
+  const { fx, storePath, worktree, baseline, trunk, head } = await seedReviewedTask(t, 'Observe CI');
   for (const scenario of scenarios) {
     writeFileSync(storePath, baseline);
     if (scenario.name === 'already queued') {
@@ -257,8 +189,8 @@ export async function runWorkNextScenarios(t: TestContext, scenarios: readonly S
       const store = JSON.parse(readFileSync(storePath, 'utf8')) as { items: Record<string, unknown>[] };
       writeFileSync(storePath, JSON.stringify({ ...store, items: store.items.map(({ pr: _pr, ...item }) => item) }));
     }
-    const env = gh.env(fx.env, scenario);
-    const json = await fx.run(['work', 'next', '--json'], { env });
+    const gh = fakeGh(trunk, head, scenario);
+    const json = await fx.run(['work', 'next', '--json'], { workExecutor: gh.workExecutor });
     assert.equal(json.code, 0, `${scenario.name}: ${json.stderr}`);
     const actions = JSON.parse(json.stdout) as { command?: string; action: string }[];
     const action = actions[0];
@@ -277,7 +209,7 @@ export async function runWorkNextScenarios(t: TestContext, scenarios: readonly S
       const methodIndex = call.indexOf('--method');
       return (methodIndex < 0 || call[methodIndex + 1] === 'GET') && !call.includes('--input');
     }), `${scenario.name}: API write blocked`);
-    const text = await fx.run(['work', 'next'], { env });
+    const text = await fx.run(['work', 'next'], { workExecutor: gh.workExecutor });
     assert.equal(text.code, 0, `${scenario.name}: ${text.stderr}`);
     assert.equal(text.stdout.includes('svega task merge task-1'), scenario.expectedCommand, `${scenario.name}: text output`);
     if (scenario.expectedNext !== undefined) {
@@ -289,13 +221,13 @@ export async function runWorkNextScenarios(t: TestContext, scenarios: readonly S
 }
 
 export async function runCheckMergeScenarios(t: TestContext, scenarios: readonly Scenario[]): Promise<void> {
-  const { fx, storePath, worktree, baseline, gh } = await seedReviewedTask(t, 'Preview CI');
+  const { fx, storePath, worktree, baseline, trunk, head } = await seedReviewedTask(t, 'Preview CI');
   writeFileSync(storePath, baseline);
   for (const scenario of scenarios) {
-    const env = gh.env(fx.env, scenario);
+    const gh = fakeGh(trunk, head, scenario);
     const before = readFileSync(storePath, 'utf8');
     const beforeState = stateSnapshot(fx.stateDir());
-    const json = await fx.run(['work', 'check-merge', 'task-1', '--mode', 'full', '--json'], { env });
+    const json = await fx.run(['work', 'check-merge', 'task-1', '--mode', 'full', '--json'], { workExecutor: gh.workExecutor });
     assert.equal(json.code, scenario.expectedCommand ? 0 : 1, `${scenario.name}: ${json.stderr}`);
     const preview = JSON.parse(json.stdout) as { next: string; impact: { action: string }; hold?: { kind: string; reason?: string; checks?: string[] } };
     assert.equal(preview.impact.action, scenario.expectedCommand ? 'merge' : 'hold-required-ci', scenario.name);
@@ -314,7 +246,7 @@ export async function runCheckMergeScenarios(t: TestContext, scenarios: readonly
       `${scenario.name}: unexpected or mutating gh operation`);
     assert.equal(readFileSync(storePath, 'utf8'), before, `${scenario.name}: task state changed`);
     assert.equal(stateSnapshot(fx.stateDir()), beforeState, `${scenario.name}: repository state changed`);
-    const text = await fx.run(['work', 'check-merge', 'task-1', '--mode', 'full'], { env });
+    const text = await fx.run(['work', 'check-merge', 'task-1', '--mode', 'full'], { workExecutor: gh.workExecutor });
     assert.equal(text.code, scenario.expectedCommand ? 0 : 1, `${scenario.name}: ${text.stderr}`);
     assert.equal(text.stdout.includes('svega task merge task-1'), scenario.expectedCommand, `${scenario.name}: ${text.stdout}`);
     if (!scenario.expectedCommand) {
