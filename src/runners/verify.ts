@@ -1,11 +1,12 @@
-import { lstat, mkdtemp, realpath, stat } from 'node:fs/promises';
+import { lstatSync } from 'node:fs';
+import { lstat, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { ensureDir } from '../core/cache.js';
 import { ambientEnv, withoutReceiptSigningKeys } from '../core/signing-env.js';
 import { playwrightConfigs } from '../core/stack-detector.js';
 import type { CachePaths, TrustStatus, VerifyPackConfig } from '../types.js';
-import { runBounded, type BoundedHost } from './bounded-command.js';
+import { holdInterrupts, runBounded, type BoundedHost } from './bounded-command.js';
 import { isInside } from './generic.js';
 import { MISSION_PROCESS_LIMITS } from './ts-js.js';
 
@@ -19,6 +20,8 @@ type Executor = (
 }>;
 
 export { playwrightConfigs };
+
+const isMissing = (error: unknown): boolean => error instanceof Error && 'code' in error && error.code === 'ENOENT';
 
 function findLocalCli(cwd: string): string | undefined {
   const require = createRequire(join(cwd, 'package.json'));
@@ -74,7 +77,7 @@ async function discoverConfig(root: string, configPath?: string): Promise<string
     try {
       if ((await stat(path)).isFile()) return path;
     } catch (error) {
-      if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+      if (!isMissing(error)) throw error;
     }
   }
   throw new Error(configPath === undefined ? 'No Playwright config found in ' + root
@@ -104,7 +107,7 @@ export async function canonicalPath(path: string): Promise<string> {
     return await realpath(path);
   } catch (error) {
     const parent = dirname(path);
-    if (parent === path || !(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
+    if (parent === path || !isMissing(error)) throw error;
     const ancestor = await canonicalPath(parent);
     const belowFile = (await lstat(ancestor).catch(() => undefined))?.isFile();
     if (belowFile) throw Object.assign(new Error(`ENOTDIR: not a directory, realpath '${path}'`, { cause: error }), { code: 'ENOTDIR' });
@@ -114,11 +117,46 @@ export async function canonicalPath(path: string): Promise<string> {
 
 async function resolveEvidenceDir(worktreeRoot: string, evidenceDir: string): Promise<string> {
   const [root, evidence] = await Promise.all([realpath(worktreeRoot), canonicalPath(resolve(evidenceDir))]);
-  const related = relative(root, evidence);
-  if (related !== '..' && !related.startsWith('..' + sep) && !isAbsolute(related)) {
+  if (isInside(root, evidence)) {
     throw new Error('Playwright evidence must be outside the worktree.');
   }
   return evidence;
+}
+
+function identify(path: string) {
+  const { dev, ino } = lstatSync(path, { bigint: true });
+  return { path, unchanged: () => {
+    const now = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+    return now?.dev === dev && now.ino === ino;
+  } };
+}
+
+async function allocateCache(evidenceDir: string) {
+  const parent = identify(evidenceDir);
+  const path = await mkdtemp(join(evidenceDir, 'transform-cache-'));
+  return { parent, ...identify(path) };
+}
+
+async function removeCache({ parent, path, unchanged }: Awaited<ReturnType<typeof allocateCache>>): Promise<string | undefined> {
+  try {
+    if (!parent.unchanged()) throw new Error('parent directory changed');
+    await lstat(path);
+    if (!unchanged()) throw new Error('not the directory this run created');
+    await rm(path, { recursive: true, force: true });
+    await lstat(path);
+    throw new Error('still present after removal');
+  } catch (error) {
+    if (isMissing(error) && parent.unchanged() && !lstatSync(path, { throwIfNoEntry: false })) return undefined;
+    return `Could not remove Playwright transform cache ${path}: ${String(error)}`;
+  }
+}
+
+function messageOf(error: unknown): string {
+  try {
+    return String(error instanceof Error ? error.message : error);
+  } catch {
+    return 'Unprintable thrown value.';
+  }
 }
 
 export async function runUiVerify(options: {
@@ -132,8 +170,8 @@ export async function runUiVerify(options: {
   readonly executor?: Executor;
   readonly host?: BoundedHost;
 }): Promise<VerifyReport> {
-  let plan: VerifyPlan | undefined;
   const custom = options.packConfig?.command;
+  let interrupts: ReturnType<typeof holdInterrupts> | undefined;
   try {
     const cwd = resolve(options.worktreeRoot);
     if (custom !== undefined && (!custom.trim() || options.trustStatus !== 'trusted')) {
@@ -157,31 +195,44 @@ export async function runUiVerify(options: {
     await ensureDir(evidenceDir);
     const runDir = await mkdtemp(join(evidenceDir, 'playwright-'));
     const run = planRun(target, runDir, options.specFilter);
-    plan = run.plan;
-    const env = withoutReceiptSigningKeys({
-      ...ambientEnv(),
-      ...options.packConfig?.env,
-      SVEGA_EVIDENCE_DIR: runDir,
-      SVEGA_ARTIFACT_DIR: plan.artifactDir,
-      SVEGA_REPORT_PATH: plan.reportPath,
-      SVEGA_SPEC_FILTER: options.specFilter,
-      SVEGA_VERIFY_CONFIG: plan.configPath,
-      PLAYWRIGHT_JSON_OUTPUT_FILE: plan.reportPath,
-      PLAYWRIGHT_LAST_RUN_OUTPUT_FILE: join(runDir, 'last-run.json'),
-      PLAYWRIGHT_TRANSFORM_CACHE_DIR: join(runDir, 'transform-cache'),
-    });
-    const start = Date.now();
-    const command = custom ?? 'playwright';
-    const timeoutMs = options.packConfig?.timeoutMs ?? MISSION_PROCESS_LIMITS.timeout;
-    const { timedOut, ...result } = await (options.executor === undefined
-      ? execute(command, run.args, cwd, env, timeoutMs, custom !== undefined, repositoryTrusted, options.host)
-      : options.executor(command, run.args, cwd, env, timeoutMs));
-    if (timedOut) throw new Error(`Timed out after ${timeoutMs}ms`);
-    return { ...plan, ...result, status: result.exitCode === 0 ? 'pass' : 'fail', durationMs: Date.now() - start };
+    const plan: VerifyPlan = run.plan;
+    if (options.executor === undefined) interrupts = holdInterrupts(options.host);
+    const cache = await allocateCache(evidenceDir);
+    let report: VerifyReport;
+    let cleanup: string | undefined;
+    try {
+      const env = withoutReceiptSigningKeys({
+        ...ambientEnv(),
+        ...options.packConfig?.env,
+        SVEGA_EVIDENCE_DIR: runDir,
+        SVEGA_ARTIFACT_DIR: plan.artifactDir,
+        SVEGA_REPORT_PATH: plan.reportPath,
+        SVEGA_SPEC_FILTER: options.specFilter,
+        SVEGA_VERIFY_CONFIG: plan.configPath,
+        PLAYWRIGHT_JSON_OUTPUT_FILE: plan.reportPath,
+        PLAYWRIGHT_LAST_RUN_OUTPUT_FILE: join(runDir, 'last-run.json'),
+        PLAYWRIGHT_TRANSFORM_CACHE_DIR: cache.path,
+      });
+      const start = Date.now();
+      const command = custom ?? 'playwright';
+      const timeoutMs = options.packConfig?.timeoutMs ?? MISSION_PROCESS_LIMITS.timeout;
+      const { timedOut, ...result } = await (options.executor === undefined
+        ? execute(command, run.args, cwd, env, timeoutMs, custom !== undefined, repositoryTrusted, interrupts?.host)
+        : options.executor(command, run.args, cwd, env, timeoutMs));
+      if (timedOut) throw new Error(`Timed out after ${timeoutMs}ms`);
+      report = { ...plan, ...result, status: result.exitCode === 0 ? 'pass' : 'fail', durationMs: Date.now() - start };
+    } catch (error) {
+      const missing = custom === undefined && isMissing(error);
+      report = { ...plan, status: 'error', error: missing ? 'Playwright CLI was not found in the project or on PATH.' : messageOf(error) };
+    } finally {
+      cleanup = await removeCache(cache);
+    }
+    if (cleanup === undefined) return report;
+    return { ...plan, status: 'error', error: report.status === 'error' ? `${report.error}\n${cleanup}` : cleanup };
   } catch (error) {
-    const missing = custom === undefined && plan !== undefined && error instanceof Error && 'code' in error && error.code === 'ENOENT';
-    return { ...plan, status: 'error', error: missing ? 'Playwright CLI was not found in the project or on PATH.'
-      : error instanceof Error ? error.message : String(error) };
+    return { status: 'error', error: messageOf(error) };
+  } finally {
+    interrupts?.release();
   }
 }
 

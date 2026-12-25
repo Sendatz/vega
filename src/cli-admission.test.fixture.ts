@@ -217,6 +217,7 @@ export async function reviewed(t: test.TestContext) {
     assert.equal(result.code, 0, result.stdout + result.stderr);
     assert.equal(JSON.parse(result.stdout).result.status, queue ? 'queued' : 'merged');
     assert.equal(readFileSync(writes, 'utf8'), `pr merge 42 --squash ${queue ? '--auto ' : ''}--match-head-commit ${head}\n`);
+    rmSync(join(stateDir, 'landing-attempts'), { recursive: true });
     for (const path of [writes, log, join(bin, 'queued')]) rmSync(path, { force: true });
   };
   const sampled = async () => {

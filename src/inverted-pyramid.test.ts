@@ -81,7 +81,7 @@ test('Windows npm packs use the installed JavaScript CLI and keep the pack spec 
 });
 
 test('land checks trunk overlap and requires a confirmed read-back for a full merge', async (t) => {
-  const { root, env, git, cli, json, commit } = ghFixture(t);
+  const { root, env, git, cli, json, commit, resetGh } = ghFixture(t);
   Object.assign(env, landingEnvironment());
   commit('.svega.json', JSON.stringify({ verify: landingFeature(['shared.txt', 'shared.test.js'], 'shared.test.js') }), 'Configure verification');
   await json(['trust', 'approve']);
@@ -337,12 +337,12 @@ exit 1
   env.CONFIRM_MERGE = 'no';
   assert.partialDeepStrictEqual(await json([...merge, '--mode', 'full'], 1), { result: { status: 'unconfirmed' } });
   env.CONFIRM_MERGE = 'yes';
-  rmSync(merged);
+  resetGh();
   assert.partialDeepStrictEqual(await json([...merge, '--mode', 'full']), {
     result: { status: 'merged', baseRefName: 'main', mergedAt: '2026-12-05T00:00:00Z' },
   });
   env.CONFIRM_MERGE = 'queue';
-  rmSync(merged);
+  resetGh();
   env.SVEGA_PR_HEAD_SHA = head;
   const trunk = git('rev-parse', 'main');
   env.SVEGA_MERGE_GROUP_BASE_SHA = trunk;
@@ -354,7 +354,7 @@ exit 1
     result: { status: 'pending-auto-merge', baseRefName: 'main', headRefOid: head },
   });
   env.CONFIRM_MERGE = 'graphql-queue';
-  rmSync(merged);
+  resetGh();
   assert.partialDeepStrictEqual(await json([...merge, '--mode', 'full', '--merge-queue']), {
     result: { status: 'queued', baseRefName: 'main', headRefOid: head },
   });

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 
 import test from 'node:test';
 
-import { defaultWorkStorePath } from './core/work.js';
+import { defaultWorkStorePath, loadWorkStore } from './core/work.js';
 
 import { envWithoutGh, makeFixture } from './work-cli.test.fixture.js';
 
@@ -129,8 +129,12 @@ test('checks 9, 10, 11, 13, 14, 15, 18, 19, 20, 21, 22: full bug lifecycle, stal
   assert.equal(verifyPass.code, 0, verifyPass.stderr);
   assert.match(lastNonEmptyLine(verifyPass.stdout), /^next: /);
 
-  const storeVerified = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8'));
-  const t2Verified = storeVerified.items.find((i: { id: string }) => i.id === 'task-2');
+  const secondTask = async () => {
+    const item = (await loadWorkStore(defaultWorkStorePath(fx.stateDir()))).items.find(i => i.id === 'task-2');
+    assert.ok(item);
+    return item;
+  };
+  const t2Verified = await secondTask();
   assert.equal(t2Verified.stage, 'review-passed');
 
   const plumbingCheck = await fx.run(['verdict', 'check', '--pr', 'work:task-2', '--json'], { cwd: wt2, env: offlineEnv });
@@ -144,21 +148,23 @@ test('checks 9, 10, 11, 13, 14, 15, 18, 19, 20, 21, 22: full bug lifecycle, stal
   const landUnconfirmed = await fx.run(['work', 'land', 'task-2', '--merge'], { env: openEnv });
   assert.equal(landUnconfirmed.code, 1);
   assert.match(lastNonEmptyLine(landUnconfirmed.stdout), /^next: /);
-  const storeStillVerified = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8'));
-  assert.equal(storeStillVerified.items.find((i: { id: string }) => i.id === 'task-2').stage, 'review-passed');
+  assert.equal((await secondTask()).stage, 'review-passed');
 
   const mergedGhBin = makeFakeGhDir(fx.root, 'merged', 'svega/task-2', finalHeadSha, trunkSha);
   const mergedEnv = withPath(fx.env, mergedGhBin);
   const landCheck = await fx.run(['work', 'land', 'task-2'], { env: mergedEnv });
-  assert.equal(landCheck.code, 0, landCheck.stdout);
-  assert.match(lastNonEmptyLine(landCheck.stdout), /^next: svega task merge task-2/);
+  assert.equal(landCheck.code, 1, landCheck.stdout);
+  assert.equal(lastNonEmptyLine(landCheck.stdout), 'next: svega task status');
+  const retry = await fx.run(['work', 'land', 'task-2', '--merge'], { env: mergedEnv });
+  assert.equal(retry.code, 1);
+  assert.equal(lastNonEmptyLine(retry.stdout), 'next: svega task status');
+  assert.match(retry.stdout, /already recorded a merge request/);
+  const flag = join(mergedGhBin, 'merged.flag');
+  assert.equal(existsSync(flag), false);
+  writeFileSync(flag, '1');
+  assert.equal((await fx.run(['work', 'status'], { env: mergedEnv })).code, 0);
 
-  const landMerge = await fx.run(['work', 'land', 'task-2', '--merge'], { env: mergedEnv });
-  assert.equal(landMerge.code, 0, `${landMerge.stdout}\n${landMerge.stderr}`);
-  assert.match(lastNonEmptyLine(landMerge.stdout), /^next: /);
-
-  const storeMerged = JSON.parse(readFileSync(defaultWorkStorePath(fx.stateDir()), 'utf8'));
-  const t2Merged = storeMerged.items.find((i: { id: string }) => i.id === 'task-2');
+  const t2Merged = await secondTask();
   assert.equal(t2Merged.stage, 'merged');
   assert.equal(t2Merged.landing.prNumber, 42);
   assert.equal(t2Merged.landing.source, 'github');

@@ -3,6 +3,7 @@ import { basename, dirname } from 'node:path';
 import { promisify } from 'node:util';
 import type { GateLooseningFinding, TrunkImpactVerdict, VerdictAuthPolicy, VerdictRecord } from '../types.js';
 import { execGit, tryFindUniqueLooseMergeBase, tryReadLooseCommitTree } from './git.js';
+import { landingAttemptReason, type ClaimLandingAttempt, type LandingAttemptHold } from './landing-attempt.js';
 import { checkDiffTestDelta, type DiffFile } from './review-proof.js';
 import { evaluateLandingRisk, type LandingRiskVerdict } from './risk-policy.js';
 import { rollupRequiredCiRead } from './ci-rollup.js';
@@ -206,6 +207,7 @@ export interface SafeLandingInput {
   readonly riskAutoOnly?: boolean;
   readonly riskVerdict?: LandingRiskVerdict;
   readonly requiredChecks?: RequiredCheckList;
+  readonly claimAttempt?: ClaimLandingAttempt;
 }
 
 export type CandidateConfirmation = (target: {
@@ -248,7 +250,7 @@ function isUnexpired(expiresAt: string): boolean {
 export type SafeLandingResult = {
   readonly status: 'blocked' | 'verified' | 'unconfirmed' | 'dry-run';
   readonly reason: string;
-  readonly blocker?: 'test-budget-receipt';
+  readonly blocker?: 'test-budget-receipt' | LandingAttemptHold;
 } | {
   readonly status: 'merged';
   readonly reason: string;
@@ -400,7 +402,7 @@ export async function executeReviewedLanding(input: SafeLandingInput, confirm: C
 
 async function executeLanding({
   repoRoot, prNumber, mode, impact, executor = defaultLandingExecutor, dryRun = false, mergeQueue = false,
-  mergeCommit = false, riskAutoOnly = false, riskVerdict, requiredChecks,
+  mergeCommit = false, riskAutoOnly = false, riskVerdict, requiredChecks, claimAttempt,
 }: SafeLandingInput, approval: LandingConfirmation): Promise<SafeLandingResult> {
   if (mergeCommit && (mode === 'stack' || mergeQueue || riskAutoOnly || approval.kind === 'reviewed')) {
     return { status: 'blocked', reason: mergeCommitBlockedReason };
@@ -527,6 +529,8 @@ async function executeLanding({
       };
     }
     const merge = ['pr', 'merge', pr, mergeCommit ? '--merge' : '--squash', ...(mergeQueue ? ['--auto'] : []), '--match-head-commit', evaluatedHead];
+    const hold = claimAttempt?.({ prNumber, headSha: evaluatedHead });
+    if (hold !== undefined) return { status: 'blocked', blocker: hold, reason: landingAttemptReason(hold, prNumber) };
     await executor('gh', merge, { cwd: repoRoot });
     const { state, mergedAt, baseRefName, headRefOid, mergeCommit: landed, autoMergeRequest } = await githubJson(
       repoRoot, executor, ['pr', 'view', pr, '--json', viewFields],

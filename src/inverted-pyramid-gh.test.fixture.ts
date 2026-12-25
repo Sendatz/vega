@@ -1,12 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
 import vm from 'node:vm';
 import { inProcessCliWorkExecutor, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { resolveRepoStateDir } from './core/cache.js';
 import { tryExecGitSyncInProcess } from './core/git.js';
 import { fixture, recordArgs } from './inverted-pyramid.test.fixture.js';
 import { immediateWorkExecResult, markImmediateWorkExecutor, type WorkExecResult, type WorkExecutor } from './runners/work.js';
@@ -76,5 +77,10 @@ export function ghFixture(t: TestContext) {
     assert.equal(result.status, code, result.stderr || result.stdout);
     return JSON.parse(result.stdout);
   };
-  return { ...main, cli, json };
+  const resetGh = () => {
+    rmSync(join(main.root, 'merged'));
+    const evidence = resolveRepoStateDir(join(main.cwd, '.git'), main.env);
+    rmSync(join(evidence, 'landing-attempts'), { recursive: true, force: true });
+  };
+  return { ...main, cli, json, resetGh };
 }
