@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import type { PathLike } from 'node:fs';
-import fsPromises, { mkdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import fsPromises, { mkdir, readdir, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -80,7 +80,7 @@ const topologies: readonly (readonly [string, (path: string) => Promise<unknown>
 async function assertRefused(dir: string, name: string): Promise<void> {
   const before = await tree(dir);
   await assert.rejects(listAutomationHolds(dir), name);
-  await assert.rejects(resolveAutomationHold(dir, held(search).id, 'aki', 'fixed'), name);
+  for (const each of plan) await assert.rejects(resolveAutomationHold(dir, held(each).id, 'aki', 'fixed'), `${name}: ${each.featureId}`);
   assert.deepEqual(await recordLandedHolds(dir, plan), {
     holds: [],
     holdErrors: ['Hold 1 could not be recorded.', 'Hold 2 could not be recorded.', 'Active holds could not be verified.'],
@@ -91,6 +91,7 @@ async function assertRefused(dir: string, name: string): Promise<void> {
 test('a corrupt batch is refused by every entry point without writing anything', async (t) => {
   const seeded = await store(t);
   await publishHoldBatch(seeded, plan);
+  await recordAutomationHold(seeded, cart);
   const path = join(seeded, 'batches', batchName);
   const canonical: StoredBatch = JSON.parse(await readFile(path, 'utf8'));
   for (const [name, body] of bodies) {
@@ -100,6 +101,7 @@ test('a corrupt batch is refused by every entry point without writing anything',
   for (const [name, corrupt] of topologies) {
     const dir = await store(t);
     await publishHoldBatch(dir, plan);
+    await recordAutomationHold(dir, cart);
     await corrupt(join(dir, 'batches', batchName));
     await assertRefused(dir, name);
   }
@@ -117,5 +119,7 @@ test('a stray or misnamed batch entry stops listing, resolving and confirming ho
     assert.deepEqual(await recordLandedHolds(dir, plan), {
       holds: [], holdErrors: ['Active holds could not be verified.'],
     });
+    await assert.rejects(resolveAutomationHold(dir, held(search).id, 'aki', 'fixed'), /Corrupt automation hold store/);
+    assert.deepEqual((await readdir(dir)).sort(), ['batches', 'holds']);
   }
 });

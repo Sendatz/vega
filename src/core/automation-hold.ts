@@ -236,11 +236,11 @@ export async function resolveAutomationHold(dir: string, id: string, operator: s
   if (!isFilled(operator) || !isFilled(note)) throw new Error('Resolving a hold needs an operator and a note');
   if (!SHA256.test(id)) throw new Error(`No automation hold: ${id}`);
   await requireStoreDirectories(dir);
-  if (await readHold(dir, id) === undefined) {
-    const batched = (await readBatchedHolds(dir)).find((hold) => hold.id === id);
-    if (batched === undefined) throw new Error(`No automation hold: ${id}`);
-    await recordAutomationHold(dir, batched);
-  }
+  const recorded = await readHold(dir, id);
+  const batched = await readBatchedHolds(dir);
+  const hold = recorded ?? batched.find((member) => member.id === id);
+  if (hold === undefined) throw new Error(`No automation hold: ${id}`);
+  if (recorded === undefined) await recordAutomationHold(dir, hold);
   const audit = { id, operator, note, resolvedAt: new Date().toISOString() };
   if (!await publish(resolutionPath(dir, id), audit)) throw new Error(`Automation hold already resolved: ${id}`);
 }
