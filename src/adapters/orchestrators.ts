@@ -400,7 +400,8 @@ export async function createIsolatedWorktree(options: CreateIsolatedWorktreeOpti
 }
 
 export async function removeIsolatedWorktree(
-  handle: IsolatedWorktree, { deleteBranch = false }: { readonly deleteBranch?: boolean } = {},
+  handle: IsolatedWorktree,
+  { deleteBranch = false, expectedHeadSha }: { readonly deleteBranch?: boolean; readonly expectedHeadSha?: string } = {},
 ): Promise<void> {
   const { worktreeRoot, branch } = handle;
   const repoRoot = realpathSync(await gitWorktreeRoot(handle.repoRoot));
@@ -414,6 +415,9 @@ export async function removeIsolatedWorktree(
     const ref = `refs/heads/${branch}`;
     if (registered !== undefined) {
       if (!registered.includes(`branch ${ref}`)) throw new Error(`Git worktree ${worktreeRoot} no longer uses ${branch}`);
+      if (expectedHeadSha !== undefined && !registered.includes(`HEAD ${expectedHeadSha}`)) {
+        throw new Error(`Git worktree ${worktreeRoot} is no longer at ${expectedHeadSha}`);
+      }
       if (!await tryRemoveLinkedWorktreeInProcess(repoRoot, worktreeRoot, { force: false })) {
         if (await tryIsWorktreeCleanAtHead(worktreeRoot) === false) {
           throw new Error(`fatal: '${worktreeRoot}' contains modified or untracked files, use --force to delete it`);
