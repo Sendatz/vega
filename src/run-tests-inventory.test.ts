@@ -19,6 +19,7 @@ interface UnpairedTests {
 
 interface InventoryModule {
   readonly isSamePath: (left: string, right: string) => Promise<boolean>;
+  readonly isSameProject: (left: string, right: string) => Promise<boolean>;
   readonly unpairedTests: (inventory: readonly string[], root: string) => Promise<UnpairedTests>;
   readonly gitPaths: (args: readonly string[], git: (args: readonly string[]) => string) => readonly string[];
   readonly inexactTests: (targets: readonly string[], root: string) => Promise<readonly string[]>;
@@ -61,12 +62,12 @@ async function findUnpaired(t: TestContext, sources: readonly string[], inventor
 }
 
 async function whileUnreadable(
-  t: TestContext, method: 'readdir' | 'stat', target: string, run: () => Promise<void>,
+  t: TestContext, method: 'readdir' | 'stat', target: string, run: () => Promise<void>, code = 'EIO',
 ): Promise<void> {
   const original = fsPromises[method];
   const mocked = t.mock.method(fsPromises, method, (...args: unknown[]): unknown => (
     args[0] === target
-      ? Promise.reject(Object.assign(new Error(`EIO: i/o error, ${method}`), { code: 'EIO' }))
+      ? Promise.reject(Object.assign(new Error(`${code}: ${method} failed`), { code }))
       : Reflect.apply(original, fsPromises, args)
   ));
   syncBuiltinESMExports();
@@ -277,6 +278,62 @@ test('a path that cannot be inspected is an error, not a different path', async 
   const invalid = `${root}\0`;
   await assert.rejects(isSamePath(root, invalid), cannotRead(invalid));
   assert.equal(await isSamePath(root, root), true);
+});
+
+test('a project folder that cannot be found is an error, not a different project', async (t) => {
+  const { isSameProject } = await loadInventory();
+  const root = createRoot(t, ['other/file']);
+  const other = join(root, 'other');
+  assert.equal(await isSameProject(root, `${other}/..`), true);
+  assert.equal(await isSameProject(root, other), false);
+  for (const code of ['ENOENT', 'ENOTDIR', 'EIO']) {
+    await whileUnreadable(t, 'stat', root, async () => {
+      for (const [left, right] of [[root, root], [root, other], [other, root]] as const) {
+        await assert.rejects(isSameProject(left, right), cannotRead(root), code);
+      }
+    }, code);
+  }
+  for (const absent of [join(root, 'absent'), join(other, 'file', 'below')]) {
+    await assert.rejects(isSameProject(absent, root), cannotRead(absent));
+    await assert.rejects(isSameProject(root, absent), cannotRead(absent));
+  }
+});
+
+test('a source that disappears while sources are listed is an error', async (t) => {
+  const { unpairedTests } = await loadInventory();
+  const root = createRoot(t, ['src/here.test.ts', 'src/nested/deep.test.ts']);
+  const nested = join(root, 'src', 'nested');
+  for (const [method, target] of [['readdir', nested], ['stat', join(nested, 'deep.test.ts')]] as const) {
+    await whileUnreadable(t, method, target, async () => {
+      await assert.rejects(unpairedTests([here], root), cannotRead(target));
+    }, 'ENOENT');
+  }
+});
+
+test('a source link with no target is an error', async (t) => {
+  const { unpairedTests } = await loadInventory();
+  const root = createRoot(t, ['src/here.test.ts']);
+  const broken = join(root, 'src', 'broken.test.ts');
+  symlinkSync(join(root, 'absent'), broken, 'junction');
+  await assert.rejects(unpairedTests([here], root), cannotRead(broken));
+});
+
+test('hidden, installed and linked folders are not searched for sources', async (t) => {
+  const { unpairedTests } = await loadInventory();
+  const skipped = ['.a.test.ts', '.hidden/b.test.ts', 'nested/.hidden/c.test.ts', 'nested/node_modules/d.test.ts'];
+  const root = createRoot(t, [
+    ...skipped.map((name) => `src/${name}`), 'src/outer.test.ts/inner.test.ts', 'other/linked.test.ts',
+  ]);
+  for (const link of ['folder', 'folder.test.ts']) {
+    symlinkSync(join(root, 'other'), join(root, 'src', link), 'junction');
+  }
+  assert.deepEqual(await unpairedTests([], root), { missing: ['dist/outer.test.ts/inner.test.js'], extra: [] });
+});
+
+test('the case of a source suffix matters only where the runner globs respect case', async (t) => {
+  const foldsCase = process.platform === 'darwin' || process.platform === 'win32';
+  const missing = foldsCase ? ['dist/upper.TEST.js'] : [];
+  assert.deepEqual(await findUnpaired(t, ['src/upper.TEST.ts'], []), { missing, extra: [] });
 });
 
 test('full and changed runs require the Phase 5 test', async (t) => {

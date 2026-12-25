@@ -1,6 +1,6 @@
 import { globSync } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
-import { join, resolve, sep } from 'node:path';
+import { resolve, sep } from 'node:path';
 
 export const phase5File = 'dist/phase5-mutants.test.js';
 
@@ -12,26 +12,46 @@ const isAbsent = (error) => error.code === 'ENOENT' || error.code === 'ENOTDIR';
 
 const unreadable = (path, error) => new Error(`cannot read ${path}: ${error.message}`, { cause: error });
 
-export async function isSamePath(left, right) {
-  const [a, b] = await Promise.all([left, right].map((path) => (
-    stat(path, { bigint: true }).catch((error) => {
-      if (isAbsent(error)) return undefined;
-      throw unreadable(path, error);
-    })
-  )));
-  return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
+const inspect = (path) => stat(path, { bigint: true }).catch((error) => { throw unreadable(path, error); });
+
+const isSameEntry = (a, b) => a.dev === b.dev && a.ino === b.ino;
+
+const foldsCase = process.platform === 'darwin' || process.platform === 'win32';
+
+const isTestSource = (name) => (foldsCase ? name.toLowerCase() : name).endsWith('.test.ts');
+
+export async function isSameProject(left, right) {
+  const [a, b] = await Promise.all([inspect(left), inspect(right)]);
+  return isSameEntry(a, b);
 }
 
-async function requireReadableFolders(folder) {
-  const entries = await readdir(folder, { withFileTypes: true }).catch((error) => {
-    if (isAbsent(error)) return [];
-    throw unreadable(folder, error);
+export async function isSamePath(left, right) {
+  const [a, b] = await Promise.all([left, right].map((path) => (
+    inspect(path).catch((error) => {
+      if (isAbsent(error.cause)) return undefined;
+      throw error;
+    })
+  )));
+  return a !== undefined && b !== undefined && isSameEntry(a, b);
+}
+
+async function listTestSources(folder, root) {
+  const path = resolve(root, folder);
+  const entries = await readdir(path, { withFileTypes: true }).catch((error) => {
+    if (folder === 'src' && isAbsent(error)) return [];
+    throw unreadable(path, error);
   });
+  const sources = [];
   for (const entry of entries) {
-    if (entry.isDirectory() && entry.name !== 'node_modules') {
-      await requireReadableFolders(join(folder, entry.name));
+    if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+    const source = `${folder}/${entry.name}`;
+    if (entry.isDirectory()) {
+      sources.push(...await listTestSources(source, root));
+    } else if (isTestSource(entry.name) && (await inspect(resolve(root, source))).isFile()) {
+      sources.push(source);
     }
   }
+  return sources;
 }
 
 export function gitPaths([command, ...args], git) {
@@ -69,11 +89,7 @@ export async function inexactTests(targets, root) {
 export async function unpairedTests(inventory, root) {
   const extra = new Set(inventory);
   const unmatched = [];
-  await requireReadableFolders(resolve(root, 'src'));
-  for (const source of runnerMatches('src/**/*.test.ts', root)) {
-    const path = resolve(root, source);
-    const entry = await stat(path).catch((error) => { throw unreadable(path, error); });
-    if (!entry.isFile()) continue;
+  for (const source of await listTestSources('src', root)) {
     const compiled = compiledTest(source);
     if (!extra.delete(compiled)) unmatched.push(compiled);
   }

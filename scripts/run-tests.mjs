@@ -11,7 +11,7 @@ import { computeTestModuleFootprints } from '../dist/core/test-module-footprint.
 import { buildSharedObserverRuntimeSource } from '../dist/runners/test-budget-preload-source.js';
 import { createGlobalStateGuard } from '../dist/runners/test-global-state.js';
 import {
-  gitPaths, inexactTests, isSamePath, missingTests, phase5File, unpairedTests,
+  gitPaths, inexactTests, isSameProject, missingTests, phase5File, unpairedTests,
 } from './test-inventory.mjs';
 import { refuseProjectCache, runWithCache, workerTempEnv } from './test-run-cache.mjs';
 
@@ -1059,7 +1059,7 @@ if (missing.length > 0) {
 }
 
 async function findUnpairedTests() {
-  if (!await isSamePath(dirname(dirname(selfPath)), process.cwd())) return { missing: [], extra: [] };
+  if (!await isSameProject(dirname(dirname(selfPath)), process.cwd())) return { missing: [], extra: [] };
   return unpairedTests(fullInventory, process.cwd());
 }
 
