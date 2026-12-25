@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import type { PathLike, RmOptions } from 'node:fs';
+import fsPromises, { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { basename, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fixture } from './specialized-runners.test.fixture.js';
@@ -170,4 +172,42 @@ test('UI verification reports a transform cache it cannot remove instead of pass
   assert.ok(report.error.startsWith(`Could not remove Playwright transform cache ${cacheDir}: `));
   assert.ok(report.reportPath);
   assert.equal(await readFile(join(moved, basename(cacheDir), 'nested', 'transient.js'), 'utf8'), 'transient');
+});
+
+async function verifyWithRemoval(t: TestContext, remove: (path: string, real: () => Promise<void>) => Promise<void>) {
+  const { verify } = await setup(t);
+  let cacheDir = '';
+  const original = fsPromises.rm;
+  const mocked = t.mock.method(fsPromises, 'rm', async (path: PathLike, options?: RmOptions) =>
+    path === cacheDir ? remove(cacheDir, () => original(path, options)) : original(path, options));
+  syncBuiltinESMExports();
+  try {
+    const report = await verify(async (_command, _args, _cwd, env) => {
+      ({ cacheDir } = await produce(env));
+      return exit(0);
+    });
+    assert.ok(report.status === 'error');
+    return { cacheDir, error: report.error };
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+test('UI verification reports a transform cache recreated as it is removed', async (t) => {
+  const { cacheDir, error } = await verifyWithRemoval(t, async (path, real) => {
+    await real();
+    await mkdir(path);
+    await writeFile(join(path, 'late-writer'), 'keep');
+  });
+  assert.equal(error, `Could not remove Playwright transform cache ${cacheDir}: Error: still present after removal`);
+  assert.equal(await readFile(join(cacheDir, 'late-writer'), 'utf8'), 'keep');
+});
+
+test('UI verification reports a transform cache left behind by a missing nested entry', async (t) => {
+  const { cacheDir, error } = await verifyWithRemoval(t, async () => {
+    throw Object.assign(new Error('nested entry missing'), { code: 'ENOENT' });
+  });
+  assert.equal(error, `Could not remove Playwright transform cache ${cacheDir}: Error: nested entry missing`);
+  assert.equal(await readFile(join(cacheDir, 'nested', 'transient.js'), 'utf8'), 'transient');
 });

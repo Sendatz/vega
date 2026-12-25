@@ -1,3 +1,4 @@
+import { lstatSync } from 'node:fs';
 import { lstat, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -132,9 +133,11 @@ async function removeCache(cache: Awaited<ReturnType<typeof allocateCache>>): Pr
     const { dev, ino } = await lstat(cache.path, { bigint: true });
     if (dev !== cache.dev || ino !== cache.ino) throw new Error('not the directory this run created');
     await rm(cache.path, { recursive: true, force: true });
-    return undefined;
+    await lstat(cache.path);
+    throw new Error('still present after removal');
   } catch (error) {
-    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT'
+      && !lstatSync(cache.path, { throwIfNoEntry: false })) return undefined;
     return `Could not remove Playwright transform cache ${cache.path}: ${String(error)}`;
   }
 }
