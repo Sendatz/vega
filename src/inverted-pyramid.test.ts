@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { resolvePackSource } from './core/pack-sources.js';
 import { landingEnvironment, landingFeature } from './cli-landing.test.fixture.js';
-import { linkNodeExecutable } from './cli-test-runner.test.fixture.js';
+import { linkNodeExecutable } from './node-executable.test.fixture.js';
 import { dispatchAgentJobs } from './runners/agent-dispatch.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { fixture, ghFixture, recordArgs } from './inverted-pyramid-gh.test.fixture.js';
