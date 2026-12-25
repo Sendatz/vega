@@ -20,6 +20,7 @@ import { acquireLock, readInProcessLockEpoch, releaseLock, waitForInProcessLockR
 import { signReceiptDigest, verifyReceiptSignature } from './receipt-signature.js';
 import { markRetiredReviews } from './retired-reviews.js';
 import { isRejectedChange, matchesRejectedChange } from './review-rejection.js';
+import { reviewCoversHead, reviewScopeKeys, verdictPrKey } from './review-scope-binding.js';
 import { ambientEnv, withoutReceiptSigningKeys } from './signing-env.js';
 import { exceptionSummary, hasExceptionSummary } from './task-exception-text.js';
 import { isExceptionReceipt, taskExceptionValid } from './task-exception.js';
@@ -28,11 +29,10 @@ import {
   compareTestBudgetBaselines, isTestBudgetBaselinePath, readRevisionTestBudgetBaseline,
 } from './test-budget-baseline.js';
 import { computeConfigHash } from './trust.js';
-import { parseTaskId } from './work.js';
 
 const execFileAsync = promisify(execFile);
 
-export { signReceiptDigest, verifyReceiptSignature };
+export { reviewScopeKeys, signReceiptDigest, verdictPrKey, verifyReceiptSignature };
 
 export async function resolveCommit(worktreeRoot: string, ref: string): Promise<string> {
   if (/\^\{(?:tree|blob)\}$/.test(ref)) {
@@ -1322,7 +1322,8 @@ function isVerdict(value: unknown): value is VerdictRecord {
     && (value.attemptsHistory === undefined || (Array.isArray(value.attemptsHistory) && value.attemptsHistory.every(isMetrics)))
     && (value.rejectionHistory === undefined || isRejectionHistory(value.rejectionHistory))
     && (value.metrics === undefined || isMetrics(value.metrics))
-    && value.retired === undefined;
+    && value.retired === undefined
+    && value.scopeBound === undefined;
 }
 
 export function defaultVerdictLedgerPath({ evidenceDir }: Pick<CachePaths, 'evidenceDir'>): string {
@@ -1366,10 +1367,6 @@ async function withLedgerLock<T>(ledgerPath: string, operation: () => Promise<T>
 
 export async function saveVerdictLedger(ledgerPath: string, records: readonly VerdictRecord[]): Promise<void> {
   await withLedgerLock(ledgerPath, () => writeJsonAtomic(ledgerPath, records));
-}
-
-export function verdictPrKey(prRef: string): string {
-  return prRef.replace(/^#(?=\d+$)/, '');
 }
 
 export function legacyVerdictRootsPath(ledgerPath: string): string {
@@ -1453,7 +1450,7 @@ export async function loadSharedVerdictLedger(ledgerPath: string, legacyPaths: r
   });
 }
 
-type VerdictInput = Omit<VerdictRecord, 'recordedAt' | 'rejectionHistory' | 'retired'>;
+type VerdictInput = Omit<VerdictRecord, 'recordedAt' | 'rejectionHistory' | 'retired' | 'scopeBound'>;
 type CountersignInput = Omit<CountersignRecord, 'signedAt'>;
 
 export function computeVerdictReceiptDigest({
@@ -1603,6 +1600,9 @@ export function checkVerdictValidity({
   }
   if (record.decision === 'fail') return invalid('Independent verification failed.');
   if (record.retired) return invalid('A later check run retired this review. Fresh independent verification is required.');
+  if (!reviewCoversHead(record, currentHeadSha)) {
+    return invalid('This review approved an over-limit scope for its reviewed commit only. Fresh independent verification is required.');
+  }
   if (record.ownerId.trim() === record.verifierId.trim()) return invalid('Verdict requires an independent verifier.');
   if (!isAuthorized(record.verifierId, authPolicy?.authorizedVerifiers)) return invalid('Verdict requires an authorized verifier.');
   const evidenceError = verdictEvidenceError(record);
@@ -1708,21 +1708,6 @@ function retainRejectionHistory(
     entries.set(rejectionHistoryKey(rejectionScope.candidate), rejectionScope.candidate);
   }
   return entries.size === 0 ? record : { ...record, rejectionHistory: [...entries.values()] };
-}
-
-export function reviewScopeKeys(
-  prRef: string, scope: { readonly taskId?: string; readonly linkedPr?: number },
-): ReadonlySet<string> {
-  const keys = new Set([verdictPrKey(prRef)]);
-  if (scope.taskId === undefined) return keys;
-  keys.add(`work:${scope.taskId}`);
-  const parsed = parseTaskId(scope.taskId);
-  if (parsed !== undefined) {
-    keys.add(`work:task-${parsed.seq}`);
-    keys.add(`work:w${parsed.seq}`);
-  }
-  if (scope.linkedPr !== undefined) keys.add(String(scope.linkedPr));
-  return keys;
 }
 
 function hasRejectedIdentity(record: VerdictRecord, candidate: RejectedChange): boolean {
@@ -1839,6 +1824,7 @@ async function persistVerdict(
 ): Promise<VerdictRecord> {
   if (Object.hasOwn(record, 'rejectionHistory')) throw new TypeError('rejectionHistory is derived and cannot be supplied.');
   if (Object.hasOwn(record, 'retired')) throw new TypeError('retired is derived and cannot be supplied.');
+  if (Object.hasOwn(record, 'scopeBound')) throw new TypeError('scopeBound is derived and cannot be supplied.');
   if (record.ownerId.trim() === record.verifierId.trim()) throw new Error('A verdict requires an independent verifier');
   if (!isAuthorized(record.verifierId, authPolicy?.authorizedVerifiers)) throw new Error('Verdict requires an authorized verifier.');
   const evidenceError = verdictEvidenceError(record);

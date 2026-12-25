@@ -965,6 +965,7 @@ export interface VerdictRecord {
   readonly signature?: string;
   readonly recordedAt: string;
   readonly retired?: true;
+  readonly scopeBound?: true;
 }
 
 export type RetiredReview = Pick<VerdictRecord, 'prRef' | 'headSha' | 'recordedAt'>;

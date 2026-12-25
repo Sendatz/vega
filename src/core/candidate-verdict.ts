@@ -1,5 +1,5 @@
 import type { VerdictRecord, WorkItem, WorkVerdictRef } from '../types.js';
-import { verdictPrKey } from './verdict-ledger.js';
+import { reviewCoversHead, verdictPrKey } from './review-scope-binding.js';
 
 type ReviewLink = Pick<WorkItem, 'id' | 'pr'> & {
   readonly verdict?: Pick<WorkVerdictRef, 'prRef' | 'headSha'>;
@@ -36,7 +36,7 @@ function activeReviews(ledger: readonly VerdictRecord[], items: readonly ReviewL
   return { direct, linked };
 }
 
-export function candidateVerdict(
+function selectReview(
   ledger: readonly VerdictRecord[], items: readonly ReviewLink[], prNumber: number, headSha: string,
 ): VerdictRecord | undefined {
   const pr = String(prNumber);
@@ -51,6 +51,13 @@ export function candidateVerdict(
   if (currentLinked.length === 1 && direct.every((record) => record.patchId !== 'empty')) return currentLinked[0];
 
   return direct.find((record) => record.prRef === pr) ?? direct[0] ?? (linked.length === 1 ? linked[0] : undefined);
+}
+
+export function candidateVerdict(
+  ledger: readonly VerdictRecord[], items: readonly ReviewLink[], prNumber: number, headSha: string,
+): VerdictRecord | undefined {
+  const selected = selectReview(ledger, items, prNumber, headSha);
+  return selected !== undefined && reviewCoversHead(selected, headSha) ? selected : undefined;
 }
 
 function isStoredReview(record: VerdictRecord, { prRef, patchId, recordedAt }: WorkVerdictRef): boolean {
@@ -81,10 +88,11 @@ export function landingVerdict(
     verdict === undefined ? [`work:${id}`] : [`work:${id}`, verdictPrKey(verdict.prRef)])]);
   if (!ledger.some((record) => scope.has(verdictPrKey(record.prRef)))) {
     const unbound = ledger.filter((record) => record.retired === undefined && record.patchId === patchId);
-    return unbound.length === 1 ? unbound[0] : undefined;
+    const [only] = unbound;
+    return unbound.length === 1 && only !== undefined && reviewCoversHead(only, headSha) ? only : undefined;
   }
 
-  const selected = candidateVerdict(ledger, links, prNumber, headSha);
+  const selected = selectReview(ledger, links, prNumber, headSha);
   if (selected === undefined || selected.headSha === headSha) return selected;
   const { direct, linked } = activeReviews(ledger, links, prNumber);
   const sameRef = ledger.filter((record) => record.retired === undefined && record.prRef === selected.prRef);
@@ -93,5 +101,5 @@ export function landingVerdict(
   if (refusal !== undefined) return refusal;
   const carries = direct.includes(selected)
     || items.some(({ verdict }) => verdict !== undefined && isStoredReview(selected, verdict));
-  return carries ? selected : undefined;
+  return carries && reviewCoversHead(selected, headSha) ? selected : undefined;
 }
