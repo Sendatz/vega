@@ -337,6 +337,7 @@ test('pushes and gate or formal asset changes force all mapped paths alongside t
     '.github/workflows/ci-approval-required.yml', 'scripts/ci-self-check.mjs', 'scripts/ci-config-digest.mjs',
     'scripts/ci-approval-producer.mjs', 'scripts/ci-approval-consumer.mjs', 'scripts/ci-approval-contract.mjs',
     'scripts/ci-approval-gate.mjs', 'scripts/ci-executable-config.mjs', 'formal/manifest.json', 'formal/dispatch.qnt',
+    'scripts/temporary-directory.mjs',
   ]) {
     const f = fixture(t);
     if (path === 'README.md') {
