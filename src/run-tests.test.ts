@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
@@ -19,12 +19,8 @@ const workerProbe = `${testImports}
 import { writeFileSync } from 'node:fs';
 import nodeModule from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 function observeWorker() {
-  const scratch = join(tmpdir(), 'scratch.txt');
-  writeFileSync(scratch, 'scratch');
-  const paths = [process.env.SVEGA_CACHE_DIR, scratch, nodeModule.getCompileCacheDir?.() ?? scratch];
-  writeFileSync('worker.txt', paths.join('\\n'));
+  writeFileSync('worker.txt', JSON.stringify([process.env.SVEGA_CACHE_DIR, tmpdir(), nodeModule.getCompileCacheDir?.()]));
 }`;
 
 async function writeFiles(root: string, files: Readonly<Record<string, string>>): Promise<void> {
@@ -54,11 +50,14 @@ async function setup(t: TestContext, name: string) {
 }
 
 async function assertRunRemoved(workspace: string, isolatedCache: string) {
-  const paths = (await readFile(join(workspace, 'worker.txt'), 'utf8')).split('\n');
-  const [run = ''] = paths;
+  const [run, tmp, compile]: unknown[] = JSON.parse(await readFile(join(workspace, 'worker.txt'), 'utf8'));
+  assert.ok(typeof run === 'string');
   assert.equal(await realpath(dirname(run)), await realpath(isolatedCache));
-  for (const path of paths) {
-    assert.ok(!relative(run, path).startsWith('..'), `${path} is outside ${run}`);
+  assert.equal(tmp, run);
+  for (const path of [run, compile ?? run]) {
+    assert.ok(typeof path === 'string');
+    const rest = relative(run, path);
+    assert.ok(!isAbsolute(rest) && !rest.startsWith('..'), `${path} is outside ${run}`);
     assert.equal(existsSync(path), false, `${path} outlived the run`);
   }
   assert.equal(await readFile(join(isolatedCache, 'caller.txt'), 'utf8'), 'keep');
