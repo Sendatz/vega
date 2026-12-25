@@ -32,6 +32,7 @@ test('a budget-only candidate sampled for review is refused until it is issued a
     '--hostname', 'github.com'];
   const open = { state: 'OPEN', baseRefName: 'main', headRefOid: head };
   let submitted = false;
+  const rejected: (readonly string[])[] = [];
   const gh = recordedGh((args) => {
     if (isDeepStrictEqual(args, submission)) {
       submitted = true;
@@ -42,7 +43,9 @@ test('a budget-only candidate sampled for review is refused until it is issued a
       const mergeQueueEntry = { state: 'QUEUED', headCommit: { oid: head } };
       return answer({ data: { repository: { pullRequest: { ...open, mergeQueueEntry } } } });
     }
-    return requiredCiReply(args, { trunk, head, unreadable: {} });
+    const reply = requiredCiReply(args, { trunk, head, unreadable: {} });
+    if (reply.exitCode !== 0) rejected.push([...args]);
+    return reply;
   });
   const submissions = () => gh.readCalls().filter(args => args[0] === 'pr' && args[1] === 'merge');
   const offline = envWithoutGh({
@@ -56,7 +59,11 @@ test('a budget-only candidate sampled for review is refused until it is issued a
     };
     const { code, stdout } = await runCliInProcess(['--cwd', repo, '--home', home, ...args, '--json'],
       { cwd: repo, env, workExecutor: gh.workExecutor });
-    return { code, report: JSON.parse(stdout) as { valid?: boolean; reasons?: string[]; result?: { status: string } } };
+    const report = JSON.parse(stdout) as {
+      valid?: boolean; eligible?: boolean; reasons?: string[];
+      impact?: { action: string }; next?: string; result?: { status: string };
+    };
+    return { code, report };
   };
   assert.equal((await run('0', 'trust', 'approve')).code, 0);
   assert.equal((await run('0', 'pr', 'record-review', '--pr', '42', '--owner', 'builder', '--verifier', 'reviewer', '--decision', 'pass',
@@ -65,15 +72,23 @@ test('a budget-only candidate sampled for review is refused until it is issued a
     assert.equal((await run(percent, 'pr', 'verify-features', '--pr', '42', '--by', 'reviewer')).code, 0);
     if (percent !== '0') {
       const { report } = await run(percent, 'pr', 'check-features', '--pr', '42', '--mode', 'shadow');
-      assert.deepEqual({ valid: report.valid, reasons: report.reasons }, { valid: true, reasons });
+      const { valid, eligible } = report;
+      assert.deepEqual({ valid, eligible, reasons: report.reasons }, { valid: true, eligible: false, reasons });
     }
     for (const alias of percent === '0' ? [['pr', 'merge']] : [['pr', 'merge'], ['land', 'merge', '--mode', 'full']]) {
       const { code, report } = await run(percent, ...alias, '--pr', '42', '--merge-queue');
       assert.equal(code, reasons.length, alias.join(' '));
       assert.equal(report.result?.status, percent === '0' ? 'queued' : 'blocked', alias.join(' '));
+      assert.equal(report.impact?.action, percent === '0' ? 'merge' : 'blocked-no-verdict', alias.join(' '));
+      if (percent === '0') assert.equal(report.next, undefined, alias.join(' '));
+      else {
+        assert.match(report.next ?? '', /\S/u, alias.join(' '));
+        assert.doesNotMatch(report.next ?? '', /svega (task|work|pr|land) (merge|land)\b/u, alias.join(' '));
+      }
       const observed = percent === '0' ? submissions() : gh.readCalls();
       assert.deepEqual(observed, percent === '0' ? [submission] : [], alias.join(' '));
     }
   }
   assert.deepEqual(submissions(), [submission]);
+  assert.deepEqual(rejected, []);
 });
