@@ -59,6 +59,25 @@ const systemHost: BoundedHost = {
   },
 };
 
+export function holdInterrupts(host: BoundedHost = systemHost): { readonly host: BoundedHost; readonly release: () => void } {
+  let held: NodeJS.Signals | undefined;
+  const stopListening = host.onInterrupt((signal) => { held ??= signal; });
+  return {
+    host: {
+      ...host,
+      spawn: (request) => {
+        if (held !== undefined) throw Object.assign(new Error(`Interrupted by ${held}`), { code: held });
+        return host.spawn(request);
+      },
+      reraise: () => undefined,
+    },
+    release: () => {
+      stopListening();
+      if (held !== undefined) host.reraise(held);
+    },
+  };
+}
+
 function launchFailure(error: unknown): string {
   const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : 'unknown error';
   return `Command could not start (${code})`;
