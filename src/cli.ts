@@ -1,9 +1,26 @@
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { cliVersion, runCli, type CliIO } from './cli-main.js';
+import type { CliIO } from './cli-main.js';
+import { cliVersion, splitCommand, versionText, write } from './cli-version.js';
 
-export { cliVersion, runCli, type CliIO };
+export { cliVersion, type CliIO };
+
+export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<number> {
+  try {
+    const { command, args } = splitCommand(argv);
+    const version = versionText(command, args);
+    if (version !== undefined) {
+      write(io.stdout ?? process.stdout, version);
+      return 0;
+    }
+  } catch (error) {
+    write(io.stderr ?? process.stderr, `svega: ${error instanceof Error ? error.message : String(error)}`);
+    return 1;
+  }
+  const main = await import('./cli-main.js');
+  return main.runCli(argv, io);
+}
 
 const svegaRoot = fileURLToPath(new URL('../', import.meta.url));
 
