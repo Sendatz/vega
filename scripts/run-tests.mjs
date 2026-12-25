@@ -10,7 +10,9 @@ import {
 import { computeTestModuleFootprints } from '../dist/core/test-module-footprint.js';
 import { buildSharedObserverRuntimeSource } from '../dist/runners/test-budget-preload-source.js';
 import { createGlobalStateGuard } from '../dist/runners/test-global-state.js';
-import { gitPaths, inexactTests, missingTests, phase5File } from './test-inventory.mjs';
+import {
+  gitPaths, inexactTests, isSameProject, missingTests, phase5File, unpairedTests,
+} from './test-inventory.mjs';
 import { refuseProjectCache, runWithCache, workerTempEnv } from './test-run-cache.mjs';
 
 const unsplitFiles = new Set([
@@ -1054,6 +1056,25 @@ const missing = await missingTests(
 if (missing.length > 0) {
   process.stderr.write(`required test file is missing: ${missing.join(', ')}\nRun "npm run build" to compile the tests first.\n`);
   process.exit(1);
+}
+
+async function findUnpairedTests() {
+  if (!await isSameProject(dirname(dirname(selfPath)), process.cwd())) return { missing: [], extra: [] };
+  return unpairedTests(fullInventory, process.cwd());
+}
+
+if (isFullRun) {
+  const unpaired = await findUnpairedTests().catch((error) => {
+    process.stderr.write(`cannot compare src with dist: ${error.message}\nCheck that this path is readable, then run the tests again.\n`);
+    process.exit(1);
+  });
+  if (unpaired.extra.length > 0) {
+    process.stderr.write(`compiled test file has no source: ${unpaired.extra.join(', ')}\nDelete these files from dist.\n`);
+  }
+  if (unpaired.missing.length > 0) {
+    process.stderr.write(`test file is not compiled: ${unpaired.missing.join(', ')}\nRun "npm run build" to compile the tests.\n`);
+  }
+  if (unpaired.extra.length > 0 || unpaired.missing.length > 0) process.exit(1);
 }
 
 if (targetFiles.length === 0) {
