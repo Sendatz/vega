@@ -71,7 +71,8 @@ test('a budget-only candidate sampled for review is refused until it is issued a
       const { code, report } = await run(percent, ...alias, '--pr', '42', '--merge-queue');
       assert.equal(code, reasons.length, alias.join(' '));
       assert.equal(report.result?.status, percent === '0' ? 'queued' : 'blocked', alias.join(' '));
-      assert.deepEqual(submissions(), percent === '0' ? [submission] : [], alias.join(' '));
+      const observed = percent === '0' ? submissions() : gh.readCalls();
+      assert.deepEqual(observed, percent === '0' ? [submission] : [], alias.join(' '));
     }
   }
   assert.deepEqual(submissions(), [submission]);
