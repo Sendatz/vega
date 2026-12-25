@@ -18,6 +18,7 @@ import {
 } from './git.js';
 import { acquireLock, readInProcessLockEpoch, releaseLock, waitForInProcessLockRelease } from './lock.js';
 import { signReceiptDigest, verifyReceiptSignature } from './receipt-signature.js';
+import { markRetiredReviews } from './retired-reviews.js';
 import { isRejectedChange, matchesRejectedChange } from './review-rejection.js';
 import { ambientEnv, withoutReceiptSigningKeys } from './signing-env.js';
 import { exceptionSummary, hasExceptionSummary } from './task-exception-text.js';
@@ -1320,7 +1321,8 @@ function isVerdict(value: unknown): value is VerdictRecord {
     && (value.countersign === undefined || isCountersign(value.countersign))
     && (value.attemptsHistory === undefined || (Array.isArray(value.attemptsHistory) && value.attemptsHistory.every(isMetrics)))
     && (value.rejectionHistory === undefined || isRejectionHistory(value.rejectionHistory))
-    && (value.metrics === undefined || isMetrics(value.metrics));
+    && (value.metrics === undefined || isMetrics(value.metrics))
+    && value.retired === undefined;
 }
 
 export function defaultVerdictLedgerPath({ evidenceDir }: Pick<CachePaths, 'evidenceDir'>): string {
@@ -1417,7 +1419,7 @@ export async function loadSharedVerdictLedgerReadOnly(
   const existing = new Set(records.map(({ prRef }) => verdictPrKey(prRef)));
   const additions = [...byPr].filter(([prRef]) => !existing.has(prRef)).map(([, record]) => record);
   return {
-    records: [...records, ...additions],
+    records: await markRetiredReviews(ledgerPath, [...records, ...additions]),
     legacyRoots: [...new Set([...legacyRoots, ...sourceRoots])],
   };
 }
@@ -1437,7 +1439,9 @@ export async function loadSharedVerdictLedger(ledgerPath: string, legacyPaths: r
   const rootsPath = legacyVerdictRootsPath(ledgerPath);
   const readState = () => Promise.all([loadVerdictLedger(ledgerPath), loadLegacyVerdictRoots(rootsPath)]);
   const [records, legacyRoots] = await readState();
-  if (missing(records).length === 0 && sourceRoots.every((root) => legacyRoots.includes(root))) return { records, legacyRoots };
+  if (missing(records).length === 0 && sourceRoots.every((root) => legacyRoots.includes(root))) {
+    return { records: await markRetiredReviews(ledgerPath, records), legacyRoots };
+  }
   return withLedgerLock(ledgerPath, async () => {
     const [current, knownRoots] = await readState();
     const legacyRoots = [...new Set([...knownRoots, ...sourceRoots])];
@@ -1445,11 +1449,11 @@ export async function loadSharedVerdictLedger(ledgerPath: string, legacyPaths: r
     const records = [...current, ...additions];
     if (legacyRoots.length > knownRoots.length) await writeJsonAtomic(rootsPath, legacyRoots);
     if (additions.length > 0) await writeJsonAtomic(ledgerPath, records);
-    return { records, legacyRoots };
+    return { records: await markRetiredReviews(ledgerPath, records), legacyRoots };
   });
 }
 
-type VerdictInput = Omit<VerdictRecord, 'recordedAt' | 'rejectionHistory'>;
+type VerdictInput = Omit<VerdictRecord, 'recordedAt' | 'rejectionHistory' | 'retired'>;
 type CountersignInput = Omit<CountersignRecord, 'signedAt'>;
 
 export function computeVerdictReceiptDigest({
@@ -1598,6 +1602,7 @@ export function checkVerdictValidity({
     return invalid('PR base changed for the same head commit. Fresh independent verification is required.');
   }
   if (record.decision === 'fail') return invalid('Independent verification failed.');
+  if (record.retired) return invalid('A later check run retired this review. Fresh independent verification is required.');
   if (record.ownerId.trim() === record.verifierId.trim()) return invalid('Verdict requires an independent verifier.');
   if (!isAuthorized(record.verifierId, authPolicy?.authorizedVerifiers)) return invalid('Verdict requires an authorized verifier.');
   const evidenceError = verdictEvidenceError(record);
@@ -1831,6 +1836,7 @@ async function persistVerdict(
   rejectionScope?: ScopedRejection, options: { readonly treeSha?: string } = {},
 ): Promise<VerdictRecord> {
   if (Object.hasOwn(record, 'rejectionHistory')) throw new TypeError('rejectionHistory is derived and cannot be supplied.');
+  if (Object.hasOwn(record, 'retired')) throw new TypeError('retired is derived and cannot be supplied.');
   if (record.ownerId.trim() === record.verifierId.trim()) throw new Error('A verdict requires an independent verifier');
   if (!isAuthorized(record.verifierId, authPolicy?.authorizedVerifiers)) throw new Error('Verdict requires an authorized verifier.');
   const evidenceError = verdictEvidenceError(record);

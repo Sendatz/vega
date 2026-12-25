@@ -61,7 +61,7 @@ import {
   isCommandSafeRef, landingBudgetRecovery, landingCheckCommand, landingMergeCommand, landingRecovery, landingResultForDisplay,
   stackedPreviewAdvice, unresolvedCheckCommand,
 } from './cli-landing-guidance.js';
-import { candidateVerdict } from './core/candidate-verdict.js';
+import { candidateVerdict, findVerdict } from './core/candidate-verdict.js';
 import { rejectedLinkedWorkChangeReason } from './core/review-history.js';
 import type { LandingRiskVerdict } from './core/risk-policy.js';
 import { evaluateTrunkImpact, formatLandingReportText, mergeCommitBlockedReason } from './core/landing.js';
@@ -3260,12 +3260,6 @@ function verdictMeasurements(args: Invocation, missionJobKey?: string) {
   } };
 }
 
-function findVerdict(records: readonly VerdictRecord[], prRef: string): VerdictRecord | undefined {
-  const alias = verdictPrKey(prRef);
-  return records.find((record) => record.prRef === prRef)
-    ?? records.find((record) => verdictPrKey(record.prRef) === alias);
-}
-
 function verdictAuthPolicy(env: NodeJS.ProcessEnv): VerdictAuthPolicy {
   const signingKey = env.SVEGA_SIGNING_KEY;
   const verifierSigningKey = env.SVEGA_VERIFIER_SIGNING_KEY;
@@ -3403,7 +3397,9 @@ async function verdict(args: Invocation): Promise<number> {
   const { root, repoCommonDir, ledger, legacy } = state;
   const { records, legacyRoots } = await loadSharedVerdictLedger(ledger, legacy);
   if (action === 'list') {
-    args.print(records, records.map(({ prRef, decision, summary }) => `${prRef} ${decision} — ${summary}`).join('\n') || 'No reviews recorded.');
+    const lines = records.map(({ prRef, decision, retired, summary }) =>
+      `${prRef} ${retired ? `withdrawn (${decision})` : decision} — ${summary}`);
+    args.print(records, lines.join('\n') || 'No reviews recorded.');
     return 0;
   }
   const prRef = required(args.value('pr'), '--pr');

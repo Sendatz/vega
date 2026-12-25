@@ -963,7 +963,10 @@ export interface VerdictRecord {
   readonly receiptDigest?: string;
   readonly signature?: string;
   readonly recordedAt: string;
+  readonly retired?: true;
 }
+
+export type RetiredReview = Pick<VerdictRecord, 'prRef' | 'headSha' | 'recordedAt'>;
 
 export type FleetStage =
   | 'triage'
@@ -1338,6 +1341,7 @@ export interface WorkEvent {
     readonly reason: string;
   };
   readonly exception?: ExceptionReceipt;
+  readonly retiredReviews?: readonly RetiredReview[];
 }
 
 export interface WorkActiveRun {
