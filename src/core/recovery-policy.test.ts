@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { listAutomationHolds, recordAutomationHold, resolveAutomationHold, type AutomationHold, type AutomationIncident } from './automation-hold.js';
-import { recoveryPolicyDigest } from './recovery-policy.js';
+import { budgetRecoveryDigest, recoveryPolicyDigest } from './recovery-policy.js';
 import { computeConfigHash } from './trust.js';
 
 const policyDigest = 'a'.repeat(64);
@@ -83,6 +83,20 @@ test('frozen input collections are accepted without mutation', async (t) => {
   const features = Object.freeze(['checkout']);
   const expected = computeConfigHash({ policyDigest, resolvedHoldIds: [hold.id] });
   assert.equal(recoveryPolicyDigest(policyDigest, features, holds), expected);
+});
+
+test('a budget recovery digest covers every resolved global and release hold and nothing else', async (t) => {
+  const dir = await store(t);
+  const checkout = await resolvedHold(dir, incident);
+  const first = await resolvedHold(dir, { ...incident, featureId: '*' });
+  const second = await resolvedHold(dir, { ...incident, featureId: '*', revision: 'c'.repeat(40) });
+  const release = await resolvedHold(dir, { ...incident, featureId: '@release', reason: 'release' });
+  assert.equal(budgetRecoveryDigest([]), undefined);
+  assert.equal(budgetRecoveryDigest([checkout]), undefined);
+  const states = [[first], [release], [first, second], [first, second, release]].map(budgetRecoveryDigest);
+  assert.equal(new Set(states).size, 4);
+  assert.equal(budgetRecoveryDigest([release, checkout, second, first, first]), states[3]);
+  assert.throws(() => budgetRecoveryDigest([{ ...first, id: 'A'.repeat(64) }]), TypeError);
 });
 
 test('malformed applicable IDs are rejected', async (t) => {

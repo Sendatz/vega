@@ -314,6 +314,7 @@ export interface TestBudgetReceipt {
   readonly ownerId: string;
   readonly verifierId: string;
   readonly modes: Readonly<Record<string, TestBudgetModeReceipt>>;
+  readonly recoveryDigest?: string;
   readonly issuedAt: string;
   readonly receiptDigest: string;
   readonly signature?: string;

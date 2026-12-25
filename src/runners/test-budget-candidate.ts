@@ -131,7 +131,7 @@ function validateCandidateIdentity(options: CandidateTestBudgetOptions): readonl
 }
 
 export async function issueCandidateTestBudget(
-  options: CandidateTestBudgetOptions,
+  options: CandidateTestBudgetOptions & { readonly recoveryDigest?: string },
 ): Promise<CandidateTestBudgetResult> {
   const policyDigest = computePortableTestBudgetPolicyDigest(options.policy);
   const identityErrors = validateCandidateIdentity(options);
@@ -396,6 +396,7 @@ export async function issueCandidateTestBudget(
           ownerId: options.ownerId,
           verifierId: options.verifierId,
           modes: modeReceipts,
+          ...(options.recoveryDigest === undefined ? {} : { recoveryDigest: options.recoveryDigest }),
           ...(options.signingKey === undefined ? {} : { signingKey: options.signingKey }),
         });
 

@@ -140,6 +140,9 @@ after review, signing, hold and sampling checks. The merge commands still apply 
 - `SVEGA_UNATTENDED_FEATURES` does not protect this path. If set, it is validated and `SVEGA_AUDIT_PERCENT` is required, but its names are not matched.
 - `SVEGA_AUDIT_PERCENT` defaults to 0 here only when `SVEGA_UNATTENDED_FEATURES` is also unset.
 - Global `*` and `@release` holds still block. Feature holds do not, because no feature is required.
+- After a `*` or `@release` hold is resolved, unattended requests stay blocked until `svega pr verify-features` runs again.
+  A run that started before the resolution does not count. `svega pr verify-budget` never lifts this block, and it replaces
+  the stored receipt, so run `verify-features` last. Attended merges accept either receipt.
 - A budget receipt covers configured test budgets. It does not prove the requested behavior.
 
 Before relying on unattended landing:

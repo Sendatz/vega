@@ -3,11 +3,7 @@ import { computeConfigHash } from './trust.js';
 
 const SHA256 = /^[0-9a-f]{64}$/;
 
-export function recoveryPolicyDigest(
-  policyDigest: string,
-  featureIds: readonly string[],
-  resolved: readonly AutomationHold[],
-): string {
+function resolvedHoldIds(featureIds: readonly string[], resolved: readonly AutomationHold[]): readonly string[] {
   const matchingIds = new Set<string>();
   for (const hold of resolved) {
     if (hold.featureId !== '*' && hold.featureId !== '@release' && !featureIds.includes(hold.featureId)) continue;
@@ -16,6 +12,19 @@ export function recoveryPolicyDigest(
     }
     matchingIds.add(hold.id);
   }
-  if (matchingIds.size === 0) return policyDigest;
-  return computeConfigHash({ policyDigest, resolvedHoldIds: [...matchingIds].sort() });
+  return [...matchingIds].sort();
+}
+
+export function recoveryPolicyDigest(
+  policyDigest: string,
+  featureIds: readonly string[],
+  resolved: readonly AutomationHold[],
+): string {
+  const ids = resolvedHoldIds(featureIds, resolved);
+  return ids.length === 0 ? policyDigest : computeConfigHash({ policyDigest, resolvedHoldIds: ids });
+}
+
+export function budgetRecoveryDigest(resolved: readonly AutomationHold[]): string | undefined {
+  const ids = resolvedHoldIds([], resolved);
+  return ids.length === 0 ? undefined : computeConfigHash({ resolvedHoldIds: ids });
 }
