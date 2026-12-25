@@ -6,6 +6,15 @@ export const phase5File = 'dist/phase5-mutants.test.js';
 
 const isFile = (path) => stat(path).then((entry) => entry.isFile(), () => false);
 
+const compiledTest = (source) => source.replace(/^src\/(.*)\.ts$/s, 'dist/$1.js');
+
+export async function isSamePath(left, right) {
+  const [a, b] = await Promise.all([left, right].map((path) => (
+    stat(path, { bigint: true }).catch(() => undefined)
+  )));
+  return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
+}
+
 export function gitPaths([command, ...args], git) {
   return git([command, '-z', ...args]).split('\0').filter(Boolean);
 }
@@ -38,6 +47,26 @@ export async function inexactTests(targets, root) {
   return inexact;
 }
 
+export async function unpairedTests(inventory, root) {
+  const extra = new Set(inventory);
+  const unmatched = [];
+  for (const source of runnerMatches('src/**/*.test.ts', root)) {
+    if (!await isFile(resolve(root, source))) continue;
+    const compiled = compiledTest(source);
+    if (!extra.delete(compiled)) unmatched.push(compiled);
+  }
+  const missing = [];
+  for (const file of unmatched.sort()) {
+    const stored = [...extra].find((entry) => entry.normalize() === file.normalize());
+    if (stored !== undefined && await isSamePath(resolve(root, stored), resolve(root, file))) {
+      extra.delete(stored);
+    } else {
+      missing.push(file);
+    }
+  }
+  return { missing, extra: [...extra] };
+}
+
 export async function missingTests({ explicit, changed, inventory }, root) {
   if (explicit.length > 0) {
     const found = await Promise.all(explicit.map((selection) => selectsFile(selection, root)));
@@ -50,7 +79,7 @@ export async function missingTests({ explicit, changed, inventory }, root) {
   const missing = [];
   for (const file of changed) {
     if (!/^src\/.*\.test\.ts$/s.test(file)) continue;
-    const compiled = file.replace(/^src\/(.*)\.ts$/s, 'dist/$1.js');
+    const compiled = compiledTest(file);
     if (!await isCompiled(compiled) && await isFile(resolve(root, file))) missing.push(compiled);
   }
   return missing;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -10,7 +10,14 @@ interface Selection {
   readonly inventory: readonly string[];
 }
 
+interface UnpairedTests {
+  readonly missing: readonly string[];
+  readonly extra: readonly string[];
+}
+
 interface InventoryModule {
+  readonly isSamePath: (left: string, right: string) => Promise<boolean>;
+  readonly unpairedTests: (inventory: readonly string[], root: string) => Promise<UnpairedTests>;
   readonly gitPaths: (args: readonly string[], git: (args: readonly string[]) => string) => readonly string[];
   readonly inexactTests: (targets: readonly string[], root: string) => Promise<readonly string[]>;
   readonly missingTests: (selection: Selection, root: string) => Promise<readonly string[]>;
@@ -41,6 +48,14 @@ function createRoot(t: TestContext, files: readonly string[]): string {
 async function findMissing(root: string, selection: Partial<Selection>): Promise<readonly string[]> {
   const { missingTests } = await loadInventory();
   return missingTests({ explicit: [], changed: [], inventory: [phase5, here], ...selection }, root);
+}
+
+async function findUnpaired(t: TestContext, sources: readonly string[], inventory: readonly string[]): Promise<UnpairedTests> {
+  const { unpairedTests } = await loadInventory();
+  const root = createRoot(t, [...sources, ...inventory]);
+  const unpaired = await unpairedTests(inventory, root);
+  for (const file of [...sources, ...inventory]) assert.ok(existsSync(join(root, file)), file);
+  return unpaired;
 }
 
 test('explicit files and matching globs are accepted without a full build', async (t) => {
@@ -128,6 +143,66 @@ test('a compiled test is accepted when Git composes its decomposed file name', a
   const compiled = 'dist/fu\u0308r.test.js';
   const root = createRoot(t, ['src/fu\u0308r.test.ts', compiled]);
   assert.deepEqual(await findMissing(root, { changed: ['src/f\u00fcr.test.ts'], inventory: [phase5, compiled] }), []);
+});
+
+test('sources and compiled tests with the same paths are paired', async (t) => {
+  const names = ['phase5-mutants', 'here', 'nested/deep', 'nested/here', ...specialNames];
+  const sources = names.map((name) => `src/${name}.test.ts`);
+  const compiled = names.map((name) => `dist/${name}.test.js`);
+  assert.deepEqual(await findUnpaired(t, sources, compiled), { missing: [], extra: [] });
+});
+
+test('every missing and extra compiled test is named, even when the totals match', async (t) => {
+  const old = 'dist/nested/old.test.js';
+  const renamed = 'dist/nested/renamed.test.js';
+  const sources = ['src/here.test.ts', 'src/nested/renamed.test.ts'];
+  assert.deepEqual(await findUnpaired(t, sources, [here, old]), { missing: [renamed], extra: [old] });
+  assert.deepEqual(await findUnpaired(t, sources, [here, old, renamed]), { missing: [], extra: [old] });
+  assert.deepEqual(await findUnpaired(t, sources, [here]), { missing: [renamed], extra: [] });
+  assert.deepEqual(
+    await findUnpaired(t, ['src/b.test.ts', 'src/a.test.ts'], ['dist/c.test.js', 'dist/d.test.js']),
+    { missing: ['dist/a.test.js', 'dist/b.test.js'], extra: ['dist/c.test.js', 'dist/d.test.js'] },
+  );
+});
+
+test('missing and extra compiled tests with special names are named exactly', async (t) => {
+  const sources = specialNames.map((name) => `src/new/${name}.test.ts`);
+  const missing = specialNames.map((name) => `dist/new/${name}.test.js`).sort();
+  const extra = specialNames.map((name) => `dist/old/${name}.test.js`);
+  assert.deepEqual(await findUnpaired(t, sources, extra), { missing, extra });
+});
+
+test('helpers, fixtures and folders are not sources of compiled tests', async (t) => {
+  const others = ['src/helper.ts', 'src/here.test.fixture.ts', 'src/folder.test.ts/note.txt'];
+  const folder = 'dist/folder.test.js';
+  assert.deepEqual(await findUnpaired(t, ['src/here.test.ts', ...others], [here]), { missing: [], extra: [] });
+  assert.deepEqual(await findUnpaired(t, ['src/here.test.ts', ...others], [here, folder]), { missing: [], extra: [folder] });
+});
+
+test('names that differ only in case are not paired', async (t) => {
+  assert.deepEqual(
+    await findUnpaired(t, ['src/Case.test.ts'], ['dist/case.test.js']),
+    { missing: ['dist/Case.test.js'], extra: ['dist/case.test.js'] },
+  );
+});
+
+test('composed and decomposed names are paired only where they open the same file', async (t) => {
+  const { unpairedTests } = await loadInventory();
+  const composed = 'dist/f\u00fcr.test.js';
+  const decomposed = 'dist/fu\u0308r.test.js';
+  const root = createRoot(t, ['src/fu\u0308r.test.ts', composed]);
+  const expected = existsSync(join(root, decomposed))
+    ? { missing: [], extra: [] }
+    : { missing: [decomposed], extra: [composed] };
+  assert.deepEqual(await unpairedTests([composed], root), expected);
+});
+
+test('only an existing path that opens the same entry is the same path', async (t) => {
+  const { isSamePath } = await loadInventory();
+  const root = createRoot(t, [here, 'src/here.test.ts']);
+  assert.equal(await isSamePath(root, `${root}/src/..`), true);
+  assert.equal(await isSamePath(root, join(root, 'src')), false);
+  assert.equal(await isSamePath(join(root, 'absent'), join(root, 'absent')), false);
 });
 
 test('full and changed runs require the Phase 5 test', async (t) => {
