@@ -404,7 +404,6 @@ test('skills contract: cleanup rule states ownership, removal, and verification 
     /`docker container inspect`/,
     /`docker volume inspect`/,
     /anonymous volume/,
-    /NODE_COMPILE_CACHE/,
     /node_modules/,
     /\.tmp\//,
     /`out\/`/,
@@ -420,4 +419,17 @@ test('skills contract: cleanup rule states ownership, removal, and verification 
     /`none`/,
   ];
   for (const required of constraints) assert.match(rule, required);
+  assert.match(rule.replace(/^~~~[\s\S]*?^~~~$/gm, ''), /NODE_COMPILE_CACHE/);
+  const examples = [
+    [rule, 'scratch'],
+    [readFileSync(join(project, 'docs', 'architecture', 'analysis.md'), 'utf8'), 'AUDIT_ROOT'],
+  ] as const;
+  for (const [text, variable] of examples) {
+    const allocation = text.search(new RegExp(`${variable}="?\\$\\(mktemp -d`));
+    assert.ok(allocation >= 0, variable);
+    const setup = text.slice(0, allocation);
+    assert.match(setup, new RegExp(`^ *${variable}=$`, 'm'));
+    assert.match(setup, new RegExp(`-n "\\$${variable}"`));
+    for (const signal of ['EXIT', 'INT', 'TERM']) assert.match(setup, new RegExp(`^ *trap .* ${signal}$`, 'm'));
+  }
 });

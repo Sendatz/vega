@@ -4,7 +4,7 @@ The coordinator, implementer, and independent reviewer each own their cleanup. V
 
 ## Ownership
 
-- Record the task, owner, and exact name, ID, or path of each disposable resource as you create it. Use unique names for each run. Keep the record outside the scratch directory so it survives interruptions.
+- Record the task, owner, and exact name, ID, or path of each disposable resource as you create it. Use unique names for each run. Keep the record outside the scratch directory so it survives interruptions. An existing task evidence record there is a suitable place; a second file is not required.
 - Before starting more work or resuming, check the record for your completed runs. Remove only resources you can match to your own finished work.
 - Preserve active or unowned work, existing stopped databases, shared caches, and review evidence.
 - Never delete by glob or guess ownership. This rule grants no new permission to delete data.
@@ -30,11 +30,12 @@ The coordinator, implementer, and independent reviewer each own their cleanup. V
   set -eu
   root="${SVEGA_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/svega}/scratch"
   mkdir -p "$root"
-  scratch=$(mktemp -d "$root/check.XXXXXXXX")
-  readonly scratch
-  trap 'rm -r -- "$scratch" </dev/null || exit 1' EXIT
+  scratch=
+  trap 'if [ -n "$scratch" ]; then rm -r -- "$scratch" </dev/null || exit 1; fi' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  scratch=$(mktemp -d "$root/check.XXXXXXXX")
+  readonly scratch
   printf 'Allocated %s\n' "$scratch"
   TMPDIR="$scratch" NODE_COMPILE_CACHE="$scratch/compile" your-command
 )

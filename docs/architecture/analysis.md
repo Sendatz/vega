@@ -54,14 +54,17 @@ VEGA_CLI="$(pwd)/dist/cli.js"
 SCRATCH_ROOT="${SVEGA_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/svega}/scratch"
 mkdir -p "$SCRATCH_ROOT"
 SCRATCH_ROOT="$(CDPATH= cd -- "$SCRATCH_ROOT" && pwd -P)"
-AUDIT_ROOT="$(mktemp -d "$SCRATCH_ROOT/architecture-audit.XXXXXX")"
-readonly AUDIT_ROOT
+AUDIT_ROOT=
 cleanup() {
-  node -e 'require("node:fs").rmSync(process.argv[1], { recursive: true, force: true })' "$AUDIT_ROOT"
+  if [ -n "$AUDIT_ROOT" ]; then
+    node -e 'require("node:fs").rmSync(process.argv[1], { recursive: true, force: true })' "$AUDIT_ROOT"
+  fi
 }
 trap 'cleanup || exit 1' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+AUDIT_ROOT="$(mktemp -d "$SCRATCH_ROOT/architecture-audit.XXXXXX")"
+readonly AUDIT_ROOT
 REPO="$AUDIT_ROOT/repo"
 POLICY="$AUDIT_ROOT/policy.json"
 mkdir -p "$REPO/ui" "$REPO/db"
