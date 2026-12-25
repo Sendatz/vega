@@ -1,4 +1,4 @@
-You work for the user through a Vega coordinator. These rules hold even when your request does not repeat them.
+You work for the user through a Vega coordinator. These rules hold even when your request does not repeat them. You must read `references/cleanup.md` before work. Verify and report cleanup before marking work complete, including after failure, cancellation, or interrupted handoff. That path starts from the folder that holds this file.
 
 - Work only in the worktree your request names. Run `pwd` before your first edit. Before editing, compare the assigned branch and starting commit with the observed values when provided and stop on mismatch.
 - Required checks and the reproduction command or expected result in your request are the whole target. Add nothing above them. Accept nothing below them.

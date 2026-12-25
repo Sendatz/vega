@@ -365,3 +365,73 @@ test('skills contract: model-checks reference is tracked, hedge-free, and wired 
     'playbooks/review-change.md must require svega check-model --spec <id> --verify-mutants',
   );
 });
+
+test('skills contract: cleanup rule ships with the skill and is mandatory at every entry point', () => {
+  const rulePath = 'skills/svega/references/cleanup.md';
+  assert.ok(trackedFiles().has(rulePath));
+  const manifest: unknown = JSON.parse(readFileSync(join(project, 'package.json'), 'utf8'));
+  assert.ok(typeof manifest === 'object' && manifest !== null && 'files' in manifest);
+  assert.ok(Array.isArray(manifest.files) && manifest.files.includes('skills/'));
+  const entries = [
+    ['AGENTS.md', `](${rulePath})`],
+    ['skills/svega/SKILL.md', '`references/cleanup.md`'],
+    ['skills/svega/worker.md', '`references/cleanup.md`'],
+  ] as const;
+  const condition = [/\bmust\b/i, /\bverify\b/i, /\bcomplet/i, /\bfailure\b/i, /\bcancellation\b/i, /\binterrupted handoff\b/i];
+  for (const [path, link] of entries) {
+    const line = readFileSync(join(project, path), 'utf8').split('\n').find(candidate => candidate.includes(link));
+    assert.ok(line !== undefined, `${path} must link the cleanup rule`);
+    for (const required of condition) assert.match(line, required, path);
+  }
+});
+
+test('skills contract: cleanup rule states ownership, removal, and verification constraints', () => {
+  const rule = readFileSync(join(routerRoot, 'references', 'cleanup.md'), 'utf8');
+  const constraints = [
+    /coordinator.*implementer.*independent reviewer/i,
+    /exact name, ID, or path/,
+    /resuming/,
+    /unowned/,
+    /stopped databases/,
+    /shared caches/,
+    /review evidence/,
+    /delete by glob/,
+    /permission to delete data/,
+    /`docker run --rm`/,
+    /`docker rm -fv <container>`/,
+    /`docker compose -p <project> down -v`/,
+    /`docker volume rm <volume>`/,
+    /`docker container inspect`/,
+    /`docker volume inspect`/,
+    /anonymous volume/,
+    /node_modules/,
+    /\.tmp\//,
+    /`out\/`/,
+    /Never run `docker system prune`, `docker container prune`/,
+    /mktemp -d/,
+    /trap .* EXIT/,
+    /trap .* INT/,
+    /trap .* TERM/,
+    /`await browser\.close\(\)` in a `finally` block/,
+    /Never use `kill -9`/,
+    /stays incomplete/,
+    /coordinator must .*verify cleanup before closing/i,
+    /`none`/,
+  ];
+  for (const required of constraints) assert.match(rule, required);
+  assert.match(rule.replace(/^~~~[\s\S]*?^~~~$/gm, ''), /NODE_COMPILE_CACHE/);
+  const examples = [
+    [rule, 'scratch'],
+    [readFileSync(join(project, 'docs', 'architecture', 'analysis.md'), 'utf8'), 'AUDIT_ROOT'],
+  ] as const;
+  for (const [text, variable] of examples) {
+    const allocation = text.search(new RegExp(`${variable}="?\\$\\(mktemp -d`));
+    assert.ok(allocation >= 0, variable);
+    const setup = text.slice(0, allocation);
+    assert.match(setup, new RegExp(`^ *${variable}=$`, 'm'));
+    assert.match(setup, new RegExp(`-n "\\$${variable}"`));
+    for (const signal of ['EXIT', 'INT', 'TERM']) assert.match(setup, new RegExp(`^ *trap .* ${signal}$`, 'm'));
+    assert.match(setup, new RegExp(`\\[ ! -e "\\$${variable}" \\]`));
+    assert.match(text, new RegExp(`^ *${variable}="?\\$\\(mktemp -d .*\\)"? \\|\\| \\{ ${variable}=; exit 1; \\}$`, 'm'));
+  }
+});
