@@ -1,10 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { TestContext } from 'node:test';
-import { requiredCiFixture } from './core/required-ci.test.fixture.js';
-import { makeFixture, type RepoFixture } from './work-cli.test.fixture.js';
+import { recordedGh, requiredCiReply, type GhReply } from './cli-required-ci-reader.test.fixture.js';
+import { makeFixture } from './work-cli.test.fixture.js';
 
 export const SPELLINGS = [['pr', 'check-merge'], ['land', 'check']] as const;
 const STALE = 'c'.repeat(40);
@@ -38,123 +37,22 @@ export const CASES: readonly Case[] = [
   { name: 'unreadable runs', runsReadable: false, hold: { kind: 'ci-unreadable' } },
 ];
 
-let sharedPreviewGhShim: string | undefined;
+const UNAVAILABLE: GhReply = { exitCode: 1, stdout: '', stderr: 'unavailable' };
 
-function getSharedPreviewGhShim(): string {
-  if (sharedPreviewGhShim !== undefined) return sharedPreviewGhShim;
-  const tmp = mkdtempSync(join(tmpdir(), 'svega-pr-preview-gh-'));
-  process.once('exit', () => {
-    try { rmSync(tmp, { recursive: true, force: true }); } catch {}
-  });
-  const shim = join(tmp, 'gh');
-  writeFileSync(shim, `#!/bin/sh
-set -eu
-PATH="/usr/bin:/bin:\${PATH-}"
-dir="\${0%/*}"
-emit_file() {
-  IFS= read -r _out < "$1" || [ -n "$_out" ]
-  printf '%s' "$_out"
-}
-nl='
-'
-tb='	'
-simple_json=1
-for _a in "$@"; do
-  case "$_a" in *\\"*|*\\\\*|*"$nl"*|*"$tb"*) simple_json=0; break ;; esac
-done
-if [ "$simple_json" = 1 ]; then
-  _row='['; _sep=''
-  for _a in "$@"; do _row="$_row$_sep\\"$_a\\""; _sep=','; done
-  printf '%s]\\n' "$_row" >> "$dir/calls.jsonl"
-else
-  awk '
-function esc(s) {
-  gsub(/\\\\/, "\\\\\\\\", s); gsub(/"/, "\\\\\\"", s); gsub(/\\r/, "\\\\r", s); gsub(/\\n/, "\\\\n", s); gsub(/\\t/, "\\\\t", s);
-  return "\\"" s "\\"";
-}
-BEGIN {
-  printf "["
-  for (i = 1; i < ARGC; i++) printf "%s%s", (i > 1 ? "," : ""), esc(ARGV[i])
-  printf "]\\n"
-  exit 0
-}' "$@" >> "$dir/calls.jsonl"
-fi
-if [ "\${1-}" = repo ] && [ "\${2-}" = view ]; then
-  [ ! -f "$dir/repo.fail" ] || { printf 'unavailable' >&2; exit 1; }
-  emit_file "$dir/repo.out"
-  exit 0
-fi
-if [ "\${1-}" = pr ] && [ "\${2-}" = view ]; then
-  emit_file "$dir/pr.out"
-  exit 0
-fi
-if [ "\${1-}" = api ]; then
-  case "\${2-}" in
-    graphql)
-      [ ! -f "$dir/runs.fail" ] || { printf 'unavailable' >&2; exit 1; }
-      emit_file "$dir/resp_graphql.out"
-      exit 0 ;;
-    'repos/org/repo/branches/main') emit_file "$dir/resp_branch.out"; exit 0 ;;
-    'repos/org/repo/rules/branches/main?per_page=100') emit_file "$dir/resp_rules.out"; exit 0 ;;
-  esac
-fi
-printf 'unavailable or unexpected: %s' "$*" >&2
-exit 1
-`, { mode: 0o755 });
-  sharedPreviewGhShim = shim;
-  return shim;
-}
-
-const QUERY = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }';
-
-interface Contexts { nodes: Record<string, unknown>[]; totalCount: number }
-interface RunsPage { data: { repository: { object: { oid: string; statusCheckRollup: { contexts: Contexts } } } } }
-
-function fakeGh(fx: RepoFixture, trunk: string, head: string) {
-  const bin = join(fx.root, 'gh-bin');
-  const calls = join(bin, 'calls.jsonl');
-  mkdirSync(bin, { recursive: true });
-  const scriptPath = join(bin, 'gh');
-  rmSync(scriptPath, { force: true });
-  symlinkSync(getSharedPreviewGhShim(), scriptPath);
-  const runArgs = ['api', 'graphql', '--paginate', '--slurp', '-f', `query=${QUERY}`, '-f', 'owner=org', '-f', 'repo=repo', '-f', `oid=${head}`];
-  const input = (scenario: Scenario) => ({
-    repo: 'org/repo', branch: 'main', trunk, head,
-    ...(scenario.conclusion === undefined ? {} : { conclusion: scenario.conclusion }),
-  });
+function fakeGh(trunk: string, head: string) {
+  let current: ReturnType<typeof recordedGh> | undefined;
   return {
-    env: (scenario: Scenario): NodeJS.ProcessEnv => {
-      const fixture = input(scenario);
-      const branch = scenario.required === false
-        ? { name: 'main', commit: { sha: trunk }, protection: { required_status_checks: { contexts: [], checks: [] } } }
-        : requiredCiFixture(['api', 'repos/org/repo/branches/main'], fixture);
-      const runs = structuredClone(requiredCiFixture(runArgs, fixture)) as RunsPage[];
-      const first = runs[0];
-      if (first !== undefined) {
-        const object = first.data.repository.object;
-        const contexts = object.statusCheckRollup.contexts;
-        if (scenario.runHead !== undefined) object.oid = scenario.runHead;
-        if (scenario.emptyRuns === true) { contexts.nodes = []; contexts.totalCount = 0; }
-        const node = contexts.nodes[0];
-        if (scenario.pending === true && node !== undefined) { node.status = 'IN_PROGRESS'; node.conclusion = null; }
-      }
-      writeFileSync(join(bin, 'repo.out'), JSON.stringify({
-        defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'org/repo', url: 'https://github.com/org/repo',
+    options: (scenario: Scenario) => {
+      current = recordedGh(args => requiredCiReply(args, {
+        ...scenario, trunk, head,
+        unreadable: {
+          repo: scenario.repoReadable === false ? UNAVAILABLE : undefined,
+          runs: scenario.runsReadable === false ? UNAVAILABLE : undefined,
+        },
       }));
-      writeFileSync(join(bin, 'pr.out'), JSON.stringify({
-        state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: scenario.prHead ?? head, baseRefOid: trunk,
-      }));
-      writeFileSync(join(bin, 'resp_branch.out'), JSON.stringify(branch));
-      writeFileSync(join(bin, 'resp_rules.out'), JSON.stringify(requiredCiFixture(['api', 'repos/org/repo/rules/branches/main?per_page=100', '--paginate', '--slurp'], fixture)));
-      writeFileSync(join(bin, 'resp_graphql.out'), JSON.stringify(runs));
-      rmSync(join(bin, 'repo.fail'), { force: true });
-      rmSync(join(bin, 'runs.fail'), { force: true });
-      if (scenario.repoReadable === false) writeFileSync(join(bin, 'repo.fail'), '1');
-      if (scenario.runsReadable === false) writeFileSync(join(bin, 'runs.fail'), '1');
-      writeFileSync(calls, '');
-      return { ...fx.env, PATH: `${bin}${delimiter}${fx.env.PATH ?? ''}` };
+      return { workExecutor: current.workExecutor };
     },
-    calls: () => readFileSync(calls, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line) as string[]),
+    calls: () => current?.readCalls() ?? [],
   };
 }
 
@@ -173,7 +71,7 @@ export async function reviewed(t: TestContext, prRef: string) {
   const record = await fx.run(['verdict', 'record', '--pr', prRef, '--owner', 'builder', '--verifier', 'reviewer',
     '--decision', 'pass', '--summary', 'Verified expected result', '--evidence', 'Value checked at the committed head']);
   assert.equal(record.code, 0, record.stderr);
-  const gh = fakeGh(fx, fx.git(fx.repo, 'rev-parse', 'main'), fx.git(fx.repo, 'rev-parse', 'HEAD'));
+  const gh = fakeGh(fx.git(fx.repo, 'rev-parse', 'main'), fx.git(fx.repo, 'rev-parse', 'HEAD'));
   return { fx, gh };
 }
 
@@ -189,8 +87,8 @@ export async function runPreviewCases(t: TestContext, slice: readonly Case[]): P
   for (const scenario of slice) {
     for (const spelling of SPELLINGS) {
       const label = `${scenario.name}: ${spelling.join(' ')}`;
-      const env = gh.env(scenario);
-      const json = await fx.run([...spelling, '--pr', '42', '--json'], { env });
+      const options = gh.options(scenario);
+      const json = await fx.run([...spelling, '--pr', '42', '--json'], options);
       assert.equal(json.code, scenario.hold === undefined ? 0 : 1, `${label}: ${json.stdout}${json.stderr}`);
       const out = JSON.parse(json.stdout) as {
         action: string; impact?: unknown; reasons: string[];
@@ -203,7 +101,7 @@ export async function runPreviewCases(t: TestContext, slice: readonly Case[]): P
       assert.deepEqual(out.hold?.checks, scenario.hold?.checks, label);
       assertReadOnly(gh.calls());
 
-      const text = await fx.run([...spelling, '--pr', '42'], { env });
+      const text = await fx.run([...spelling, '--pr', '42'], options);
       assert.equal(text.code, json.code, `${label}: ${text.stderr}`);
       if (scenario.hold === undefined) {
         assert.match(text.stdout, /^Trunk impact: merge$/m, label);
