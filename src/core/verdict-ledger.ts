@@ -1710,16 +1710,18 @@ function retainRejectionHistory(
   return entries.size === 0 ? record : { ...record, rejectionHistory: [...entries.values()] };
 }
 
-function rejectionScopeKeys(prRef: string, rejectionScope: ScopedRejection): Set<string> {
+export function reviewScopeKeys(
+  prRef: string, scope: { readonly taskId?: string; readonly linkedPr?: number },
+): ReadonlySet<string> {
   const keys = new Set([verdictPrKey(prRef)]);
-  if (rejectionScope.taskId === undefined) return keys;
-  keys.add(`work:${rejectionScope.taskId}`);
-  const parsed = parseTaskId(rejectionScope.taskId);
+  if (scope.taskId === undefined) return keys;
+  keys.add(`work:${scope.taskId}`);
+  const parsed = parseTaskId(scope.taskId);
   if (parsed !== undefined) {
     keys.add(`work:task-${parsed.seq}`);
     keys.add(`work:w${parsed.seq}`);
   }
-  if (rejectionScope.linkedPr !== undefined) keys.add(String(rejectionScope.linkedPr));
+  if (scope.linkedPr !== undefined) keys.add(String(scope.linkedPr));
   return keys;
 }
 
@@ -1731,7 +1733,7 @@ function hasRejectedIdentity(record: VerdictRecord, candidate: RejectedChange): 
 function hasRejectedScopedChange(
   records: readonly VerdictRecord[], prRef: string, scope: ScopedRejection,
 ): boolean {
-  const keys = rejectionScopeKeys(prRef, scope);
+  const keys = reviewScopeKeys(prRef, scope);
   return records.some((prior) => keys.has(verdictPrKey(prior.prRef)) && hasRejectedIdentity(prior, scope.candidate));
 }
 
