@@ -2,14 +2,14 @@ import assert from 'node:assert/strict';
 
 import test from 'node:test';
 
-import { job, posixOnly, setup } from './cli-mission-schedule.test.fixture.js';
+import { job, setup } from './cli-mission-schedule.test.fixture.js';
 
 const parentAndChild = [
   job('parent', 'write=parent.txt'),
   { ...job('child', 'write=child.txt'), dependsOn: ['parent'] },
 ];
 
-test('job-run refuses a job whose tests were all skipped and never dispatches its dependent', posixOnly, async (t) => {
+test('job-run refuses a job whose tests were all skipped and never dispatches its dependent', { timeout: 120_000 }, async (t) => {
   const { runJobs, events, reviews, proof } = await setup(t, { allTestsSkipped: true });
   const { code, jobs: [parent, child] } = await runJobs(parentAndChild);
 
@@ -39,7 +39,7 @@ test('job-run refuses a job whose tests were all skipped and never dispatches it
   assert.deepEqual(reviews(), []);
 });
 
-test('job-run approves the same parent and dependent when their tests ran and passed', posixOnly, async (t) => {
+test('job-run approves the same parent and dependent when their tests ran and passed', { timeout: 120_000 }, async (t) => {
   const { runJobs, events, reviews, proof } = await setup(t);
   const { code, jobs } = await runJobs(parentAndChild);
 
