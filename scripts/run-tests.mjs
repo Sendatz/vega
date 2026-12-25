@@ -1058,8 +1058,16 @@ if (missing.length > 0) {
   process.exit(1);
 }
 
-if (isFullRun && await isSamePath(dirname(dirname(selfPath)), process.cwd())) {
-  const unpaired = await unpairedTests(fullInventory, process.cwd());
+async function findUnpairedTests() {
+  if (!await isSamePath(dirname(dirname(selfPath)), process.cwd())) return { missing: [], extra: [] };
+  return unpairedTests(fullInventory, process.cwd());
+}
+
+if (isFullRun) {
+  const unpaired = await findUnpairedTests().catch((error) => {
+    process.stderr.write(`cannot compare src with dist: ${error.message}\nCheck that this path is readable, then run the tests again.\n`);
+    process.exit(1);
+  });
   if (unpaired.extra.length > 0) {
     process.stderr.write(`compiled test file has no source: ${unpaired.extra.join(', ')}\nDelete these files from dist.\n`);
   }

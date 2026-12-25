@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -56,6 +58,28 @@ async function findUnpaired(t: TestContext, sources: readonly string[], inventor
   const unpaired = await unpairedTests(inventory, root);
   for (const file of [...sources, ...inventory]) assert.ok(existsSync(join(root, file)), file);
   return unpaired;
+}
+
+async function whileUnreadable(
+  t: TestContext, method: 'readdir' | 'stat', target: string, run: () => Promise<void>,
+): Promise<void> {
+  const original = fsPromises[method];
+  const mocked = t.mock.method(fsPromises, method, (...args: unknown[]): unknown => (
+    args[0] === target
+      ? Promise.reject(Object.assign(new Error(`EIO: i/o error, ${method}`), { code: 'EIO' }))
+      : Reflect.apply(original, fsPromises, args)
+  ));
+  syncBuiltinESMExports();
+  try {
+    await run();
+  } finally {
+    mocked.mock.restore();
+    syncBuiltinESMExports();
+  }
+}
+
+function cannotRead(path: string): (error: unknown) => boolean {
+  return (error) => error instanceof Error && error.message.startsWith(`cannot read ${path}: `);
 }
 
 test('explicit files and matching globs are accepted without a full build', async (t) => {
@@ -203,6 +227,56 @@ test('only an existing path that opens the same entry is the same path', async (
   assert.equal(await isSamePath(root, `${root}/src/..`), true);
   assert.equal(await isSamePath(root, join(root, 'src')), false);
   assert.equal(await isSamePath(join(root, 'absent'), join(root, 'absent')), false);
+});
+
+test('a source that cannot be inspected is an error, not a missing source', async (t) => {
+  const { unpairedTests } = await loadInventory();
+  const root = createRoot(t, [here, 'src/here.test.ts', 'src/gap.test.ts']);
+  const gap = join(root, 'src', 'gap.test.ts');
+  await whileUnreadable(t, 'stat', gap, async () => {
+    await assert.rejects(unpairedTests([here], root), cannotRead(gap));
+  });
+  assert.deepEqual(await unpairedTests([here], root), { missing: ['dist/gap.test.js'], extra: [] });
+});
+
+test('a source link that leads only to itself is an error', async (t) => {
+  const { unpairedTests } = await loadInventory();
+  const root = createRoot(t, [here, 'src/here.test.ts']);
+  const loop = join(root, 'src', 'loop.test.ts');
+  symlinkSync(loop, loop, 'junction');
+  await assert.rejects(unpairedTests([here], root), cannotRead(loop));
+});
+
+test('a source folder that cannot be listed is an error, not an empty folder', async (t) => {
+  const { unpairedTests } = await loadInventory();
+  const deep = 'dist/nested/deep.test.js';
+  const root = createRoot(t, ['src/here.test.ts', 'src/nested/deep.test.ts', 'src/node_modules/skipped.js']);
+  for (const folder of [join(root, 'src'), join(root, 'src', 'nested')]) {
+    await whileUnreadable(t, 'readdir', folder, async () => {
+      await assert.rejects(unpairedTests([here, deep], root), cannotRead(folder));
+    });
+  }
+  await whileUnreadable(t, 'readdir', join(root, 'src', 'node_modules'), async () => {
+    assert.deepEqual(await unpairedTests([here, deep], root), { missing: [], extra: [] });
+  });
+});
+
+test('every compiled test is extra when the source folder is absent', async (t) => {
+  assert.deepEqual(await findUnpaired(t, [], [here]), { missing: [], extra: [here] });
+});
+
+test('a path that cannot be inspected is an error, not a different path', async (t) => {
+  const { isSamePath } = await loadInventory();
+  const root = createRoot(t, ['src/here.test.ts']);
+  const source = join(root, 'src');
+  await whileUnreadable(t, 'stat', root, async () => {
+    for (const [left, right] of [[root, root], [root, source], [source, root]] as const) {
+      await assert.rejects(isSamePath(left, right), cannotRead(root));
+    }
+  });
+  const invalid = `${root}\0`;
+  await assert.rejects(isSamePath(root, invalid), cannotRead(invalid));
+  assert.equal(await isSamePath(root, root), true);
 });
 
 test('full and changed runs require the Phase 5 test', async (t) => {

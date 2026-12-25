@@ -1,6 +1,6 @@
 import { globSync } from 'node:fs';
-import { stat } from 'node:fs/promises';
-import { resolve, sep } from 'node:path';
+import { readdir, stat } from 'node:fs/promises';
+import { join, resolve, sep } from 'node:path';
 
 export const phase5File = 'dist/phase5-mutants.test.js';
 
@@ -8,11 +8,30 @@ const isFile = (path) => stat(path).then((entry) => entry.isFile(), () => false)
 
 const compiledTest = (source) => source.replace(/^src\/(.*)\.ts$/s, 'dist/$1.js');
 
+const isAbsent = (error) => error.code === 'ENOENT' || error.code === 'ENOTDIR';
+
+const unreadable = (path, error) => new Error(`cannot read ${path}: ${error.message}`, { cause: error });
+
 export async function isSamePath(left, right) {
   const [a, b] = await Promise.all([left, right].map((path) => (
-    stat(path, { bigint: true }).catch(() => undefined)
+    stat(path, { bigint: true }).catch((error) => {
+      if (isAbsent(error)) return undefined;
+      throw unreadable(path, error);
+    })
   )));
   return a !== undefined && b !== undefined && a.dev === b.dev && a.ino === b.ino;
+}
+
+async function requireReadableFolders(folder) {
+  const entries = await readdir(folder, { withFileTypes: true }).catch((error) => {
+    if (isAbsent(error)) return [];
+    throw unreadable(folder, error);
+  });
+  for (const entry of entries) {
+    if (entry.isDirectory() && entry.name !== 'node_modules') {
+      await requireReadableFolders(join(folder, entry.name));
+    }
+  }
 }
 
 export function gitPaths([command, ...args], git) {
@@ -50,8 +69,11 @@ export async function inexactTests(targets, root) {
 export async function unpairedTests(inventory, root) {
   const extra = new Set(inventory);
   const unmatched = [];
+  await requireReadableFolders(resolve(root, 'src'));
   for (const source of runnerMatches('src/**/*.test.ts', root)) {
-    if (!await isFile(resolve(root, source))) continue;
+    const path = resolve(root, source);
+    const entry = await stat(path).catch((error) => { throw unreadable(path, error); });
+    if (!entry.isFile()) continue;
     const compiled = compiledTest(source);
     if (!extra.delete(compiled)) unmatched.push(compiled);
   }
