@@ -1,5 +1,6 @@
 import { dirname } from 'node:path';
 import type { RetiredReview, VerdictRecord } from '../types.js';
+import { scopeBoundReviews } from './review-scope-binding.js';
 import { defaultWorkStorePath, loadWorkStore } from './work.js';
 
 function isRetiredReview(value: unknown): value is RetiredReview {
@@ -32,7 +33,10 @@ export async function markRetiredReviews(
       for (const review of retiredBy(event)) retired.add(reviewKey(review));
     }
   }
-  if (retired.size === 0) return records;
-  return records.map((record): VerdictRecord =>
-    record.decision !== 'fail' && retired.has(reviewKey(record)) ? { ...record, retired: true } : record);
+  const isScopeBound = scopeBoundReviews(items);
+  return records.map((record): VerdictRecord => {
+    if (record.decision === 'fail') return record;
+    const marked: VerdictRecord = retired.has(reviewKey(record)) ? { ...record, retired: true } : record;
+    return isScopeBound(record) ? { ...marked, scopeBound: true } : marked;
+  });
 }
