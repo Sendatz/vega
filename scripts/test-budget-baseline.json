@@ -592,12 +592,9 @@
       "limits": {
         "cases": 14,
         "sourceBytes": 13006,
-        "blockingWaits": 4,
         "fsOps": 1024,
         "fixtureBytes": 2097152,
-        "spawnAttempts": 76,
-        "realTimerRequests": 135,
-        "requestedDelayMs": 240000
+        "spawnAttempts": 76
       }
     },
     "src/runners/fold-spec-loads.test.ts": {

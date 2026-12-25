@@ -1,17 +1,20 @@
 import assert from 'node:assert/strict';
 import { execFile, execFileSync, execSync, spawnSync } from 'node:child_process';
 import {
-  lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync,
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync,
+  writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execNpm } from './npm-exec.mjs';
+import { superviseSmoke } from './smoke-process.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
 const expectedVersion = pkg.version;
-const explicitTarball = process.argv[2] ? resolve(process.argv[2]) : undefined;
+const scriptPath = fileURLToPath(import.meta.url);
+const workerPath = fileURLToPath(new URL('./smoke-worker.mjs', import.meta.url));
 
 function assertNoDanglingSymlinks(dir) {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
@@ -25,8 +28,7 @@ function assertNoDanglingSymlinks(dir) {
   }
 }
 
-const temp = mkdtempSync(join(tmpdir(), 'svega-smoke-'));
-try {
+export async function runSmokeChecks(temp, explicitTarball) {
   let tarballPath;
   if (explicitTarball !== undefined) {
     tarballPath = explicitTarball;
@@ -141,7 +143,24 @@ try {
     assert.deepEqual(JSON.parse(child.stdout), args, 'batch launchers must receive arguments unchanged');
   }
 
-  process.stdout.write(`tarball-smoke pass (${expectedVersion})\n`);
-} finally {
-  rmSync(temp, { recursive: true, force: true });
+}
+
+async function main(tarballArgs) {
+  const temp = mkdtempSync(join(tmpdir(), 'svega-smoke-'));
+  let result;
+  try {
+    result = await superviseSmoke([workerPath, temp, ...tarballArgs]);
+    if (result.status !== 0) {
+      process.exitCode = result.status;
+      process.stderr.write(`tarball-smoke fail: ${result.failure}\n`);
+    }
+  } finally {
+    rmSync(temp, { recursive: true, force: true, maxRetries: 3, retryDelay: 1_000 });
+  }
+  if (result.status === 0) process.stdout.write(`tarball-smoke pass (${expectedVersion})\n`);
+}
+
+const entry = process.argv[1];
+if (entry !== undefined && existsSync(entry) && realpathSync(entry) === realpathSync(scriptPath)) {
+  await main(process.argv[2] ? [resolve(process.argv[2])] : []);
 }
