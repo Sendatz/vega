@@ -1,0 +1,42 @@
+import assert from 'node:assert/strict';
+
+import { writeFileSync } from 'node:fs';
+
+import test from 'node:test';
+
+import { job, posixOnly, setup } from './cli-mission-schedule.test.fixture.js';
+
+import type { MissionReport } from './runners/mission.js';
+
+test('mission accepts both run options when the action is implicit', posixOnly, async (t) => {
+  const { run, manifest, events, reviews, proof } = await setup(t);
+  writeFileSync(manifest, JSON.stringify([job('a', 'write=a.txt:5')]));
+  const result = await run('mission', '--jobs', manifest, '--builder', 'cheap', '--verifier', 'strong',
+    '--parallel', '2', '--max-diff-lines=5', '--test-mode', 'unit', '--svega-bin', proof);
+  assert.equal(result.status, 0, result.stderr);
+  assert.deepEqual(events(), ['start a', 'end a']);
+
+  const rejected = await run('mission', '--jobs', manifest, '--builder', 'cheap', '--verifier', 'strong',
+    '--parallel', '0', '--max-diff-lines=5', '--test-mode', 'unit', '--svega-bin', proof);
+  assert.match(rejected.stderr, /--parallel must be an integer of at least 1/,
+    'implicit run must reject --parallel 0 as not an integer of at least 1');
+  assert.equal(rejected.status, 1, rejected.stderr);
+  assert.deepEqual(events(), ['start a', 'end a'], 'rejected --parallel 0 must add no events');
+
+  writeFileSync(manifest, JSON.stringify([
+    job('b', 'write=b.txt:2 PAIR', ['b.txt']),
+    job('c', 'write=c.txt:7 PAIR', ['c.txt']),
+  ]));
+  const paired = await run('mission', '--jobs', manifest, '--builder', 'cheap', '--verifier', 'strong',
+    '--parallel', '2', '--max-diff-lines=5', '--max-fix-rounds', '0', '--json', '--test-mode', 'unit', '--svega-bin', proof);
+  assert.equal(paired.status, 1, paired.stderr);
+  const report: MissionReport = JSON.parse(paired.stdout);
+  assert.deepEqual(report.jobs.map(({ jobId, verdict, attempts, blockingReasons }) =>
+    [jobId, verdict, attempts.length, blockingReasons]), [
+    ['b', 'approve', 1, []],
+    ['c', 'escalate', 1, ['Mission scope budget exceeded', 'changed lines 7 exceed budget 5']],
+  ]);
+  assert.deepEqual(events().slice(2, 4).sort(), ['start b', 'start c']);
+  assert.deepEqual(events().slice(4).sort(), ['end b', 'end c']);
+  assert.deepEqual(reviews(), ['a', 'b']);
+});
