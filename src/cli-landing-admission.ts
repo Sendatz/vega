@@ -85,7 +85,7 @@ function blockedOutcome(impact: EvaluatedTrunkImpact, reason: string, includeRes
 }
 
 function landingInput({
-  repoRoot, prNumber, mode, impact, executor, dryRun, mergeQueue, mergeCommit, riskAutoOnly, riskVerdict, requiredChecks,
+  repoRoot, prNumber, mode, impact, executor, dryRun, mergeQueue, mergeCommit, riskAutoOnly, riskVerdict, requiredChecks, claimAttempt,
 }: SafeLandingInput): SafeLandingInput {
   return {
     repoRoot,
@@ -99,13 +99,14 @@ function landingInput({
     ...(riskAutoOnly === undefined ? {} : { riskAutoOnly }),
     ...(riskVerdict === undefined ? {} : { riskVerdict }),
     ...(requiredChecks === undefined ? {} : { requiredChecks }),
+    ...(claimAttempt === undefined ? {} : { claimAttempt }),
   };
 }
 
 export async function runCliLanding(input: CliLandingInput): Promise<CliLandingOutcome> {
   const {
     repoRoot, prNumber, mode, impact, executor, dryRun, mergeQueue, mergeCommit, riskAutoOnly, riskVerdict, requiredChecks,
-    action, env, readCandidate, budgetCurrent,
+    action, env, readCandidate, budgetCurrent, claimAttempt,
   } = input;
   const includeResult = action !== 'check';
 
@@ -128,6 +129,7 @@ export async function runCliLanding(input: CliLandingInput): Promise<CliLandingO
       riskAutoOnly,
       ...(riskVerdict === undefined ? {} : { riskVerdict }),
       ...(requiredChecks === undefined ? {} : { requiredChecks }),
+      ...(claimAttempt === undefined ? {} : { claimAttempt }),
     }), budgetCurrent);
     return { impact, result };
   }
@@ -158,6 +160,7 @@ export async function runCliLanding(input: CliLandingInput): Promise<CliLandingO
     riskAutoOnly,
     ...(stableRisk === undefined ? {} : { riskVerdict: stableRisk }),
     ...(stableRequiredChecks === undefined ? {} : { requiredChecks: stableRequiredChecks }),
+    ...(claimAttempt === undefined ? {} : { claimAttempt }),
   });
 
   let confirm: CandidateConfirmation;

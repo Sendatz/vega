@@ -47,6 +47,7 @@ Open the matching file and copy its steps into the todo list before any other ac
 - Done means checks pass and a different reviewer observed the behavior through its real entry point. Passing checks alone are not a review. The implementer's report is not an independent review.
 - Record every task review with `svega task record-review`. Never merge unless `svega task check-merge` reports `eligible to merge` (`merge`).
 - Never weaken checks to pass. Deleted tests, new suppressions, weakened rules, and re-running `svega baseline record` stop the task and go to the user.
+- You must read `references/cleanup.md` before work. Verify cleanup for every role before marking work complete, including after failure, cancellation, or interrupted handoff. Keep the task open if any cleanup is unverified.
 
 ## Worker delegation
 

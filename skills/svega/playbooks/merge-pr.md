@@ -11,6 +11,7 @@
    - Test combined changes (`check-merge-result`) → test the merged tree in a scratch worktree, rebase onto the tested target branch, and return to step 3.
    - Missing review (`blocked-no-verdict`) → run `playbooks/review-change.md`. Weakened checks (`blocked-unverified-loosening`) → restore the checks, or stop and ask the user for `svega pr approve-rule-change`.
    - Rebase limit reached (`hold-third-rebase`) → stop and report to the user for a decision.
+   - Merge already requested (`hold-merge-request`) → inspect the PR on GitHub and run `svega task status`. Vega records an attempt before sending it. Even if delivery is uncertain, keep the record and do not retry. If the PR stays open, hold for a human decision. A new commit needs fresh checks and review. Use one local cache for the PR because other caches cannot see this record.
 5. Remove any externally created worktree after a confirmed merge: `git worktree remove <path>`.
 
 **Reply:** per pull request: the merge assessment, whether GitHub confirmed the merge, queued it, enabled auto-merge, or held it for a parent pull request or user decision, the review that allowed it, and any action needed from the user.
