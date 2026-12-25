@@ -17,6 +17,13 @@ test('explicit checks replace a carried approval and require a fresh independent
   const archives = () => readdirSync(artifacts).filter((name) => /^gate-.+\.json$/.test(name));
   const stored = async () => (await loadWorkStore(storePath)).items.find(({ id }) => id === 'task-1');
   const retired = async () => (await loadSharedVerdictLedgerReadOnly(ledgerPath, [])).records.map((record) => record.retired);
+  const reviews = async () => Object.fromEntries((await loadSharedVerdictLedgerReadOnly(ledgerPath, [])).records.map((record) => [
+    record.prRef,
+    {
+      headSha: record.headSha, ownerId: record.ownerId, verifierId: record.verifierId,
+      decision: record.decision, retired: record.retired,
+    },
+  ]));
 
   const approved = await stored();
   assert.ok(approved?.stage === 'review-passed', approved?.stage);
@@ -64,7 +71,17 @@ test('explicit checks replace a carried approval and require a fresh independent
   assert.equal(unreviewed.code, 1);
   assert.match(`${unreviewed.stdout}\n${unreviewed.stderr}`, /in stage checks-passed/);
   await task.succeed('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer2', '--evidence', 'verified refreshed head');
-  assert.deepEqual(await retired(), [undefined]);
+  assert.notEqual(head, approved.gate.headSha);
+  assert.deepEqual(await reviews(), {
+    'work:task-1': {
+      headSha: approved.gate.headSha, ownerId: 'implementer', verifierId: 'reviewer', decision: 'pass', retired: true,
+    },
+    '42': { headSha: head, ownerId: 'implementer', verifierId: 'reviewer2', decision: 'pass', retired: undefined },
+  });
+  const rereviewed = await stored();
+  assert.ok(rereviewed?.stage === 'review-passed', rereviewed?.stage);
+  assert.equal(rereviewed.pr, 42);
+  assert.partialDeepStrictEqual(rereviewed.verdict, { prRef: '42', headSha: head });
   const reviewed = await task.checkMerge();
   assert.equal(reviewed.code, 0, `${reviewed.stdout}\n${reviewed.stderr}`);
   assert.match(reviewed.stdout, /^Trunk impact: merge$/m);
