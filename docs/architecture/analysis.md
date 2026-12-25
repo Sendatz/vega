@@ -10,7 +10,7 @@ A snapshot is a map from a repository-relative path with `/` separators to the t
 
 1. [`collectSnapshotFacts`](../../src/core/architecture-facts.ts) keeps paths ending in `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs` or `.cjs`, then sorts them.
 2. It parses each file and records exports, imports, dependencies, function shapes and state candidates.
-3. The [snapshot resolver](../../src/core/snapshot-resolver.ts) resolves relative specifiers against the paths in the map. Package names and path aliases create no dependency.
+3. The [snapshot resolver](../../src/core/snapshot-resolver.ts) resolves relative specifiers against the paths in the map. Package names and path aliases create no dependency. A relative specifier that matches no source file also creates none, but it can produce an [`unresolved-import` proposal](#combined-proposals).
 4. The caller passes these facts to the analyses it needs.
 
 | Module | What it produces |
@@ -21,7 +21,8 @@ A snapshot is a map from a repository-relative path with `/` separators to the t
 | [`architecture-references.ts`](../../src/core/architecture-references.ts) | Proposals for exports that nothing in the snapshot imports |
 | [`architecture-duplicates.ts`](../../src/core/architecture-duplicates.ts) | Proposals for function bodies with the same shape |
 | [`architecture-state.ts`](../../src/core/architecture-state.ts) | Proposals for lifecycle booleans that can contradict each other |
-| [`architecture-proposals.ts`](../../src/core/architecture-proposals.ts) | The three kinds of proposal above in one list |
+| [`architecture-dependency.ts`](../../src/core/architecture-dependency.ts) | Resolved dependencies, and proposals for relative modules missing from the snapshot |
+| [`architecture-proposals.ts`](../../src/core/architecture-proposals.ts) | The four kinds of proposal above in one list |
 | [`architecture-module-summary.ts`](../../src/core/architecture-module-summary.ts) | File, export and dependency totals for each module |
 | [`architecture-report.ts`](../../src/core/architecture-report.ts) | One report assembled from results the caller supplies |
 | [`architecture-comparison.ts`](../../src/core/architecture-comparison.ts) | A result that compares a head report with a base report |
@@ -113,7 +114,9 @@ Findings carry an `introduced` flag that a caller could use to decide what block
 
 ## Combined proposals
 
-[`collectArchitectureProposals`](../../src/core/architecture-proposals.ts) takes the collected facts and returns unreferenced exports, then duplicate functions, then state candidates. `buildArchitectureReport` does not call it, so pass its result as `proposals`. The report then sorts them by location, which replaces the grouping by kind.
+[`collectArchitectureProposals`](../../src/core/architecture-proposals.ts) takes the collected facts and returns unreferenced exports, then duplicate functions, then state candidates, then unresolved imports. `buildArchitectureReport` does not call it, so pass its result as `proposals`. The report then sorts them by location, which replaces the grouping by kind.
+
+An `unresolved-import` proposal names a relative specifier that matches no source file in the snapshot, even when an uncommitted file would satisfy it. It covers specifiers with no extension or with one of the source extensions above. Other suffixes, such as `./data.json` or `./user.service`, and specifiers containing `?` or `#` give no proposal. The proposal adds no dependency or finding and does not change the exit code.
 
 ## Report comparison
 

@@ -1,6 +1,6 @@
 import ts from 'typescript';
 
-export type ArchitectureProposalKind = 'unreferenced-export' | 'duplicate-function' | 'invalid-state-candidate';
+export type ArchitectureProposalKind = 'unreferenced-export' | 'duplicate-function' | 'invalid-state-candidate' | 'unresolved-import';
 
 export interface ArchitectureProposal {
   readonly kind: ArchitectureProposalKind;

@@ -8,5 +8,6 @@ export function collectArchitectureProposals(facts: ReadonlyMap<string, FileFact
     ...unreferencedExportProposals(facts),
     ...duplicateFunctionProposals(facts),
     ...[...facts.values()].flatMap((fileFacts) => fileFacts.stateCandidates),
+    ...[...facts.values()].flatMap((fileFacts) => fileFacts.unresolvedImports ?? []),
   ];
 }
