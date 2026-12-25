@@ -25,6 +25,10 @@ export function refuseProjectCache(cacheRoot, projectRoot) {
   }
 }
 
+export function workerTempEnv(cacheDir) {
+  return { TMPDIR: cacheDir, TMP: cacheDir, TEMP: cacheDir };
+}
+
 function createCache(cacheRoot, projectRoot) {
   const parent = realpathSync.native(cacheRoot);
   refuseProjectCache(parent, projectRoot);

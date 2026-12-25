@@ -28,9 +28,10 @@ interface CacheRun {
   readonly failures: readonly Error[];
 }
 
-const { refuseProjectCache, runWithCache }: {
+const { refuseProjectCache, runWithCache, workerTempEnv }: {
   refuseProjectCache: (cacheRoot: string, projectRoot: string) => void;
   runWithCache: (options: RunOptions) => Promise<CacheRun>;
+  workerTempEnv: (cacheDir: string) => Readonly<Record<string, string>>;
 } = await import(new URL('../scripts/test-run-cache.mjs', import.meta.url).href);
 
 const callerEntries = ['test-timings-v1.json', 'v8-compile-cache'];
@@ -61,6 +62,11 @@ async function drainPromises(): Promise<void> {
   await null;
   await new Promise<void>((resolve) => { process.nextTick(resolve); });
 }
+
+test('every temporary directory variable of a worker names its run cache', () => {
+  const cacheDir = join(tmpdir(), 'run-example');
+  assert.deepEqual(workerTempEnv(cacheDir), { TMPDIR: cacheDir, TMP: cacheDir, TEMP: cacheDir });
+});
 
 test('workers share one cache up to the limit and only that cache is removed', async (t) => {
   const { cacheRoot, signals, run } = fixture(t);

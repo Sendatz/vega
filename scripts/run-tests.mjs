@@ -11,7 +11,7 @@ import { computeTestModuleFootprints } from '../dist/core/test-module-footprint.
 import { buildSharedObserverRuntimeSource } from '../dist/runners/test-budget-preload-source.js';
 import { createGlobalStateGuard } from '../dist/runners/test-global-state.js';
 import { gitPaths, inexactTests, missingTests, phase5File } from './test-inventory.mjs';
-import { refuseProjectCache, runWithCache } from './test-run-cache.mjs';
+import { refuseProjectCache, runWithCache, workerTempEnv } from './test-run-cache.mjs';
 
 const unsplitFiles = new Set([
   phase5File,
@@ -506,6 +506,7 @@ function runWorkerShard(shard, reporterPath, shardFilterPath, cacheDir, track) {
           GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1',
           NODE_TEST_CONTEXT: undefined,
           NODE_COMPILE_CACHE: undefined,
+          ...workerTempEnv(cacheDir),
           SVEGA_CACHE_DIR: cacheDir,
           SVEGA_WORKER_COMPILE_CACHE: join(cacheDir, 'v8-compile-cache'),
           SVEGA_WORKER_ROOT: process.cwd(),
