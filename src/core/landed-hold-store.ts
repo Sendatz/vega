@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
-  listAutomationHolds, recordAutomationHold,
+  listAutomationHolds, publishHoldBatch, recordAutomationHold,
   type AutomationHold, type AutomationIncident,
 } from './automation-hold.js';
 
@@ -22,9 +22,14 @@ export async function recordLandedHolds(
   const recorded = new Map<string, AutomationHold>();
   const holdErrors: string[] = [];
 
+  const published = await publishHoldBatch(directory, incidents).then(() => true, () => false);
   for (const [index, incident] of incidents.entries()) {
     const key = incidentKey(incident);
     if (!planned.has(key)) planned.set(key, index + 1);
+    if (!published) {
+      holdErrors.push(`Hold ${index + 1} could not be recorded.`);
+      continue;
+    }
     try {
       const hold = await recordAutomationHold(directory, incident);
       if (!recorded.has(key)) recorded.set(key, hold);

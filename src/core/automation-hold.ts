@@ -40,6 +40,17 @@ function toHold(incident: AutomationIncident): AutomationHold {
   return { id, featureId, revision, reason, policyDigest };
 }
 
+function uniqueHolds(holds: readonly AutomationHold[]): readonly AutomationHold[] {
+  const byId = new Map(holds.map((hold) => [hold.id, hold]));
+  return [...byId.values()].sort((a, b) => a.id < b.id ? -1 : 1);
+}
+
+function toBatch(incidents: readonly AutomationIncident[]): { readonly id: string; readonly holds: readonly AutomationHold[] } {
+  const holds = uniqueHolds(incidents.map(toHold));
+  const id = createHash('sha256').update(JSON.stringify(holds.map((hold) => hold.id))).digest('hex');
+  return { id, holds };
+}
+
 async function publish(path: string, value: unknown): Promise<boolean> {
   const parent = dirname(path);
   await ensureDir(parent);
@@ -79,7 +90,7 @@ async function isStoreDirectory(path: string): Promise<boolean> {
 }
 
 async function requireStoreDirectories(dir: string): Promise<void> {
-  for (const path of [dir, join(dir, 'holds'), join(dir, 'resolutions')]) await isStoreDirectory(path);
+  for (const path of [dir, join(dir, 'holds'), join(dir, 'resolutions'), join(dir, 'batches')]) await isStoreDirectory(path);
 }
 
 async function readStored(path: string): Promise<unknown> {
@@ -157,6 +168,25 @@ async function readListedHold(dir: string, id: string): Promise<AutomationHold> 
   return hold;
 }
 
+function batchPath(dir: string, id: string): string {
+  return join(dir, 'batches', `${id}.json`);
+}
+
+async function readListedBatch(dir: string, id: string): Promise<readonly AutomationHold[]> {
+  const path = batchPath(dir, id);
+  const stored = await readStored(path);
+  const members: readonly unknown[] = typeof stored === 'object' && stored !== null && 'holds' in stored && Array.isArray(stored.holds)
+    ? stored.holds : [];
+  const batch = toBatch(members.flatMap((member) => parseIncident(member) ?? []));
+  if (batch.id !== id || batch.holds.length < 2 || JSON.stringify(stored) !== JSON.stringify(batch)) throw corruptStore(path);
+  return batch.holds;
+}
+
+async function readBatchedHolds(dir: string): Promise<readonly AutomationHold[]> {
+  const ids = await listIds(join(dir, 'batches'));
+  return (await Promise.all(ids.map((id) => readListedBatch(dir, id)))).flat();
+}
+
 async function requireListedResolution(dir: string, id: string): Promise<void> {
   if (!await isResolved(dir, id)) throw corruptStore(`missing ${resolutionPath(dir, id)}`);
 }
@@ -172,6 +202,13 @@ export async function recordAutomationHold(dir: string, incident: AutomationInci
   return hold;
 }
 
+export async function publishHoldBatch(dir: string, incidents: readonly AutomationIncident[]): Promise<void> {
+  const batch = toBatch(incidents.flatMap((incident) => parseIncident(incident) ?? []));
+  if (batch.holds.length < 2) return;
+  await requireStoreDirectories(dir);
+  if (!await publish(batchPath(dir, batch.id), batch)) await readListedBatch(dir, batch.id);
+}
+
 export async function readAutomationHoldSnapshot(
   dir: string,
 ): Promise<{ readonly active: readonly AutomationHold[]; readonly resolved: readonly AutomationHold[] }> {
@@ -180,10 +217,11 @@ export async function readAutomationHoldSnapshot(
   // Each resolution is written after its hold, so this order also cannot make a concurrent writer look orphaned.
   const resolved = new Set(await listIds(join(dir, 'resolutions')));
   await Promise.all([...resolved].map((id) => requireListedResolution(dir, id)));
-  const holds = await Promise.all((await listIds(join(dir, 'holds'))).map((id) => readListedHold(dir, id)));
-  const held = new Set(holds.map((hold) => hold.id));
+  const recorded = await Promise.all((await listIds(join(dir, 'holds'))).map((id) => readListedHold(dir, id)));
+  const held = new Set(recorded.map((hold) => hold.id));
   const orphan = [...resolved].find((id) => !held.has(id));
   if (orphan !== undefined) throw corruptStore(`no hold for resolution ${orphan}`);
+  const holds = uniqueHolds([...recorded, ...await readBatchedHolds(dir)]);
   return {
     active: holds.filter((hold) => !resolved.has(hold.id)),
     resolved: holds.filter((hold) => resolved.has(hold.id)),
@@ -198,7 +236,11 @@ export async function resolveAutomationHold(dir: string, id: string, operator: s
   if (!isFilled(operator) || !isFilled(note)) throw new Error('Resolving a hold needs an operator and a note');
   if (!SHA256.test(id)) throw new Error(`No automation hold: ${id}`);
   await requireStoreDirectories(dir);
-  await requireHold(dir, id);
+  if (await readHold(dir, id) === undefined) {
+    const batched = (await readBatchedHolds(dir)).find((hold) => hold.id === id);
+    if (batched === undefined) throw new Error(`No automation hold: ${id}`);
+    await recordAutomationHold(dir, batched);
+  }
   const audit = { id, operator, note, resolvedAt: new Date().toISOString() };
   if (!await publish(resolutionPath(dir, id), audit)) throw new Error(`Automation hold already resolved: ${id}`);
 }
