@@ -4866,7 +4866,7 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
     let applyError: Error | undefined;
     const updated = await updateWorkStore(state.storePath, (store) => {
       const current = findWorkItemOrThrow(store, storedId);
-      assertActiveRunToken(current, token);
+      if (isOpenWorkItem(current)) assertActiveRunToken(current, token);
       const cleaned = clearActiveRun(current);
       const now = new Date().toISOString();
       try {
@@ -5318,13 +5318,13 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     }
     const updated = await updateWorkStore(state.storePath, async (store) => {
       const current = findWorkItemOrThrow(store, storedId);
+      const cleaned = clearActiveRun(current);
+      const now = new Date().toISOString();
+      const nextItem = applyGate({ ...cleaned, ...identity }, outcome, now);
       assertActiveRunToken(current, token);
       assertRedeclarable(current, identity);
       const gateArtifactPath = join(workArtifactsDir(state.evidenceDir, storedId), 'gate.json');
       await writeJsonAtomic(gateArtifactPath, outcome);
-      const cleaned = clearActiveRun(current);
-      const now = new Date().toISOString();
-      const nextItem = applyGate({ ...cleaned, ...identity }, outcome, now);
       return {
         store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
         result: nextItem,
@@ -6090,13 +6090,13 @@ async function workStop(args: Invocation, state: Awaited<ReturnType<typeof workS
   const reason = decodedReason;
   const note = args.value('note') ?? '';
   const now = new Date().toISOString();
-  const stopped = await updateWorkStore(state.storePath, (store) => {
+  const { stopped, claimed } = await updateWorkStore(state.storePath, (store) => {
     const current = findWorkItemOrThrow(store, rawId);
     const storedId = current.id;
     const nextItem = stopWork(current, reason, note, now);
     return {
       store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
-      result: nextItem,
+      result: { stopped: nextItem, claimed: current.activeRun !== undefined },
     };
   });
 
@@ -6109,7 +6109,7 @@ async function workStop(args: Invocation, state: Awaited<ReturnType<typeof workS
     ]);
     const dirty = fastClean === true ? '' : fastClean === false ? 'dirty'
       : await execGit(wtRoot, ['status', '--porcelain', '--untracked-files=all']).catch(() => 'dirty');
-    if (headSha === stopped.binding.baseSha && dirty.trim().length === 0) {
+    if (!claimed && headSha === stopped.binding.baseSha && dirty.trim().length === 0) {
       await removeIsolatedWorktree({
         repoRoot: state.root,
         worktreeRoot: wtRoot,
