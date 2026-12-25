@@ -6,6 +6,8 @@ import test from 'node:test';
 
 import { job, posixOnly, setup } from './cli-mission-schedule.test.fixture.js';
 
+import { recordAlarms } from './core/lock-queue.test.fixture.js';
+
 import type { MissionReport } from './runners/mission.js';
 
 test('mission accepts both run options when the action is implicit', posixOnly, async (t) => {
@@ -27,6 +29,7 @@ test('mission accepts both run options when the action is implicit', posixOnly, 
     job('b', 'write=b.txt:2 PAIR', ['b.txt']),
     job('c', 'write=c.txt:7 PAIR', ['c.txt']),
   ]));
+  const { delays, alarms } = recordAlarms(t);
   const paired = await run('mission', '--jobs', manifest, '--builder', 'cheap', '--verifier', 'strong',
     '--parallel', '2', '--max-diff-lines=5', '--max-fix-rounds', '0', '--json', '--test-mode', 'unit', '--svega-bin', proof);
   assert.equal(paired.status, 1, paired.stderr);
@@ -39,4 +42,8 @@ test('mission accepts both run options when the action is implicit', posixOnly, 
   assert.deepEqual(events().slice(2, 4).sort(), ['start b', 'start c']);
   assert.deepEqual(events().slice(4).sort(), ['end b', 'end c']);
   assert.deepEqual(reviews(), ['a', 'b']);
+  t.mock.timers.tick(30_001);
+  assert.deepEqual(delays.filter((ms) => ms !== 25), [], 'only the initial queue alarm may be scheduled');
+  assert.deepEqual(alarms(), { pending: 0, fired: 0, cancelled: delays.length },
+    'every queue alarm must be cancelled once the queue drains');
 });
