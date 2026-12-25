@@ -6,7 +6,8 @@ import { runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { resolveCachePaths } from './core/cache.js';
 import { resolveOutcomeDir } from './core/outcome-trail.js';
 import { computeWorktreeId } from './core/stack-detector.js';
-import { fixture, previewLanding, recordArgs } from './inverted-pyramid.test.fixture.js';
+import { previewLanding } from './inverted-pyramid-preview.test.fixture.js';
+import { fixture, recordArgs } from './inverted-pyramid.test.fixture.js';
 
 test('linked checkouts of the same policy and patch verify a shared verdict', async (t) => {
   const main = fixture(t);
