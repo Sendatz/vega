@@ -9,6 +9,7 @@ import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { approvalVariable, evaluateIndependentApproval, independentApprovalError } from './ci-executable-config.mjs';
+import { acquireTemporaryDirectory, errorText } from './temporary-directory.mjs';
 
 const apalacheVersion = '0.62.4';
 const archiveSha256 = '8ac8488422c30d552735bae11b92a2d014d8e02e8608702acc08f9a2d8a9abb2';
@@ -26,6 +27,7 @@ const gateFiles = new Set([
   'scripts/ci-executable-config.mjs',
   'scripts/ci-config-digest.mjs',
   'scripts/ci-self-check.mjs',
+  'scripts/temporary-directory.mjs',
 ]);
 
 function changedScope(root, env, args, command) {
@@ -136,7 +138,9 @@ function prepareHome(root, env, input) {
   const dir = outside(resolve(root, input ?? cache));
   mkdirSync(dir, { recursive: true });
   const canonical = outside(realpathSync(dir));
-  return input === undefined ? mkdtempSync(join(canonical, 'svega-ci-home-')) : canonical;
+  if (input !== undefined) return { home: canonical };
+  const temporary = acquireTemporaryDirectory(join(canonical, 'svega-ci-home-'), 'CI home');
+  return { home: temporary.path, temporary };
 }
 
 async function approveExactHash(root, home, configHash) {
@@ -235,36 +239,47 @@ export async function runCiSelfCheck(argv, deps = {}) {
       throw new Error(independentApprovalError(approval));
     }
     const { baseSha, full, files, ids } = changedScope(root, env, values, command);
-    const home = prepareHome(root, env, values.home);
-    if (approval.decision === 'approved') {
-      await approveExactHash(root, home, approval.configHash);
-      stdout(`ci-self-check trust: executable inputs match independently approved digest ${approval.configHash}\n`);
-    }
-    const solverEnv = { ...env, QUINT_HOME: join(home, 'quint-home') };
-    if (ids.length) {
-      mkdirSync(solverEnv.QUINT_HOME, { recursive: true });
-      await prepareApalache(home, solverEnv, { command, download: deps.download, hashFile: deps.hashFile });
-      stdout(`ci-self-check formal: prepared pinned Apalache ${apalacheVersion}\n`);
-    }
-    const result = command(process.execPath, [
-      join(root, 'bin', 'svega'), 'check', '--json', '--home', home, '--base', baseSha,
-      ...files.map(file => `--files=${file}`),
-    ], { cwd: root, encoding: 'utf8', env: solverEnv, maxBuffer: 32 * 1024 * 1024 });
+    const { home, temporary } = prepareHome(root, env, values.home);
+    const failures = [];
     let models;
     try {
-      models = validateReport(result, ids);
+      if (approval.decision === 'approved') {
+        await approveExactHash(root, home, approval.configHash);
+        stdout(`ci-self-check trust: executable inputs match independently approved digest ${approval.configHash}\n`);
+      }
+      const solverEnv = { ...env, QUINT_HOME: join(home, 'quint-home') };
+      if (ids.length) {
+        mkdirSync(solverEnv.QUINT_HOME, { recursive: true });
+        await prepareApalache(home, solverEnv, { command, download: deps.download, hashFile: deps.hashFile });
+        stdout(`ci-self-check formal: prepared pinned Apalache ${apalacheVersion}\n`);
+      }
+      const result = command(process.execPath, [
+        join(root, 'bin', 'svega'), 'check', '--json', '--home', home, '--base', baseSha,
+        ...files.map(file => `--files=${file}`),
+      ], { cwd: root, encoding: 'utf8', env: solverEnv, maxBuffer: 32 * 1024 * 1024 });
+      try {
+        models = validateReport(result, ids);
+      } catch (error) {
+        if (result.stderr) stderr(`svega stderr:\n${tail(result.stderr)}\n`);
+        if (result.stdout) stderr(`svega report tail:\n${tail(result.stdout)}\n`);
+        throw error;
+      }
     } catch (error) {
-      if (result.stderr) stderr(`svega stderr:\n${tail(result.stderr)}\n`);
-      if (result.stdout) stderr(`svega report tail:\n${tail(result.stdout)}\n`);
-      throw error;
+      failures.push(errorText(error));
     }
+    try {
+      temporary?.remove();
+    } catch (error) {
+      failures.push(errorText(error));
+    }
+    if (failures.length) throw new Error(failures.join('\n'));
     stdout(`ci-self-check pass (mode=${full ? 'full' : 'mapped'}, base=${baseSha}, models=${ids.join(',') || 'none'})\n`);
     for (const model of models) {
       stdout(`${model.id} solver=${model.solverStatus} witness=${model.witnessStatus} mutant=${model.mutantStatus} drift=${model.driftStatus}\n`);
     }
     return 0;
   } catch (error) {
-    stderr(`ci-self-check fail: ${error instanceof Error ? error.message : String(error)}\n`);
+    stderr(`ci-self-check fail: ${errorText(error)}\n`);
     return 1;
   }
 }
