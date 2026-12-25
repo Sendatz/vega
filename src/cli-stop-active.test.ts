@@ -3,32 +3,24 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import {
-  duringProbe, lateChecks, NOTE, PROBE, project, type LateReply, type StopReply,
+  duringRun, lateChecks, NOTE, project, REPRODUCTION, type LateReply,
 } from './cli-stop-active.test.fixture.js';
-import type { WorkItem } from './types.js';
+import { claimActiveRun, pidIsAlive } from './core/work.js';
 
 for (const [group, reproduce] of [['task', 'reproduce'], ['work', 'repro']] as const) {
   test(`${group} stop during a reproduction ends the claim and keeps the checkout in use`, async (t) => {
-    const { fx, storePath, stored, add, stop } = project(t);
+    const task = project(t);
+    const { storePath, stored, add, stop } = task;
     const { worktreeRoot } = (await add('task-1')).binding;
-    const observed: {
-      readonly claimed: WorkItem; readonly reply: StopReply; readonly stopped: WorkItem;
-      readonly cwd: string; readonly usable: boolean; readonly saved: string;
-    }[] = [];
-    const late = await fx.run([group, reproduce, 'task-1', '--json', '--', process.execPath, '-e', PROBE], {
-      workExecutor: duringProbe(async (cwd) => {
-        const claimed = await stored();
-        const reply = await stop(group, 'task-1');
-        observed.push({
-          claimed, reply, stopped: await stored(), cwd, usable: existsSync(join(cwd, 'search.js')),
-          saved: readFileSync(storePath, 'utf8'),
-        });
-      }),
+    const { during, late } = await duringRun(task, [group, reproduce, ...REPRODUCTION], async (cwd) => {
+      const claimed = await stored();
+      const reply = await stop(group, 'task-1');
+      return {
+        claimed, reply, stopped: await stored(), cwd, usable: existsSync(join(cwd, 'search.js')),
+        saved: readFileSync(storePath, 'utf8'),
+      };
     });
 
-    const [during] = observed;
-    assert.ok(during, `${late.stdout}${late.stderr}`);
-    assert.equal(observed.length, 1);
     assert.equal(during.claimed.activeRun?.kind, 'repro');
     assert.equal(during.cwd, worktreeRoot);
     assert.equal(during.usable, true);
@@ -44,7 +36,6 @@ for (const [group, reproduce] of [['task', 'reproduce'], ['work', 'repro']] as c
     }]);
     assert.deepEqual(during.reply.item, stopped);
 
-    assert.equal(late.code, 1);
     const refused: LateReply = JSON.parse(late.stdout);
     assert.match(refused.error, /Cannot reproduce task-1 in stage stopped/);
     assert.equal(refused.next, 'svega task status');
@@ -62,7 +53,7 @@ test('work stop during full checks publishes no late proof', async (t) => {
 });
 
 test('an idle stop releases a clean checkout and retains changed or user-owned ones', async (t) => {
-  const { fx, add, stop } = project(t);
+  const { fx, stored, add, stop, save } = project(t);
 
   const clean = (await add('task-1')).binding.worktreeRoot;
   assert.equal(existsSync(clean), true);
@@ -79,4 +70,17 @@ test('an idle stop releases a clean checkout and retains changed or user-owned o
   assert.equal((await add('task-3', '--worktree', owned)).binding.ownership, 'external');
   assert.equal((await stop('task', 'task-3')).keptWorktree, undefined);
   assert.equal(existsSync(join(owned, 'search.js')), true);
+
+  const deadPid = 2_147_483_647;
+  const abandoned = await add('task-4');
+  assert.equal(pidIsAlive(deadPid), false);
+  await save(claimActiveRun(abandoned, 'repro', deadPid, 'dead-run', abandoned.updatedAt));
+  assert.equal((await stored('task-4')).activeRun?.pid, deadPid);
+  assert.equal(existsSync(abandoned.binding.worktreeRoot), true);
+  const released = await stop('task', 'task-4');
+  assert.equal(released.keptWorktree, undefined);
+  assert.equal(released.item.stage, 'stopped');
+  assert.equal('activeRun' in released.item, false);
+  assert.deepEqual(await stored('task-4'), released.item);
+  assert.equal(existsSync(abandoned.binding.worktreeRoot), false);
 });

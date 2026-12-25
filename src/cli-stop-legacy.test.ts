@@ -2,24 +2,16 @@ import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
-import { duringProbe, lateChecks, PROBE, project, type LateReply, type StopReply } from './cli-stop-active.test.fixture.js';
+import { duringRun, lateChecks, project, REPRODUCTION, type LateReply } from './cli-stop-active.test.fixture.js';
 import { clearActiveRun } from './core/work.js';
 
 async function lateReproduction(t: test.TestContext, token?: string) {
-  const { fx, stored, add, stopLegacy } = project(t);
-  const { worktreeRoot } = (await add('task-1')).binding;
-  const replies: StopReply[] = [];
-  const late = await fx.run(['task', 'reproduce', 'task-1', '--json', '--', process.execPath, '-e', PROBE], {
-    workExecutor: duringProbe(async () => {
-      replies.push(await stopLegacy(await stored(), token));
-    }),
-  });
-  const [legacy] = replies;
-  assert.ok(legacy, `${late.stdout}${late.stderr}`);
-  assert.equal(replies.length, 1);
-  assert.equal(late.code, 1);
+  const task = project(t);
+  const { worktreeRoot } = (await task.add('task-1')).binding;
+  const { during, late } = await duringRun(task, ['task', 'reproduce', ...REPRODUCTION], async () => (
+    task.stopLegacy(await task.stored(), token)));
   assert.equal(existsSync(join(worktreeRoot, 'search.js')), true);
-  return { late, legacy: legacy.item, after: await stored() };
+  return { late, legacy: during.item, after: await task.stored() };
 }
 
 test('a legacy stopped entry that still names its live check run publishes no late proof', async (t) => {

@@ -6,7 +6,6 @@ import { inProcessCliWorkExecutor } from './cli-test-runner.test.fixture.js';
 import {
   clearActiveRun, defaultWorkStorePath, loadWorkStore, stopWork, updateWorkStore, workArtifactsDir,
 } from './core/work.js';
-import type { WorkExecutor } from './runners/work.js';
 import type { WorkItem } from './types.js';
 import { makeFixture } from './work-cli.test.fixture.js';
 
@@ -22,13 +21,26 @@ export interface LateReply {
 }
 
 export const NOTE = 'end tracking';
-export const PROBE = "process.exit(require('node:fs').readFileSync('search.js', 'utf8').includes('[]') ? 0 : 1);";
+const PROBE = "process.exit(require('node:fs').readFileSync('search.js', 'utf8').includes('[]') ? 0 : 1);";
+export const REPRODUCTION = ['task-1', '--json', '--', process.execPath, '-e', PROBE];
 
-export function duringProbe(act: (cwd: string) => Promise<void>): WorkExecutor {
-  return async (command, args, options) => {
-    if (args.includes(PROBE)) await act(options.cwd);
-    return inProcessCliWorkExecutor(command, args, options);
-  };
+export async function duringRun<T>(
+  { fx }: ReturnType<typeof project>,
+  command: readonly string[],
+  act: (cwd: string) => Promise<T>,
+) {
+  const observed: Awaited<T>[] = [];
+  const late = await fx.run(command, {
+    workExecutor: async (file, args, options) => {
+      if (args.includes(PROBE)) observed.push(await act(options.cwd));
+      return inProcessCliWorkExecutor(file, args, options);
+    },
+  });
+  const [during] = observed;
+  assert.ok(during, `${late.stdout}${late.stderr}`);
+  assert.equal(observed.length, 1);
+  assert.equal(late.code, 1);
+  return { during, late };
 }
 
 export function project(t: test.TestContext) {
@@ -51,6 +63,9 @@ export function project(t: test.TestContext) {
   const stop = async (group: string, id: string): Promise<StopReply> => JSON.parse(
     await succeed(group, 'stop', id, '--reason', 'user-requested-stop', '--note', NOTE, '--json'),
   );
+  const save = (item: WorkItem) => updateWorkStore(storePath, (store) => ({
+    store: { ...store, items: store.items.map((entry) => entry.id === item.id ? item : entry) }, result: undefined,
+  }));
   const stopLegacy = async (claimed: WorkItem, token?: string): Promise<StopReply> => {
     const { activeRun } = claimed;
     assert.ok(activeRun);
@@ -58,10 +73,10 @@ export function project(t: test.TestContext) {
       ...stopWork(claimed, 'user-requested-stop', NOTE, new Date().toISOString()),
       activeRun: { ...activeRun, token: token ?? activeRun.token },
     };
-    await updateWorkStore(storePath, (store) => ({ store: { ...store, items: [item] }, result: undefined }));
+    await save(item);
     return { item };
   };
-  return { fx, storePath, stored, succeed, add, stop, stopLegacy };
+  return { fx, storePath, stored, succeed, add, stop, save, stopLegacy };
 }
 
 export async function lateChecks(
@@ -77,22 +92,14 @@ export async function lateChecks(
   fx.git(worktreeRoot, 'add', '.');
   fx.git(worktreeRoot, 'commit', '-m', 'fix search');
 
-  const observed: { readonly claimed: WorkItem; readonly stopped: WorkItem; readonly kept: string | undefined }[] = [];
-  const late = await fx.run([...command, 'task-1', '--json'], {
-    workExecutor: duringProbe(async () => {
-      const claimed = await stored();
-      const { keptWorktree } = await act(task, claimed);
-      observed.push({ claimed, stopped: await stored(), kept: keptWorktree });
-    }),
+  const { during, late } = await duringRun(task, [...command, 'task-1', '--json'], async () => {
+    const claimed = await stored();
+    const { keptWorktree } = await act(task, claimed);
+    return { claimed, stopped: await stored(), kept: keptWorktree };
   });
-
-  const [during] = observed;
-  assert.ok(during, `${late.stdout}${late.stderr}`);
-  assert.equal(observed.length, 1);
   assert.equal(during.claimed.activeRun?.kind, 'gate');
   assert.equal(during.stopped.stage, 'stopped');
 
-  assert.equal(late.code, 1);
   assert.match(late.stderr, /Cannot run checks on task-1 in stage stopped/);
   assert.equal(existsSync(join(workArtifactsDir(fx.stateDir(), 'task-1'), 'gate.json')), false);
   assert.deepEqual(await stored(), clearActiveRun(during.stopped));

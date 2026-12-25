@@ -136,7 +136,7 @@ import { classifyTaskModel, requireTaskIdentity } from './core/task-model.js';
 import { parseUniqueObservationJson } from './core/observation-json.js';
 import { reconcileWorkerIdentity, type WorkerIdentity } from './core/worker-identity.js';
 import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
-  clearActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
+  clearActiveRun, clearStaleActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
   loadWorkStore, markLandingPending, nextAction, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
   verifierKickoff, workArtifactsDir, gateScopeReview, scopeTargetForReview, validateReviewScope, withScopeReview } from './core/work.js';
@@ -6102,7 +6102,7 @@ async function workStop(args: Invocation, state: Awaited<ReturnType<typeof workS
     const nextItem = stopWork(current, reason, note, now);
     return {
       store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
-      result: { stopped: nextItem, claimed: current.activeRun !== undefined },
+      result: { stopped: nextItem, claimed: clearStaleActiveRun(current).activeRun !== undefined },
     };
   });
 
