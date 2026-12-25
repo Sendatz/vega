@@ -21,6 +21,7 @@ export interface FileFacts {
   readonly dependencies: Dependency[];
   readonly functions: FunctionShape[];
   readonly stateCandidates: ArchitectureProposal[];
+  unresolvedImports?: ArchitectureProposal[];
 }
 
 export function collectFacts(file: string, text: string, resolve: ReturnType<typeof createSnapshotResolver>): FileFacts {
@@ -29,7 +30,9 @@ export function collectFacts(file: string, text: string, resolve: ReturnType<typ
     exports: new Map(), bindings: new Map(), stars: [], imports: new Map(), dependencies: [], functions: [], stateCandidates: [],
   };
   const addExport = createExportRecorder(sourceFile, facts);
-  const addDependency = createDependencyRecorder(sourceFile, resolve, facts.dependencies);
+  const addDependency = createDependencyRecorder(sourceFile, resolve, facts.dependencies, (proposal) => {
+    (facts.unresolvedImports ??= []).push(proposal);
+  });
   for (const statement of sourceFile.statements) {
     if (ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement)) {
       collectStaticImport(sourceFile, statement, facts.imports, addDependency);
