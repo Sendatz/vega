@@ -1,5 +1,6 @@
-import { lstatSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { acquireTemporaryDirectory, errorText } from './temporary-directory.mjs';
 
 const INTERRUPTS = ['SIGINT', 'SIGTERM'];
 
@@ -32,27 +33,16 @@ export function workerTempEnv(cacheDir) {
 function createCache(cacheRoot, projectRoot) {
   const parent = realpathSync.native(cacheRoot);
   refuseProjectCache(parent, projectRoot);
-  const path = mkdtempSync(join(parent, 'run-'));
-  const owned = lstatSync(path, { bigint: true });
-  const inspect = () => lstatSync(path, { bigint: true, throwIfNoEntry: false });
-  const remove = () => {
-    const current = inspect();
-    if (!current?.isDirectory() || current.dev !== owned.dev || current.ino !== owned.ino) {
-      throw new Error('the directory was replaced or removed during the run');
-    }
-    rmSync(path, { recursive: true });
-    if (inspect() !== undefined) throw new Error('the directory still exists after removal');
-  };
-  return { path, remove };
+  return acquireTemporaryDirectory(join(parent, 'run-'), 'test run cache');
 }
 
 export async function runWithCache({ cacheRoot, projectRoot, items, limit, start, signals = process }) {
-  const cache = createCache(cacheRoot, projectRoot);
   const active = new Set();
   const failures = [];
   const results = new Array(items.length).fill(undefined);
   let interrupted;
   let cursor = 0;
+  const cache = createCache(cacheRoot, projectRoot);
 
   const interrupt = (signal) => {
     interrupted ??= signal;
@@ -76,16 +66,26 @@ export async function runWithCache({ cacheRoot, projectRoot, items, limit, start
     }
   };
 
-  for (const signal of INTERRUPTS) signals.on(signal, interrupt);
+  try {
+    for (const signal of INTERRUPTS) signals.on(signal, interrupt);
+  } catch (error) {
+    failures.push(new Error(`could not listen for interrupts: ${errorText(error)}`, { cause: error }));
+  }
   try {
     await Promise.all(Array.from({ length: Math.min(limit, items.length) }, drain));
   } finally {
     try {
       cache.remove();
     } catch (error) {
-      failures.push(new Error(`could not remove test run cache ${cache.path}: ${error.message}`, { cause: error }));
+      failures.push(error);
     }
-    for (const signal of INTERRUPTS) signals.off(signal, interrupt);
+    for (const signal of INTERRUPTS) {
+      try {
+        signals.off(signal, interrupt);
+      } catch (error) {
+        failures.push(new Error(`could not stop listening for ${signal}: ${errorText(error)}`, { cause: error }));
+      }
+    }
   }
   return { results, interrupted, failures };
 }
