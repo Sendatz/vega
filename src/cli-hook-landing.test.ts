@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
-import { runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { hermeticGitEnv, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { fixture, invoke } from './cli-ext.test.fixture.js';
 
 test('PreToolUse landing guard blocks unverified merges and pushes, allows verified patches, catches evasions, and fails closed', async (t) => {
@@ -42,6 +42,7 @@ test('PreToolUse landing guard blocks unverified merges and pushes, allows verif
   writeFileSync(fakeGh, `#!/bin/sh\nprintf '%s\\n' '{"number":41,"headRefName":"feat/landing","baseRefName":"main","headRefOid":"${featureSha}"}'\n`, { mode: 0o755 });
 
   const envWithFakeGh: NodeJS.ProcessEnv = {
+    ...hermeticGitEnv,
     PATH: `${fakeBin}${delimiter}${process.env.PATH ?? ''}`,
     HOME: home,
   };
