@@ -3398,7 +3398,7 @@ async function verdict(args: Invocation): Promise<number> {
   const { records, legacyRoots } = await loadSharedVerdictLedger(ledger, legacy);
   if (action === 'list') {
     const lines = records.map(({ prRef, decision, retired, summary }) =>
-      `${prRef} ${retired ? `withdrawn (${decision})` : decision} — ${summary}`);
+      `${prRef} ${retired ? `${retired === 'unsaved' ? retired : 'withdrawn'} (${decision})` : decision} — ${summary}`);
     args.print(records, lines.join('\n') || 'No reviews recorded.');
     return 0;
   }
@@ -5411,6 +5411,7 @@ function taskVerdictTransitionInput({
     readonly headSha: string;
     readonly patchId: string;
     readonly recordedAt: string;
+    readonly approvalId?: string;
   };
   readonly scopeDecision: ScopeDecision | undefined;
 }): WorkVerdictInput {
@@ -5510,8 +5511,10 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     ...(exception === undefined ? {} : { exception }),
     ...patch,
   };
+  const approval = decision === 'fail' ? {} : { approvalId: randomUUID() };
   const ledgerInput = {
     ...input,
+    ...approval,
     ...(countersign !== undefined && hasMatchingCountersign(input, countersign) ? { countersign } : {}),
   };
   const now = new Date().toISOString();
@@ -5547,6 +5550,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
           headSha: input.headSha,
           patchId: input.patchId,
           recordedAt: now,
+          ...approval,
         },
         scopeDecision,
       }), now);
@@ -5576,6 +5580,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
           headSha: record.headSha,
           patchId: record.patchId,
           recordedAt: record.recordedAt,
+          ...approval,
         },
         scopeDecision,
       }), now);

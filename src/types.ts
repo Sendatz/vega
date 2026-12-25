@@ -947,6 +947,7 @@ export interface VerdictRecord {
   readonly patchId: string;
   readonly deltaFingerprint?: string;
   readonly policyHash?: string;
+  readonly approvalId?: string;
   readonly runId?: string;
   readonly ownerId: string;
   readonly verifierId: string;
@@ -964,7 +965,7 @@ export interface VerdictRecord {
   readonly receiptDigest?: string;
   readonly signature?: string;
   readonly recordedAt: string;
-  readonly retired?: true;
+  readonly retired?: true | 'unsaved';
   readonly scopeBound?: true;
 }
 
@@ -1326,6 +1327,7 @@ export interface WorkEvent {
   readonly runtime?: GateRuntimeReceipt;
   readonly note?: string;
   readonly implementation?: WorkImplementation;
+  readonly approvalId?: string;
   readonly rejectedChange?: RejectedChange;
   readonly scopeDecision?: {
     readonly target: {

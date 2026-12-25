@@ -46,6 +46,7 @@ import { isExceptionReceipt } from './task-exception.js';
 import { isTaskAttribution, snapshotTaskIdentity } from './task-attribution.js';
 import { classifyTaskModel, requireTaskIdentity } from './task-model.js';
 import { exceptionSummary, hasExceptionSummary } from './task-exception-text.js';
+import { isApprovalId } from './task-review-commit.js';
 
 export interface NewWork {
   readonly title: string;
@@ -82,6 +83,7 @@ export type WorkVerdictInput =
       readonly headSha: string;
       readonly patchId: string;
       readonly recordedAt: string;
+      readonly approvalId?: string;
       readonly scopeDecision?: ScopeDecision;
       readonly deltaFingerprint?: string;
     }
@@ -542,7 +544,7 @@ function isWorkLanding(value: unknown): value is WorkLanding {
 
 function isWorkEvent(value: unknown): value is WorkEvent {
   if (!isRecord(value)) return false;
-  const { at, from, to, cause, note, implementation, rejectedChange } = value;
+  const { at, from, to, cause, note, implementation, approvalId, rejectedChange } = value;
   return isTimestamp(at)
     && (from === 'none' || workStages.has(from))
     && workStages.has(to)
@@ -551,6 +553,8 @@ function isWorkEvent(value: unknown): value is WorkEvent {
     && hasValidRuntime(value, () => cause === 'gate')
     && hasMatchingExceptionCause(value)
     && (implementation === undefined || ((cause === 'verdict' || cause === 'gate') && isTaskAttribution(implementation)))
+    && (approvalId === undefined
+      || (cause === 'verdict' && from === 'checks-passed' && to === 'review-passed' && isApprovalId(approvalId)))
     && (rejectedChange === undefined || isRejectedEvent(from, to, cause, rejectedChange));
 }
 
@@ -1169,6 +1173,7 @@ export function applyVerdict(item: WorkItem, verdict: WorkVerdictInput, now: str
   };
   const event: WorkEvent = {
     at: now, from: 'checks-passed', to: 'review-passed', cause: 'verdict', implementation,
+    ...(verdict.approvalId === undefined ? {} : { approvalId: verdict.approvalId }),
     ...(scopeDecision === undefined ? {} : { scopeDecision }),
   };
   return {
