@@ -1,5 +1,5 @@
 import { lstatSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
-import { isAbsolute, join, relative, sep } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 
 const INTERRUPTS = ['SIGINT', 'SIGTERM'];
 
@@ -8,11 +8,26 @@ function contains(parent, child) {
   return path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path);
 }
 
+function nearestRealPath(path) {
+  try {
+    return realpathSync.native(path);
+  } catch (error) {
+    const parent = dirname(path);
+    const absent = error.code === 'ENOENT' && lstatSync(path, { throwIfNoEntry: false }) === undefined;
+    if (!absent || parent === path) throw error;
+    return nearestRealPath(parent);
+  }
+}
+
+export function refuseProjectCache(cacheRoot, projectRoot) {
+  if (contains(realpathSync.native(projectRoot), nearestRealPath(resolve(cacheRoot)))) {
+    throw new Error(`test run cache must be outside the project: ${cacheRoot}`);
+  }
+}
+
 function createCache(cacheRoot, projectRoot) {
   const parent = realpathSync.native(cacheRoot);
-  if (contains(realpathSync.native(projectRoot), parent)) {
-    throw new Error(`test run cache must be outside the project: ${parent}`);
-  }
+  refuseProjectCache(parent, projectRoot);
   const path = mkdtempSync(join(parent, 'run-'));
   const owned = lstatSync(path, { bigint: true });
   const inspect = () => lstatSync(path, { bigint: true, throwIfNoEntry: false });

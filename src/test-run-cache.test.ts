@@ -4,7 +4,7 @@ import {
   existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import test, { type TestContext } from 'node:test';
 
 interface Worker {
@@ -28,8 +28,10 @@ interface CacheRun {
   readonly failures: readonly Error[];
 }
 
-const { runWithCache }: { runWithCache: (options: RunOptions) => Promise<CacheRun> } =
-  await import(new URL('../scripts/test-run-cache.mjs', import.meta.url).href);
+const { refuseProjectCache, runWithCache }: {
+  refuseProjectCache: (cacheRoot: string, projectRoot: string) => void;
+  runWithCache: (options: RunOptions) => Promise<CacheRun>;
+} = await import(new URL('../scripts/test-run-cache.mjs', import.meta.url).href);
 
 const callerEntries = ['test-timings-v1.json', 'v8-compile-cache'];
 
@@ -190,11 +192,23 @@ test('cleanup removes links to the project without following them', async (t) =>
 });
 
 test('a cache root inside the project is refused, directly or through a link', async (t) => {
-  const { root, projectRoot, signals } = fixture(t);
+  const { root, projectRoot, source, signals } = fixture(t);
   const inside = join(projectRoot, 'cache');
   const alias = join(root, 'alias');
+  const dangling = join(root, 'dangling');
+  const missing = join(inside, 'missing', 'child');
+  const external = join(root, 'project-cache');
   mkdirSync(inside);
   symlinkSync(inside, alias, 'junction');
+  symlinkSync(join(projectRoot, 'absent'), dangling, 'junction');
+  for (const cacheRoot of [projectRoot, inside, alias, missing, relative(process.cwd(), missing), join(alias, 'missing')]) {
+    assert.throws(() => refuseProjectCache(cacheRoot, projectRoot), /outside the project/);
+  }
+  assert.throws(() => refuseProjectCache(dangling, projectRoot), { code: 'ENOENT' });
+  const belowFile = process.platform === 'win32' ? /outside the project/ : /ENOTDIR/;
+  assert.throws(() => refuseProjectCache(join(source, 'child'), projectRoot), belowFile);
+  for (const cacheRoot of [root, join(external, 'child')]) refuseProjectCache(cacheRoot, projectRoot);
+  assert.equal(existsSync(external), false);
   const start: Start = async () => assert.fail('no worker may start');
   for (const cacheRoot of [projectRoot, inside, alias]) {
     await assert.rejects(runWithCache({ cacheRoot, projectRoot, items: ['a'], limit: 1, start, signals }), /outside the project/);

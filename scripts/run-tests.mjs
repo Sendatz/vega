@@ -11,7 +11,7 @@ import { computeTestModuleFootprints } from '../dist/core/test-module-footprint.
 import { buildSharedObserverRuntimeSource } from '../dist/runners/test-budget-preload-source.js';
 import { createGlobalStateGuard } from '../dist/runners/test-global-state.js';
 import { gitPaths, inexactTests, missingTests, phase5File } from './test-inventory.mjs';
-import { runWithCache } from './test-run-cache.mjs';
+import { refuseProjectCache, runWithCache } from './test-run-cache.mjs';
 
 const unsplitFiles = new Set([
   phase5File,
@@ -1080,11 +1080,13 @@ const cpuBudget = explicitWorkers !== undefined
     : Math.max(4, hostCores);
 const maxConcurrent = Math.min(cpuBudget, shards.length);
 const concurrency = maxConcurrent;
+const cacheRoot = dirname(resolveTimingsCachePath());
+refuseProjectCache(cacheRoot, process.cwd());
 const reporterPath = ensureWorkerReporterFile();
 const shardFilterPath = ensureShardFilterFile();
 
 const { results, interrupted, failures: runFailures } = await runWithCache({
-  cacheRoot: dirname(resolveTimingsCachePath()),
+  cacheRoot,
   projectRoot: process.cwd(),
   items: shards,
   limit: maxConcurrent,
