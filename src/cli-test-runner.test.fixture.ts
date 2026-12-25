@@ -635,36 +635,6 @@ function tryEvalSimpleGhShimOnPath(
       }
       if (text.includes('"$dir/calls.jsonl"') && text.includes('"$dir/resp_graphql.out"')) {
         const emitFirstLine = (file: string): string => readFileSync(join(dir, file), 'utf8').split(/\r?\n/)[0] ?? '';
-        if (text.includes('"$dir/pr42.out"') && text.includes('"$dir/prBranch.out"')) {
-          appendFileSync(join(dir, 'calls.jsonl'), `${JSON.stringify(args)}\n`);
-          if (args[0] === 'repo' && args[1] === 'view') {
-            return buildWorkExecResult(0, emitFirstLine('repo.out'));
-          }
-          if (args[0] === 'pr' && args[1] === 'view') {
-            if (args[2] !== '42' && args[2] !== 'svega/task-1') {
-              return buildWorkExecResult(1, '', 'no pull requests found');
-            }
-            if (statSync(join(dir, 'pr.unreadable'), { throwIfNoEntry: false })?.isFile()) {
-              return buildWorkExecResult(1, '', 'no pull requests found');
-            }
-            return buildWorkExecResult(0, emitFirstLine(args[2] === '42' ? 'pr42.out' : 'prBranch.out'));
-          }
-          if (args[0] === 'api') {
-            const reqKey = args[1] ?? '';
-            if (reqKey === 'graphql') return buildWorkExecResult(0, emitFirstLine('resp_graphql.out'));
-            if (reqKey === 'repos/org/repo/branches/main') {
-              if (statSync(join(dir, 'branch.unreadable'), { throwIfNoEntry: false })?.isFile()) {
-                return buildWorkExecResult(1, '', 'branch unavailable');
-              }
-              return buildWorkExecResult(0, emitFirstLine('resp_branch.out'));
-            }
-            if (reqKey === 'repos/org/repo/rules/branches/main?per_page=100') {
-              return buildWorkExecResult(0, emitFirstLine('resp_rules.out'));
-            }
-            return buildWorkExecResult(0, 'null');
-          }
-          return buildWorkExecResult(97, '', `write or unexpected gh operation blocked: ${args.join(' ')}`);
-        }
         if (text.includes('"$dir/pr.out"')) {
           appendFileSync(join(dir, 'calls.jsonl'), `${JSON.stringify(args)}\n`);
           if (args[0] === 'repo' && args[1] === 'view') {
