@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { deflateSync, inflateSync } from 'node:zlib';
@@ -3477,18 +3477,140 @@ function readLinkedTreePlan(commonDir: string, commitSha: string): LinkedTreePla
   return { dirsToCreate, pendingFiles };
 }
 
+type OwnedMode = LinkedTreePlan['pendingFiles'][number]['mode'] | 0o100666 | 0o40000;
+
+interface OwnedPath {
+  readonly path: string;
+  readonly spelling: string;
+  readonly mode: OwnedMode;
+  readonly bytes: Buffer;
+  readonly node: BigIntStats;
+  complete: boolean;
+}
+
+function isSameNode(left: BigIntStats, right: BigIntStats): boolean {
+  return left.dev === right.dev && left.ino === right.ino;
+}
+
+function holdsOwned(entry: OwnedPath, path = entry.path): boolean {
+  const node = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  if (node === undefined || !isSameNode(node, entry.node)) return false;
+  if (entry.mode === 0o40000) return node.isDirectory();
+  const bytes = node.isSymbolicLink() ? readLinkTarget(path) : readFileSync(path);
+  return bytes.equals(entry.complete ? entry.bytes : entry.bytes.subarray(0, bytes.length));
+}
+
+function releaseOwned(owned: readonly OwnedPath[]): void {
+  const directories = owned.filter((entry) => entry.mode === 0o40000);
+  for (const entry of owned.toReversed()) {
+    try {
+      const parents = directories.filter((directory) => entry.path.startsWith(`${directory.path}${sep}`));
+      if (!parents.every((parent) => holdsOwned(parent)) || !holdsOwned(entry)) continue;
+      if (entry.mode === 0o40000) rmdirSync(entry.path);
+      else unlinkSync(entry.path);
+    } catch {}
+  }
+}
+
+function writeOwnedFile(owned: OwnedPath[], file: Omit<OwnedPath, 'node' | 'complete'>): BigIntStats {
+  const fd = openSync(file.path, 'wx', file.mode & 0o777);
+  try {
+    const entry: OwnedPath = { ...file, node: fstatSync(fd, { bigint: true }), complete: false };
+    owned.push(entry);
+    writeFileSync(fd, file.bytes);
+    entry.complete = true;
+    return entry.node;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function claimPath(owned: OwnedPath[], path: string, mode: OwnedMode, bytes: Buffer = Buffer.alloc(0)): BigIntStats {
+  const target = { path, spelling: path.normalize('NFC'), mode, bytes };
+  const twin = owned.find((entry) => entry.spelling === target.spelling);
+  if (twin?.mode === mode && twin.bytes.equals(bytes) && holdsOwned(twin, path)) return lstatSync(path, { bigint: true });
+  if (mode === 0o40000 || mode === 0o120000) {
+    if (mode === 0o40000) mkdirSync(path);
+    else symlinkSync(bytes, path);
+    const node = lstatSync(path, { bigint: true });
+    const intact = mode === 0o40000
+      ? node.isDirectory() && readdirSync(path).length === 0
+      : node.isSymbolicLink() && readLinkTarget(path).equals(bytes);
+    if (!intact) throw new Error(`Another writer replaced ${path}`);
+    owned.push({ ...target, node, complete: true });
+    return node;
+  }
+  const opened = writeOwnedFile(owned, target);
+  const written = lstatSync(path, { bigint: true });
+  if (!isSameNode(written, opened) || written.size !== BigInt(bytes.length)) throw new Error(`Another writer replaced ${path}`);
+  return written;
+}
+
+function writeLinkedCheckout({ commonDir, worktreePath, branchRef, createBranch, commitSha, plan }: {
+  readonly commonDir: string;
+  readonly worktreePath: string;
+  readonly branchRef: string | null;
+  readonly createBranch: boolean;
+  readonly commitSha: string;
+  readonly plan: LinkedTreePlan;
+}): boolean {
+  const owned: OwnedPath[] = [];
+  const claimText = (path: string, text: string): BigIntStats => claimPath(owned, path, 0o100666, Buffer.from(text));
+  const claimMissingDirectories = (path: string): void => {
+    if (existsSync(path)) return;
+    claimMissingDirectories(dirname(path));
+    claimPath(owned, path, 0o40000);
+  };
+  try {
+    const wtBase = join(commonDir, 'worktrees');
+    claimMissingDirectories(wtBase);
+    const rawBaseId = basename(worktreePath).replace(/[^A-Za-z0-9._-]+/g, '-') || 'wt';
+    let adminId = rawBaseId;
+    let suffix = 1;
+    while (existsSync(join(wtBase, adminId))) {
+      adminId = `${rawBaseId}-${suffix++}`;
+    }
+    const wtAdmin = join(wtBase, adminId);
+    claimPath(owned, worktreePath, 0o40000);
+    claimPath(owned, wtAdmin, 0o40000);
+    if (branchRef !== null && createBranch) {
+      const refPath = join(commonDir, branchRef);
+      claimMissingDirectories(dirname(refPath));
+      claimText(refPath, `${commitSha}\n`);
+    }
+    claimText(join(wtAdmin, 'gitdir'), `${join(worktreePath, '.git')}\n`);
+    claimText(join(wtAdmin, 'commondir'), '../..\n');
+    claimText(join(wtAdmin, 'HEAD'), branchRef === null ? `${commitSha}\n` : `ref: ${branchRef}\n`);
+    claimText(join(worktreePath, '.git'), `gitdir: ${wtAdmin}\n`);
+    const { dirsToCreate, pendingFiles } = plan;
+    for (const path of dirsToCreate) claimPath(owned, join(worktreePath, path), 0o40000);
+    const layout = [...owned];
+    const entryBuffers = pendingFiles.map((file) => {
+      const st = claimPath(owned, join(worktreePath, file.relPath), file.mode, file.bytes);
+      return encodeStattedIndexEntry(st, file.mode, file.oidBuf, file.pathBuf, 20);
+    });
+    const header = Buffer.alloc(12);
+    header.write('DIRC', 0, 'latin1');
+    header.writeUInt32BE(2, 4);
+    header.writeUInt32BE(pendingFiles.length, 8);
+    const body = Buffer.concat([header, ...entryBuffers]);
+    const trailer = createHash('sha1').update(body).digest();
+    claimPath(owned, join(wtAdmin, 'index'), 0o100666, Buffer.concat([body, trailer]));
+    if (!layout.every((entry) => holdsOwned(entry))) throw new Error(`Another writer changed ${worktreePath}`);
+    return true;
+  } catch {
+    releaseOwned(owned);
+    return false;
+  }
+}
+
 export async function tryAddLinkedWorktreeInProcess(
   repoRoot: string, worktreePath: string, branchName: string | null, baseSha: string, options?: { readonly existingBranch?: boolean },
 ): Promise<boolean> {
-  const created: string[] = [];
-  return addLinkedWorktree(created, repoRoot, worktreePath, branchName, baseSha, options).catch(() => {
-    for (const path of created.filter((entry) => existsSync(entry))) rmSync(path, { recursive: true, force: true });
-    return false;
-  });
+  return addLinkedWorktree(repoRoot, worktreePath, branchName, baseSha, options).catch(() => false);
 }
 
 async function addLinkedWorktree(
-  created: string[],
   repoRoot: string,
   worktreePath: string,
   branchName: string | null,
@@ -3529,48 +3651,9 @@ async function addLinkedWorktree(
   }
   const plan = readLinkedTreePlan(dirs.commonDir, targetCommitSha);
   if (plan === undefined) return false;
-  const { dirsToCreate, pendingFiles } = plan;
-  const wtBase = join(dirs.commonDir, 'worktrees');
-  mkdirSync(wtBase, { recursive: true });
-  const rawBaseId = basename(worktreePath).replace(/[^A-Za-z0-9._-]+/g, '-') || 'wt';
-  let adminId = rawBaseId;
-  let suffix = 1;
-  while (existsSync(join(wtBase, adminId))) {
-    adminId = `${rawBaseId}-${suffix++}`;
-  }
-  const wtAdmin = join(wtBase, adminId);
-  mkdirSync(worktreePath);
-  created.push(worktreePath, wtAdmin, ...(refFilePath === null || options?.existingBranch === true ? [] : [refFilePath]));
-  if (refFilePath !== null && options?.existingBranch !== true) {
-    mkdirSync(dirname(refFilePath), { recursive: true });
-    writeFileSync(refFilePath, `${targetCommitSha}\n`);
-  }
-  mkdirSync(wtAdmin, { recursive: true });
-  writeFileSync(join(wtAdmin, 'gitdir'), `${join(worktreePath, '.git')}\n`);
-  writeFileSync(join(wtAdmin, 'commondir'), '../..\n');
-  writeFileSync(join(wtAdmin, 'HEAD'), branchRef === null ? `${targetCommitSha}\n` : `ref: ${branchRef}\n`);
-  writeFileSync(join(worktreePath, '.git'), `gitdir: ${wtAdmin}\n`);
-  for (const dirRel of dirsToCreate) {
-    mkdirSync(join(worktreePath, dirRel), { recursive: true });
-  }
-  const entryBuffers: Buffer[] = [];
-  for (const file of pendingFiles) {
-    const fullPath = join(worktreePath, file.relPath);
-    if (file.mode === 0o120000) {
-      symlinkSync(file.bytes.toString('utf8'), fullPath);
-    } else {
-      writeFileSync(fullPath, file.bytes, { mode: file.mode === 0o100755 ? 0o755 : 0o644 });
-    }
-    const st = lstatSync(fullPath, { bigint: true });
-    entryBuffers.push(encodeStattedIndexEntry(st, file.mode, file.oidBuf, file.pathBuf, 20));
-  }
-  const header = Buffer.alloc(12);
-  header.write('DIRC', 0, 'latin1');
-  header.writeUInt32BE(2, 4);
-  header.writeUInt32BE(pendingFiles.length, 8);
-  const body = Buffer.concat([header, ...entryBuffers]);
-  const trailer = createHash('sha1').update(body).digest();
-  writeFileSync(join(wtAdmin, 'index'), Buffer.concat([body, trailer]));
+  const createBranch = options?.existingBranch !== true;
+  const checkout = { commonDir: dirs.commonDir, worktreePath, branchRef, createBranch, commitSha: targetCommitSha, plan };
+  if (!writeLinkedCheckout(checkout)) return false;
   clearSyncTurnGitCache();
   return true;
 }
@@ -6171,54 +6254,7 @@ function tryAddLinkedWorktreeSync(
   }
   const plan = readLinkedTreePlan(dirs.commonDir, baseSha);
   if (plan === undefined) return false;
-  const { dirsToCreate, pendingFiles } = plan;
-  const created: string[] = [];
-  try {
-    mkdirSync(wtBase, { recursive: true });
-    const rawBaseId = basename(worktreePath).replace(/[^A-Za-z0-9._-]+/g, '-') || 'wt';
-    let adminId = rawBaseId;
-    let suffix = 1;
-    while (existsSync(join(wtBase, adminId))) {
-      adminId = `${rawBaseId}-${suffix++}`;
-    }
-    const wtAdmin = join(wtBase, adminId);
-    created.push(worktreePath, wtAdmin, ...(refFilePath === null ? [] : [refFilePath]));
-    if (refFilePath !== null) {
-      mkdirSync(dirname(refFilePath), { recursive: true });
-      writeFileSync(refFilePath, `${baseSha}\n`);
-    }
-    mkdirSync(wtAdmin, { recursive: true });
-    mkdirSync(worktreePath, { recursive: true });
-    writeFileSync(join(wtAdmin, 'gitdir'), `${join(worktreePath, '.git')}\n`);
-    writeFileSync(join(wtAdmin, 'commondir'), '../..\n');
-    writeFileSync(join(wtAdmin, 'HEAD'), branchRef === null ? `${baseSha}\n` : `ref: ${branchRef}\n`);
-    writeFileSync(join(worktreePath, '.git'), `gitdir: ${wtAdmin}\n`);
-    for (const dirRel of dirsToCreate) {
-      mkdirSync(join(worktreePath, dirRel), { recursive: true });
-    }
-    const entryBuffers: Buffer[] = [];
-    for (const file of pendingFiles) {
-      const fullPath = join(worktreePath, file.relPath);
-      if (file.mode === 0o120000) {
-        symlinkSync(file.bytes.toString('utf8'), fullPath);
-      } else {
-        writeFileSync(fullPath, file.bytes, { mode: file.mode === 0o100755 ? 0o755 : 0o644 });
-      }
-      const st = lstatSync(fullPath, { bigint: true });
-      entryBuffers.push(encodeStattedIndexEntry(st, file.mode, file.oidBuf, file.pathBuf, 20));
-    }
-    const header = Buffer.alloc(12);
-    header.write('DIRC', 0, 'latin1');
-    header.writeUInt32BE(2, 4);
-    header.writeUInt32BE(pendingFiles.length, 8);
-    const body = Buffer.concat([header, ...entryBuffers]);
-    const trailer = createHash('sha1').update(body).digest();
-    writeFileSync(join(wtAdmin, 'index'), Buffer.concat([body, trailer]));
-    return true;
-  } catch {
-    for (const path of created.filter((entry) => existsSync(entry))) rmSync(path, { recursive: true, force: true });
-    return false;
-  }
+  return writeLinkedCheckout({ commonDir: dirs.commonDir, worktreePath, branchRef, createBranch: true, commitSha: baseSha, plan });
 }
 
 function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): string | undefined {
