@@ -1,10 +1,11 @@
 import { appendFile, readFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { isAgentHarness, type AgentHarness } from './agent-router.js';
 import { ensureDir } from './cache.js';
 import { acquireLock, readInProcessLockEpoch, releaseLock, waitForInProcessLockRelease } from './lock.js';
 import type { LockHandle } from './lock.js';
+import { hasCode } from './lock-owner.js';
 import { latestPerRun, type ModelRunSample } from './routing-economics.js';
 import { classifyTaskModel } from './task-model.js';
 
@@ -70,19 +71,36 @@ export function economicsSamplesPath(cacheRoot: string, repoId?: string): string
   return join(cacheRoot, 'economics', `${repoId ?? 'global'}.jsonl`);
 }
 
-export async function acquireEconomicsLock(filePath: string): Promise<LockHandle> {
+export interface EconomicsLockOptions {
+  readonly acquire?: (lockDir: string, name: string) => Promise<LockHandle>;
+  readonly platform?: NodeJS.Platform;
+  readonly now?: () => number;
+  readonly sleep?: (ms: number) => Promise<unknown>;
+}
+
+function isDeniedLockListing(error: unknown, lockPath: string): boolean {
+  return error instanceof Error && hasCode(error, 'EPERM', 'EACCES', 'EBUSY')
+    && 'syscall' in error && error.syscall === 'scandir'
+    && 'path' in error && typeof error.path === 'string' && resolve(error.path) === resolve(lockPath);
+}
+
+export async function acquireEconomicsLock(
+  filePath: string,
+  { acquire = acquireLock, platform = process.platform, now = Date.now, sleep = delay }: EconomicsLockOptions = {},
+): Promise<LockHandle> {
   const lockDir = dirname(filePath);
   const name = basename(filePath);
-  const deadline = Date.now() + 5000;
+  const deadline = now() + 5000;
   for (;;) {
     const epochBefore = readInProcessLockEpoch(lockDir, name);
     try {
-      return await acquireLock(lockDir, name);
+      return await acquire(lockDir, name);
     } catch (error) {
       const held = error instanceof Error && error.message.startsWith(`Lock ${name} is held by PID `);
-      if (!held || Date.now() >= deadline) throw error;
+      const contended = held || (platform === 'win32' && isDeniedLockListing(error, `${filePath}.lock`));
+      if (!contended || now() >= deadline) throw error;
       if (await waitForInProcessLockRelease(lockDir, name, epochBefore)) continue;
-      await delay(Math.min(deadline - Date.now(), 15 + Math.floor(Math.random() * 25)));
+      await sleep(Math.min(deadline - now(), 15 + Math.floor(Math.random() * 25)));
     }
   }
 }
@@ -98,10 +116,12 @@ async function appendValidatedSample(filePath: string, sample: ModelRunSample): 
   await appendFile(filePath, `${JSON.stringify(sample)}\n`, 'utf8');
 }
 
-export async function appendModelRunSample(filePath: string, sample: ModelRunSample): Promise<void> {
+export async function appendModelRunSample(
+  filePath: string, sample: ModelRunSample, lockOptions: EconomicsLockOptions = {},
+): Promise<void> {
   const validated = parseSample(sample);
   if (!validated) throw new Error('Invalid model run sample');
-  const lock = await acquireEconomicsLock(filePath);
+  const lock = await acquireEconomicsLock(filePath, lockOptions);
   try {
     await appendValidatedSample(filePath, validated);
   } finally {
