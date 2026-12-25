@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSy
 import { join } from 'node:path';
 import type test from 'node:test';
 import { landingGh, projectedPullRequest } from './cli-landing-reads.test.fixture.js';
-import { initCommittedGitRepo, runCliInProcess, linkHostTools } from './cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { linkHostTools } from './host-tools.test.fixture.js';
 import { copyTemplateDirSync, ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './core/git.js';
 

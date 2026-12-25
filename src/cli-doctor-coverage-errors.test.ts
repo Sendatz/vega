@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync
 import { tmpdir } from 'node:os';
 import { join, delimiter, dirname } from 'node:path';
 import { test } from 'node:test';
-import { initCommittedGitRepo, runCliInProcess, cachedRealGitPath } from './cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { cachedRealGitPath } from './host-tools.test.fixture.js';
 
 const isolatedGitEnv: NodeJS.ProcessEnv = {
   PATH: process.platform === 'win32'

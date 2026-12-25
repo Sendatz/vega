@@ -3,7 +3,8 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpath
 import { tmpdir } from 'node:os';
 import { join, delimiter, dirname } from 'node:path';
 import { test } from 'node:test';
-import { initCommittedGitRepo, runCliInProcess, cachedRealGitPath } from './cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { cachedRealGitPath } from './host-tools.test.fixture.js';
 import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
 import { withAmbientEnv } from './core/signing-env.js';
 
