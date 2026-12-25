@@ -3548,7 +3548,7 @@ async function runLanding(
   const { prNumber, impact } = input;
   const { mergeQueue, unattended } = landingFlags(args);
   const evaluatedHead = impact.evaluatedRefs?.head;
-  const held = impact.action === 'merge' && input.mode === 'full' && evaluatedHead && Number.isSafeInteger(prNumber)
+  const held = impact.action === 'merge' && input.mode === 'full' && evaluatedHead && Number.isSafeInteger(prNumber) && prNumber > 0
     ? findLandingAttempt(evidenceDir, { prNumber, headSha: evaluatedHead }, (await loadWorkStore(defaultWorkStorePath(evidenceDir))).items, taskId)
     : undefined;
   const outcome = await runCliLanding({
