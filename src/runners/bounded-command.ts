@@ -59,6 +59,38 @@ const systemHost: BoundedHost = {
   },
 };
 
+type InterruptGroup = { active: number; signal: NodeJS.Signals | undefined };
+const interruptGroups = new WeakMap<BoundedHost, InterruptGroup>();
+
+export function holdInterrupts(host: BoundedHost = systemHost): { readonly host: BoundedHost; readonly release: () => void } {
+  const group: InterruptGroup = interruptGroups.get(host) ?? { active: 0, signal: undefined };
+  let held: NodeJS.Signals | undefined;
+  const stopListening = host.onInterrupt((signal) => {
+    held ??= signal;
+    group.signal ??= signal;
+  });
+  group.active += 1;
+  interruptGroups.set(host, group);
+  return {
+    host: {
+      spawn: (request) => {
+        if (held !== undefined) throw Object.assign(new Error(`Interrupted by ${held}`), { code: held });
+        return host.spawn(request);
+      },
+      after: (ms, run) => host.after(ms, run),
+      killTree: (child) => { host.killTree(child); },
+      onInterrupt: (run) => host.onInterrupt(run),
+      reraise: () => undefined,
+    },
+    release: () => {
+      group.active -= 1;
+      if (group.active === 0) interruptGroups.delete(host);
+      stopListening();
+      if (group.active === 0 && group.signal !== undefined) host.reraise(group.signal);
+    },
+  };
+}
+
 function launchFailure(error: unknown): string {
   const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : 'unknown error';
   return `Command could not start (${code})`;

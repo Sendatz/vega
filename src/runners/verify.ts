@@ -6,7 +6,7 @@ import { ensureDir } from '../core/cache.js';
 import { ambientEnv, withoutReceiptSigningKeys } from '../core/signing-env.js';
 import { playwrightConfigs } from '../core/stack-detector.js';
 import type { CachePaths, TrustStatus, VerifyPackConfig } from '../types.js';
-import { runBounded, type BoundedHost } from './bounded-command.js';
+import { holdInterrupts, runBounded, type BoundedHost } from './bounded-command.js';
 import { isInside } from './generic.js';
 import { MISSION_PROCESS_LIMITS } from './ts-js.js';
 
@@ -171,6 +171,7 @@ export async function runUiVerify(options: {
   readonly host?: BoundedHost;
 }): Promise<VerifyReport> {
   const custom = options.packConfig?.command;
+  let interrupts: ReturnType<typeof holdInterrupts> | undefined;
   try {
     const cwd = resolve(options.worktreeRoot);
     if (custom !== undefined && (!custom.trim() || options.trustStatus !== 'trusted')) {
@@ -195,6 +196,7 @@ export async function runUiVerify(options: {
     const runDir = await mkdtemp(join(evidenceDir, 'playwright-'));
     const run = planRun(target, runDir, options.specFilter);
     const plan: VerifyPlan = run.plan;
+    if (options.executor === undefined) interrupts = holdInterrupts(options.host);
     const cache = await allocateCache(evidenceDir);
     let report: VerifyReport;
     let cleanup: string | undefined;
@@ -215,7 +217,7 @@ export async function runUiVerify(options: {
       const command = custom ?? 'playwright';
       const timeoutMs = options.packConfig?.timeoutMs ?? MISSION_PROCESS_LIMITS.timeout;
       const { timedOut, ...result } = await (options.executor === undefined
-        ? execute(command, run.args, cwd, env, timeoutMs, custom !== undefined, repositoryTrusted, options.host)
+        ? execute(command, run.args, cwd, env, timeoutMs, custom !== undefined, repositoryTrusted, interrupts?.host)
         : options.executor(command, run.args, cwd, env, timeoutMs));
       if (timedOut) throw new Error(`Timed out after ${timeoutMs}ms`);
       report = { ...plan, ...result, status: result.exitCode === 0 ? 'pass' : 'fail', durationMs: Date.now() - start };
@@ -229,6 +231,8 @@ export async function runUiVerify(options: {
     return { ...plan, status: 'error', error: report.status === 'error' ? `${report.error}\n${cleanup}` : cleanup };
   } catch (error) {
     return { status: 'error', error: messageOf(error) };
+  } finally {
+    interrupts?.release();
   }
 }
 
