@@ -4866,7 +4866,7 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
     let applyError: Error | undefined;
     const updated = await updateWorkStore(state.storePath, (store) => {
       const current = findWorkItemOrThrow(store, storedId);
-      if (isOpenWorkItem(current)) assertActiveRunToken(current, token);
+      if (isOpenWorkItem(current) || current.activeRun !== undefined) assertActiveRunToken(current, token);
       const cleaned = clearActiveRun(current);
       const now = new Date().toISOString();
       try {
@@ -4881,14 +4881,18 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
       } catch (error) {
         applyError = error instanceof Error ? error : new Error(String(error));
         return {
-          store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? cleaned : entry) },
+          store: cleaned === current
+            ? store
+            : { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? cleaned : entry) },
           result: cleaned,
         };
       }
     });
 
     if (applyError !== undefined) {
-      const nextLine = `fix the command and re-run svega task reproduce ${displayId} -- <failing command>`;
+      const nextLine = isOpenWorkItem(updated)
+        ? `fix the command and re-run svega task reproduce ${displayId} -- <failing command>`
+        : 'svega task status';
       args.print({ item: updated, error: applyError.message, artifacts, next: nextLine }, `${applyError.message}\nnext: ${nextLine}`);
       return 1;
     }
