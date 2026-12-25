@@ -207,3 +207,106 @@ test('keeps refusing broken reports that contain diagnostics', () => {
   assert.equal(nodeReproTapTargets(notedRed, execution(pair('pass', [], []), 0), () => false), undefined);
   assert.equal(nodeReproTapTargets(notedRed, redExecution, (name) => name === target), undefined);
 });
+
+function timersWarning(pid: string): string {
+  return `# (node:${pid}) ExperimentalWarning: The MockTimers API is an experimental feature and might change at any time`;
+}
+
+const warning = timersWarning('42792');
+const hint = '# (Use `node --trace-warnings ...` to show where the warning was created)';
+const warningPair = [warning, hint];
+
+function withPreamble(output: string, rows: readonly string[]): string {
+  const [header = '', ...rest] = output.split('\n');
+  return [header, ...rows, ...rest].join('\n');
+}
+
+test('reads red and green names after the paired MockTimers warning', () => {
+  const notedGreen = pair('pass', [prose, json], ['retained two rows']);
+  for (const pid of ['1', '42792', '2147483647']) {
+    const rows = [timersWarning(pid), hint];
+    for (const newline of ['\n', '\r\n']) {
+      assert.deepEqual(targets(withPreamble(notedRed, rows).replaceAll('\n', newline), 1), [target], pid);
+      assert.deepEqual(targets(withPreamble(notedGreen, rows).replaceAll('\n', newline), 0), [target, other], pid);
+    }
+  }
+});
+
+test('matches a red to green transition whichever run has the MockTimers warning', () => {
+  const observedAfter = (name: string, status: Entry['status'], rows: readonly string[]): ReproObservation => {
+    const run = observed(name, status, []);
+    return { ...run, stdout: withPreamble(run.stdout, rows) };
+  };
+  const names = { regressionName: target, acceptanceName: other };
+  for (const [before, after] of [[warningPair, []], [[], warningPair], [warningPair, warningPair]] as const) {
+    const run = { ...names, before: observedAfter(target, 'fail', before), acceptance: observedAfter(other, 'pass', after) };
+    assert.deepEqual(assessReproResults({ ...run, regression: observedAfter(target, 'pass', after) }), { kind: 'pass' });
+    assert.deepEqual(assessReproResults({ ...run, regression: observedAfter(target, 'fail', after) }), {
+      kind: 'fail',
+      failed: ['regression'],
+    });
+    assert.equal(assessReproResults({ ...run, regression: observedAfter('renamed', 'pass', after) }).kind, 'hold');
+    assert.equal(assessReproResults({ ...run, regression: observedAfter(target, 'pass', [warning]) }).kind, 'hold');
+  }
+});
+
+test('refuses any preamble other than the exact MockTimers warning pair', () => {
+  const read = (rows: readonly string[]) => nodeReproTapTargets(withPreamble(plainRed, rows), redExecution, () => false);
+  assert.deepEqual(read(warningPair), [target]);
+  const pids = ['', '0', '042792', '-1', '+1', '1.5', '4e4', '0x1', ' 42792', '42792 ', '2147483648', '9'.repeat(20)];
+  const warnings = [
+    `${warning} `, ` ${warning}`, `${warning}.`, warning.slice(2), warning.replace('# ', '#'), warning.replace('# ', '#  '),
+    warning.replace('MockTimers', 'SQLite'), warning.replace('ExperimentalWarning', 'DeprecationWarning'),
+    warning.replace('(node:', '(bun:'), warning.toLowerCase(), `\x1b[33m${warning}\x1b[39m`,
+  ];
+  const hints = [
+    `${hint} `, ` ${hint}`, `${hint}.`, hint.slice(2), hint.replace('# ', '#'), hint.replaceAll('`', ''),
+    hint.replace('--trace-warnings', '--trace-deprecation'), hint.replace('...', '…'),
+  ];
+  for (const rows of [
+    [warning], [hint], [hint, warning], [warning, warning, hint], [warning, hint, hint], [...warningPair, ...warningPair],
+    [`# ${prose}`], [`# ${prose}`, ...warningPair], [warning, `# ${prose}`, hint], [...warningPair, `# ${prose}`],
+    ['', ...warningPair], [warning, '', hint], [...warningPair, ''], ['TAP version 13', ...warningPair],
+    [...warningPair, '# tests 2'], [...warningPair, 'ok 1 - extra'], [...warningPair, '1..2'],
+    ...pids.map((pid) => [timersWarning(pid), hint]),
+    ...warnings.map((row) => [row, hint]),
+    ...hints.map((row) => [warning, row]),
+  ]) assert.equal(read(rows), undefined, JSON.stringify(rows));
+});
+
+test('accepts the MockTimers warning pair only after the header or a closed point block', () => {
+  const lines = plainRed.split('\n');
+  for (let index = 0; index <= lines.length; index += 1) {
+    const output = [...lines.slice(0, index), ...warningPair, ...lines.slice(index)].join('\n');
+    const expected = index === 1 || lines[index - 1] === '  ...' ? [target] : undefined;
+    assert.deepEqual(nodeReproTapTargets(output, redExecution, () => false), expected, `line ${index}`);
+  }
+});
+
+test('keeps refusing broken reports that start with the MockTimers warning', () => {
+  const warned = withPreamble(plainRed, warningPair);
+  assert.deepEqual(nodeReproTapTargets(warned, redExecution, () => false), [target]);
+  for (const output of [
+    warned.replace('TAP version 13\n', ''),
+    warned.replace('TAP version 13', 'TAP version 14'),
+    warned.replace(`# Subtest: ${target}`, '# Subtest: renamed'),
+    warned.replace(`# Subtest: ${target}\n`, ''),
+    warned.replace(`\nnot ok 1 - ${target}`, `\nnot ok 2 - ${target}`),
+    warned.replaceAll(other, target),
+    warned.replaceAll(other, 'order.test.mjs'),
+    warned.replace("'ERR_ASSERTION'", "'ERR_TEST_FAILURE'"),
+    warned.replace("  type: 'test'\n", "  type: 'suite'\n"),
+    warned.replace('\n1..2\n', '\n1..3\n'),
+    warned.replace('\n1..2\n', '\n'),
+    warned.replace('# tests 2\n', '# tests 3\n'),
+    warned.replace('# pass 1\n', '# pass 2\n'),
+    warned.slice(0, warned.indexOf('# duration_ms')),
+    warned + warned,
+  ]) {
+    assert.notEqual(output, warned);
+    assert.equal(nodeReproTapTargets(output, redExecution, () => false), undefined, output);
+  }
+  assert.equal(targets(withPreamble(report([]), warningPair), 0), undefined);
+  assert.equal(nodeReproTapTargets(warned, execution(pair('pass', [], []), 0), () => false), undefined);
+  assert.equal(nodeReproTapTargets(warned, redExecution, (name) => name === target), undefined);
+});
