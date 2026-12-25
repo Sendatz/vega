@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
+import { recoveredLandingGh } from './cli-dispatch-recovery-landing.test.fixture.js';
 import {
   hostStartCount, invokeTask, parseSuccess, readHostEntries, seedCompletedDispatchRecovery, type DispatchRead,
 } from './cli-dispatch-recovery.test.fixture.js';
-import { installFakeGh } from './cli-landing-install.test.fixture.js';
 import { tryCommitAllLooseSync } from './core/git.js';
 import { defaultWorkStorePath, loadWorkStore } from './core/work.js';
 import type { WorkItem } from './types.js';
@@ -51,13 +51,10 @@ fi`;
 
   const trunkSha = fx.git(fx.repo, 'rev-parse', 'main');
   const expectedMergeSha = '9'.repeat(40);
-  const fakeGhBin = join(fx.root, 'fake-gh-bin');
-  const ghLog = join(fx.root, 'fake-gh.log');
-  installFakeGh(fakeGhBin, ghLog, implementedHead, trunkSha, 41);
-  const ghEnv = { ...fx.env, PATH: `${fakeGhBin}${delimiter}${fx.env.PATH ?? ''}` };
-  const ghMergeWrites = () => (existsSync(ghLog) ? readFileSync(ghLog, 'utf8').trim().split('\n') : []).filter((call) => call === 'pr merge');
+  const gh = recoveredLandingGh(readyTask.binding.branch, implementedHead, trunkSha);
+  const landingOptions = { env: fx.env, workExecutor: gh.workExecutor };
 
-  const merged = await fx.run(['task', 'merge', readyTask.id, '--json'], { env: ghEnv });
+  const merged = await fx.run(['task', 'merge', readyTask.id, '--json'], landingOptions);
   assert.equal(merged.code, 0, `${merged.stdout}\n${merged.stderr}`);
   const mergedOutput = JSON.parse(merged.stdout) as { readonly item: WorkItem; readonly result: { readonly status: string } };
   assert.equal(mergedOutput.result.status, 'merged');
@@ -68,12 +65,12 @@ fi`;
   if (mergedItem.stage !== 'merged') assert.fail(`expected persisted merged item, got ${mergedItem.stage}`);
   assert.equal(mergedItem.pr, 41);
   assert.equal(mergedItem.landing.mergeCommitSha, expectedMergeSha);
-  assert.deepEqual(ghMergeWrites(), ['pr merge']);
+  assert.deepEqual(gh.calls(), gh.mergeCalls);
 
-  const retry = await fx.run(['task', 'merge', readyTask.id, '--json'], { env: ghEnv });
+  const retry = await fx.run(['task', 'merge', readyTask.id, '--json'], landingOptions);
   assert.equal(retry.code, 1, `${retry.stdout}\n${retry.stderr}`);
   assert.match(`${retry.stdout}\n${retry.stderr}`, /in stage merged/);
-  assert.deepEqual(ghMergeWrites(), ['pr merge']);
+  assert.deepEqual(gh.calls(), gh.mergeCalls);
 
   const finalRead = parseSuccess<DispatchRead>(await invokeTask(fx, ['task', 'dispatch', '--json']));
   assert.equal(finalRead.repo, repo);
