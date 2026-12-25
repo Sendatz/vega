@@ -35,6 +35,7 @@ export interface TestBudgetReceiptInput {
   readonly ownerId: string;
   readonly verifierId: string;
   readonly modes: Readonly<Record<string, TestBudgetModeReceipt>>;
+  readonly recoveryDigest?: string;
   readonly issuedAt?: string;
   readonly signingKey?: string;
 }
@@ -156,6 +157,7 @@ export function computeTestBudgetReceiptDigest(
     ownerId: body.ownerId,
     verifierId: body.verifierId,
     modes: normalizedModes,
+    ...(body.recoveryDigest === undefined ? {} : { recoveryDigest: body.recoveryDigest }),
   }));
 }
 
@@ -175,7 +177,7 @@ export function isTestBudgetReceipt(value: unknown): value is TestBudgetReceipt 
   if (!isRecord(value)) return false;
   const {
     schema, version, policyDigest, baseSha, headSha, trunkSha, candidateTreeSha,
-    ownerId, verifierId, modes, issuedAt, receiptDigest, signature,
+    ownerId, verifierId, modes, recoveryDigest, issuedAt, receiptDigest, signature,
   } = value;
   if (schema !== TEST_BUDGET_RECEIPT_SCHEMA || version !== 1) return false;
   if (typeof policyDigest !== 'string' || !SHA256_HEX.test(policyDigest)) return false;
@@ -189,6 +191,7 @@ export function isTestBudgetReceipt(value: unknown): value is TestBudgetReceipt 
   if (typeof issuedAt !== 'string' || !Number.isFinite(Date.parse(issuedAt))) return false;
   if (typeof receiptDigest !== 'string' || !SHA256_HEX.test(receiptDigest)) return false;
   if (signature !== undefined && (typeof signature !== 'string' || !SHA256_HEX.test(signature))) return false;
+  if (recoveryDigest !== undefined && (typeof recoveryDigest !== 'string' || !SHA256_HEX.test(recoveryDigest))) return false;
   if (!isRecord(modes)) return false;
   return Object.entries(modes).every(([modeName, entry]) => modeName.trim() !== '' && isModeReceipt(entry));
 }
@@ -196,6 +199,9 @@ export function isTestBudgetReceipt(value: unknown): value is TestBudgetReceipt 
 export function createTestBudgetReceipt(input: TestBudgetReceiptInput): TestBudgetReceipt {
   if (!SHA256_HEX.test(input.policyDigest)) {
     throw new Error('Test budget receipt requires a SHA-256 policyDigest.');
+  }
+  if (input.recoveryDigest !== undefined && !SHA256_HEX.test(input.recoveryDigest)) {
+    throw new Error('Test budget receipt requires a SHA-256 recoveryDigest when supplied.');
   }
   if (!isFullNonzeroOid(input.headSha)) {
     throw new Error('Test budget receipt requires full non-zero commit/tree OIDs.');
@@ -248,6 +254,7 @@ export function createTestBudgetReceipt(input: TestBudgetReceiptInput): TestBudg
     ownerId,
     verifierId,
     modes: normalizedModes,
+    ...(input.recoveryDigest === undefined ? {} : { recoveryDigest: input.recoveryDigest }),
   };
   const receiptDigest = computeTestBudgetReceiptDigest(draft);
   const signature = input.signingKey === undefined ? undefined : signReceiptDigest(receiptDigest, input.signingKey);

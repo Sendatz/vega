@@ -6,7 +6,7 @@ import { assertReviewedFeaturePatch, type ReviewedFeaturePatch } from './cli-fea
 import { verifierCredentials } from './cli-feature-reviewer.js';
 import { unattendedDeployment, unattendedDigest, type UnattendedDeployment } from './cli-feature-settings.js';
 import { listAutomationHolds, readAutomationHoldSnapshot } from './core/automation-hold.js';
-import { recoveryPolicyDigest } from './core/recovery-policy.js';
+import { budgetRecoveryDigest, recoveryPolicyDigest } from './core/recovery-policy.js';
 import { computeConfigHash } from './core/trust.js';
 import { assessPatchRisk } from './cli-patch-risk.js';
 import { createHash } from 'node:crypto';
@@ -44,6 +44,7 @@ async function prepareReviewedCandidate<TPatch extends FeaturePatch>(
   readonly options: VerifiedCandidateOptions;
   readonly patch: TPatch;
   readonly budgetOnly: boolean;
+  readonly recoveryDigest: string | undefined;
 }> {
   const credentials = verifierCredentials(input.env);
   const hasExplicitFeaturesEnv = input.env.SVEGA_UNATTENDED_FEATURES !== undefined;
@@ -70,7 +71,7 @@ async function prepareReviewedCandidate<TPatch extends FeaturePatch>(
     featureMap: patch.featureMap,
     drivers: patch.drivers, isTrusted: patch.isTrusted, bug: review.bug,
   };
-  return { deployment, options, patch, budgetOnly };
+  return { deployment, options, patch, budgetOnly, recoveryDigest: budgetRecoveryDigest(snapshot.resolved) };
 }
 
 export async function issueReviewedCandidate(
@@ -81,6 +82,7 @@ export async function issueReviewedCandidate(
   const { budgetPolicy } = prepared.patch;
   if (prepared.budgetOnly && budgetPolicy !== undefined) {
     const budgetRes = await issueCandidateTestBudget({
+      ...(prepared.recoveryDigest === undefined ? {} : { recoveryDigest: prepared.recoveryDigest }),
       repoRoot: prepared.options.repoRoot,
       cacheRoot: prepared.options.cacheRoot,
       baseSha: prepared.options.baseSha,
@@ -194,9 +196,16 @@ export async function checkReviewedCandidate(
       isTrusted: prepared.patch.isTrusted,
       env: input.env,
     });
+    const recoveryCurrent = budgetCheck.receipt?.recoveryDigest === prepared.recoveryDigest;
     verification = {
-      valid: budgetCheck.valid,
-      reasons: budgetCheck.reasons,
+      valid: budgetCheck.valid && recoveryCurrent,
+      reasons: budgetCheck.valid && !recoveryCurrent
+        ? [
+            'This budget receipt does not cover the resolved global and release holds. '
+            + 'Its check started before a hold was resolved or came from svega pr verify-budget. '
+            + `Run svega pr verify-features --pr ${input.prNumber} --by <reviewer> before an unattended landing.`,
+          ]
+        : budgetCheck.reasons,
       candidateTreeSha: budgetCheck.candidateTreeSha,
       requiredFeatures: [],
       coveredFeatures: [],
