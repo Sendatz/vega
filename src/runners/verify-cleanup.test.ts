@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fixture } from './specialized-runners.test.fixture.js';
@@ -80,19 +80,24 @@ test('UI verification keeps the transform cache of an invocation that is still r
     await release.opened;
     return exit(0);
   });
-  await Promise.race([started.opened, running]);
-  const finished = await verify(async (_command, _args, _cwd, env) => {
-    quick = await produce(env);
-    return exit(1);
-  });
-  assert.equal(finished.status, 'fail');
-  assert.ok(held && quick);
-  assert.notEqual(held.cacheDir, quick.cacheDir);
-  await assert.rejects(stat(quick.cacheDir), { code: 'ENOENT' });
-  assert.equal(await readFile(held.transient, 'utf8'), 'transient');
-  release.open();
-  assert.equal((await running).status, 'pass');
-  await assert.rejects(stat(held.cacheDir), { code: 'ENOENT' });
+  try {
+    await Promise.race([started.opened, running]);
+    const finished = await verify(async (_command, _args, _cwd, env) => {
+      quick = await produce(env);
+      return exit(1);
+    });
+    assert.equal(finished.status, 'fail');
+    assert.ok(held && quick);
+    assert.notEqual(held.cacheDir, quick.cacheDir);
+    await assert.rejects(stat(quick.cacheDir), { code: 'ENOENT' });
+    assert.equal(await readFile(held.transient, 'utf8'), 'transient');
+    release.open();
+    assert.equal((await running).status, 'pass');
+    await assert.rejects(stat(held.cacheDir), { code: 'ENOENT' });
+  } finally {
+    release.open();
+    await running;
+  }
 });
 
 test('UI verification creates no transform cache for dry runs or rejected requests', async (t) => {
@@ -108,6 +113,45 @@ test('UI verification creates no transform cache for dry runs or rejected reques
   ];
   assert.deepEqual(reports.map(({ status }) => status), ['dry-run', 'error', 'error', 'error']);
   assert.deepEqual((await readdir(root)).sort(), ['external.config.mjs', 'target']);
+});
+
+const replacements = [
+  ['a pass', () => exit(0), ''],
+  ['a timeout', () => exit(0, true), 'Timed out after 7ms\n'],
+  ['a thrown executor', () => { throw new Error('synthetic'); }, 'synthetic\n'],
+] as const;
+
+for (const [name, settle, primary] of replacements) {
+  test(`UI verification preserves a directory that replaced its transform cache after ${name}`, async (t) => {
+    const { root, verify } = await setup(t);
+    const moved = join(root, 'moved-cache');
+    let produced: Awaited<ReturnType<typeof produce>> | undefined;
+    const report = await verify(async (_command, _args, _cwd, env) => {
+      produced = await produce(env);
+      await rename(produced.cacheDir, moved);
+      await mkdir(produced.cacheDir);
+      await writeFile(join(produced.cacheDir, 'different-owner'), 'keep');
+      return settle();
+    }, { packConfig: { timeoutMs: 7 } });
+    assert.ok(produced);
+    assert.ok(report.status === 'error');
+    assert.ok(report.error.startsWith(
+      `${primary}Could not remove Playwright transform cache ${produced.cacheDir}: `), report.error);
+    assert.equal(report.reportPath, produced.reportPath);
+    assert.equal(await readFile(join(produced.cacheDir, 'different-owner'), 'utf8'), 'keep');
+    assert.equal(await readFile(join(moved, 'nested', 'transient.js'), 'utf8'), 'transient');
+    assert.equal(await readFile(produced.reportPath, 'utf8'), '{}');
+  });
+}
+
+test('UI verification accepts a transform cache the run already removed', async (t) => {
+  const { verify } = await setup(t);
+  const report = await verify(async (_command, _args, _cwd, env) => {
+    const { cacheDir } = await produce(env);
+    await rm(cacheDir, { recursive: true });
+    return exit(0);
+  });
+  assert.equal(report.status, 'pass');
 });
 
 test('UI verification reports a transform cache it cannot remove instead of passing', async (t) => {

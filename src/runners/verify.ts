@@ -121,6 +121,28 @@ async function resolveEvidenceDir(worktreeRoot: string, evidenceDir: string): Pr
   return evidence;
 }
 
+async function allocateCache(evidenceDir: string) {
+  const path = await mkdtemp(join(evidenceDir, 'transform-cache-'));
+  const { dev, ino } = await lstat(path, { bigint: true });
+  return { path, dev, ino };
+}
+
+async function removeCache(cache: Awaited<ReturnType<typeof allocateCache>>): Promise<string | undefined> {
+  try {
+    const { dev, ino } = await lstat(cache.path, { bigint: true });
+    if (dev !== cache.dev || ino !== cache.ino) throw new Error('not the directory this run created');
+    await rm(cache.path, { recursive: true, force: true });
+    return undefined;
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 'ENOENT') return undefined;
+    return `Could not remove Playwright transform cache ${cache.path}: ${String(error)}`;
+  }
+}
+
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 export async function runUiVerify(options: {
   readonly worktreeRoot: string;
   readonly cachePaths: CachePaths;
@@ -132,7 +154,6 @@ export async function runUiVerify(options: {
   readonly executor?: Executor;
   readonly host?: BoundedHost;
 }): Promise<VerifyReport> {
-  let plan: VerifyPlan | undefined;
   const custom = options.packConfig?.command;
   try {
     const cwd = resolve(options.worktreeRoot);
@@ -157,8 +178,9 @@ export async function runUiVerify(options: {
     await ensureDir(evidenceDir);
     const runDir = await mkdtemp(join(evidenceDir, 'playwright-'));
     const run = planRun(target, runDir, options.specFilter);
-    plan = run.plan;
-    const cacheDir = await mkdtemp(join(evidenceDir, 'transform-cache-'));
+    const plan: VerifyPlan = run.plan;
+    const cache = await allocateCache(evidenceDir);
+    let report: VerifyReport;
     try {
       const env = withoutReceiptSigningKeys({
         ...ambientEnv(),
@@ -170,7 +192,7 @@ export async function runUiVerify(options: {
         SVEGA_VERIFY_CONFIG: plan.configPath,
         PLAYWRIGHT_JSON_OUTPUT_FILE: plan.reportPath,
         PLAYWRIGHT_LAST_RUN_OUTPUT_FILE: join(runDir, 'last-run.json'),
-        PLAYWRIGHT_TRANSFORM_CACHE_DIR: cacheDir,
+        PLAYWRIGHT_TRANSFORM_CACHE_DIR: cache.path,
       });
       const start = Date.now();
       const command = custom ?? 'playwright';
@@ -179,16 +201,16 @@ export async function runUiVerify(options: {
         ? execute(command, run.args, cwd, env, timeoutMs, custom !== undefined, repositoryTrusted, options.host)
         : options.executor(command, run.args, cwd, env, timeoutMs));
       if (timedOut) throw new Error(`Timed out after ${timeoutMs}ms`);
-      return { ...plan, ...result, status: result.exitCode === 0 ? 'pass' : 'fail', durationMs: Date.now() - start };
-    } finally {
-      await rm(cacheDir, { recursive: true, force: true }).catch((cause: unknown) => {
-        throw new Error(`Could not remove Playwright transform cache ${cacheDir}: ${String(cause)}`, { cause });
-      });
+      report = { ...plan, ...result, status: result.exitCode === 0 ? 'pass' : 'fail', durationMs: Date.now() - start };
+    } catch (error) {
+      const missing = custom === undefined && error instanceof Error && 'code' in error && error.code === 'ENOENT';
+      report = { ...plan, status: 'error', error: missing ? 'Playwright CLI was not found in the project or on PATH.' : messageOf(error) };
     }
+    const cleanup = await removeCache(cache);
+    if (cleanup === undefined) return report;
+    return { ...plan, status: 'error', error: report.status === 'error' ? `${report.error}\n${cleanup}` : cleanup };
   } catch (error) {
-    const missing = custom === undefined && plan !== undefined && error instanceof Error && 'code' in error && error.code === 'ENOENT';
-    return { ...plan, status: 'error', error: missing ? 'Playwright CLI was not found in the project or on PATH.'
-      : error instanceof Error ? error.message : String(error) };
+    return { status: 'error', error: messageOf(error) };
   }
 }
 
