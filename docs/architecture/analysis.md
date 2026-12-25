@@ -57,13 +57,13 @@ SCRATCH_ROOT="$(CDPATH= cd -- "$SCRATCH_ROOT" && pwd -P)"
 AUDIT_ROOT=
 cleanup() {
   if [ -n "$AUDIT_ROOT" ]; then
-    node -e 'require("node:fs").rmSync(process.argv[1], { recursive: true, force: true })' "$AUDIT_ROOT"
+    node -e 'require("node:fs").rmSync(process.argv[1], { recursive: true, force: true })' "$AUDIT_ROOT" && [ ! -e "$AUDIT_ROOT" ]
   fi
 }
 trap 'cleanup || exit 1' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-AUDIT_ROOT="$(mktemp -d "$SCRATCH_ROOT/architecture-audit.XXXXXX")"
+AUDIT_ROOT="$(mktemp -d "$SCRATCH_ROOT/architecture-audit.XXXXXX")" || { AUDIT_ROOT=; exit 1; }
 readonly AUDIT_ROOT
 REPO="$AUDIT_ROOT/repo"
 POLICY="$AUDIT_ROOT/policy.json"

@@ -31,15 +31,17 @@ The coordinator, implementer, and independent reviewer each own their cleanup. V
   root="${SVEGA_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/svega}/scratch"
   mkdir -p "$root"
   scratch=
-  trap 'if [ -n "$scratch" ]; then rm -r -- "$scratch" </dev/null || exit 1; fi' EXIT
+  trap 'if [ -n "$scratch" ]; then rm -r -- "$scratch" </dev/null && [ ! -e "$scratch" ] || exit 1; fi' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  scratch=$(mktemp -d "$root/check.XXXXXXXX")
+  scratch=$(mktemp -d "$root/check.XXXXXXXX") || { scratch=; exit 1; }
   readonly scratch
   printf 'Allocated %s\n' "$scratch"
   TMPDIR="$scratch" NODE_COMPILE_CACHE="$scratch/compile" your-command
 )
 ~~~
+
+If allocation fails, do not trust or remove any path that `mktemp` printed.
 
 A forced stop can skip traps. Reconcile every allocation with the record when resuming.
 

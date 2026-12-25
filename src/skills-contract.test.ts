@@ -431,5 +431,7 @@ test('skills contract: cleanup rule states ownership, removal, and verification 
     assert.match(setup, new RegExp(`^ *${variable}=$`, 'm'));
     assert.match(setup, new RegExp(`-n "\\$${variable}"`));
     for (const signal of ['EXIT', 'INT', 'TERM']) assert.match(setup, new RegExp(`^ *trap .* ${signal}$`, 'm'));
+    assert.match(setup, new RegExp(`\\[ ! -e "\\$${variable}" \\]`));
+    assert.match(text, new RegExp(`^ *${variable}="?\\$\\(mktemp -d .*\\)"? \\|\\| \\{ ${variable}=; exit 1; \\}$`, 'm'));
   }
 });
