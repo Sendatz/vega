@@ -3397,7 +3397,9 @@ async function verdict(args: Invocation): Promise<number> {
   const { root, repoCommonDir, ledger, legacy } = state;
   const { records, legacyRoots } = await loadSharedVerdictLedger(ledger, legacy);
   if (action === 'list') {
-    args.print(records, records.map(({ prRef, decision, summary }) => `${prRef} ${decision} — ${summary}`).join('\n') || 'No reviews recorded.');
+    const lines = records.map(({ prRef, decision, retired, summary }) =>
+      `${prRef} ${retired ? `withdrawn (${decision})` : decision} — ${summary}`);
+    args.print(records, lines.join('\n') || 'No reviews recorded.');
     return 0;
   }
   const prRef = required(args.value('pr'), '--pr');
