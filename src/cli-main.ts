@@ -136,7 +136,7 @@ import { classifyTaskModel, requireTaskIdentity } from './core/task-model.js';
 import { parseUniqueObservationJson } from './core/observation-json.js';
 import { reconcileWorkerIdentity, type WorkerIdentity } from './core/worker-identity.js';
 import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
-  clearActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
+  clearActiveRun, clearStaleActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
   loadWorkStore, markLandingPending, nextAction, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
   verifierKickoff, workArtifactsDir, gateScopeReview, scopeTargetForReview, validateReviewScope, withScopeReview } from './core/work.js';
@@ -4639,11 +4639,11 @@ async function observeAndReconcileAll(
   return { store: snapshot.store, observations, changes, remote, discoveredTrunk, now, sharedLedger, grouped };
 }
 
-async function clearActiveRunSafe(storePath: string, id: string, token: string): Promise<void> {
-  await updateWorkStore(storePath, (current) => {
+async function clearActiveRunSafe(storePath: string, id: string, token: string): Promise<boolean> {
+  return updateWorkStore(storePath, (current) => {
     const found = current.items.find((entry) => entry.id === id);
     if (found === undefined || found.activeRun?.token !== token) {
-      return { store: current, result: undefined };
+      return { store: current, result: false };
     }
     const now = new Date().toISOString();
     const cleaned = clearActiveRun(found);
@@ -4653,9 +4653,9 @@ async function clearActiveRunSafe(storePath: string, id: string, token: string):
         updatedAt: now,
         items: current.items.map((entry) => entry.id === id ? cleaned : entry),
       },
-      result: undefined,
+      result: isOpenWorkItem(found),
     };
-  }).catch(() => undefined);
+  }).catch(() => false);
 }
 
 async function workAdd(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
@@ -4854,9 +4854,11 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
         const afterStatus = await execGit(validatedWorktree, ['status', '--porcelain', '-z']);
         if (afterStatus.length > 0) {
           const paths = afterStatus.split('\0').filter(Boolean).map((entry) => entry.slice(3));
-          await clearActiveRunSafe(state.storePath, storedId, token);
+          const released = await clearActiveRunSafe(state.storePath, storedId, token);
           const message = `The base command modified tracked files: ${paths.join(', ')}`;
-          const nextLine = `discard or isolate the command side effects, then re-run svega task reproduce ${displayId} -- <command>`;
+          const nextLine = released
+            ? `discard or isolate the command side effects, then re-run svega task reproduce ${displayId} -- <command>`
+            : 'svega task status';
           args.print({ id: storedId, error: message, modifiedPaths: paths, artifacts, next: nextLine }, `${message}\nnext: ${nextLine}`);
           return 1;
         }
@@ -4866,7 +4868,7 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
     let applyError: Error | undefined;
     const updated = await updateWorkStore(state.storePath, (store) => {
       const current = findWorkItemOrThrow(store, storedId);
-      assertActiveRunToken(current, token);
+      if (isOpenWorkItem(current) || current.activeRun !== undefined) assertActiveRunToken(current, token);
       const cleaned = clearActiveRun(current);
       const now = new Date().toISOString();
       try {
@@ -4881,14 +4883,18 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
       } catch (error) {
         applyError = error instanceof Error ? error : new Error(String(error));
         return {
-          store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? cleaned : entry) },
+          store: cleaned === current
+            ? store
+            : { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? cleaned : entry) },
           result: cleaned,
         };
       }
     });
 
     if (applyError !== undefined) {
-      const nextLine = `fix the command and re-run svega task reproduce ${displayId} -- <failing command>`;
+      const nextLine = isOpenWorkItem(updated)
+        ? `fix the command and re-run svega task reproduce ${displayId} -- <failing command>`
+        : 'svega task status';
       args.print({ item: updated, error: applyError.message, artifacts, next: nextLine }, `${applyError.message}\nnext: ${nextLine}`);
       return 1;
     }
@@ -5318,13 +5324,13 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     }
     const updated = await updateWorkStore(state.storePath, async (store) => {
       const current = findWorkItemOrThrow(store, storedId);
+      const cleaned = clearActiveRun(current);
+      const now = new Date().toISOString();
+      const nextItem = applyGate({ ...cleaned, ...identity }, outcome, now);
       assertActiveRunToken(current, token);
       assertRedeclarable(current, identity);
       const gateArtifactPath = join(workArtifactsDir(state.evidenceDir, storedId), 'gate.json');
       await writeJsonAtomic(gateArtifactPath, outcome);
-      const cleaned = clearActiveRun(current);
-      const now = new Date().toISOString();
-      const nextItem = applyGate({ ...cleaned, ...identity }, outcome, now);
       return {
         store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
         result: nextItem,
@@ -6090,13 +6096,13 @@ async function workStop(args: Invocation, state: Awaited<ReturnType<typeof workS
   const reason = decodedReason;
   const note = args.value('note') ?? '';
   const now = new Date().toISOString();
-  const stopped = await updateWorkStore(state.storePath, (store) => {
+  const { stopped, claimed } = await updateWorkStore(state.storePath, (store) => {
     const current = findWorkItemOrThrow(store, rawId);
     const storedId = current.id;
     const nextItem = stopWork(current, reason, note, now);
     return {
       store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
-      result: nextItem,
+      result: { stopped: nextItem, claimed: clearStaleActiveRun(current).activeRun !== undefined },
     };
   });
 
@@ -6109,7 +6115,7 @@ async function workStop(args: Invocation, state: Awaited<ReturnType<typeof workS
     ]);
     const dirty = fastClean === true ? '' : fastClean === false ? 'dirty'
       : await execGit(wtRoot, ['status', '--porcelain', '--untracked-files=all']).catch(() => 'dirty');
-    if (headSha === stopped.binding.baseSha && dirty.trim().length === 0) {
+    if (!claimed && headSha === stopped.binding.baseSha && dirty.trim().length === 0) {
       await removeIsolatedWorktree({
         repoRoot: state.root,
         worktreeRoot: wtRoot,
