@@ -6,6 +6,8 @@ import { dirname, join, relative, resolve, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { repeatedReviewAdvice } from './core/agent-fix-feedback.js';
+import type { WorkEvent } from './types.js';
 
 const project = fileURLToPath(new URL('..', import.meta.url));
 const skillsRoot = join(project, 'skills');
@@ -364,6 +366,29 @@ test('skills contract: model-checks reference is tracked, hedge-free, and wired 
     reviewPlaybook.includes('svega check-model --spec <id> --verify-mutants'),
     'playbooks/review-change.md must require svega check-model --spec <id> --verify-mutants',
   );
+});
+
+test('skills contract: documented failed-review summaries produce advice only for one matching cause', () => {
+  for (const path of ['worker.md', 'playbooks/change.md', 'playbooks/bug-fix.md']) {
+    assert.ok(readFileSync(join(routerRoot, path), 'utf8').includes('references/repeated-review.md'), path);
+  }
+  const reference = readFileSync(join(routerRoot, 'references', 'repeated-review.md'), 'utf8');
+  const [first, second] = [...reference.matchAll(/^```text\n([\s\S]*?)\n```$/gm)].map((match) => match[1]);
+  assert.ok(first !== undefined && second !== undefined);
+  const advise = (firstNote: string, secondNote: string) => repeatedReviewAdvice(
+    [firstNote, secondNote].flatMap((note, attempt): WorkEvent[] => [
+      { at: `2026-01-0${attempt + 1}T00:00:00.000Z`, from: 'in-progress', to: 'checks-passed', cause: 'gate' },
+      { at: `2026-01-0${attempt + 1}T01:00:00.000Z`, from: 'checks-passed', to: 'in-progress', cause: 'verdict', note },
+    ]),
+  );
+
+  const advice = advise(first, second);
+  assert.equal(advice?.invariant, 'request.single-effect');
+  assert.equal(advice?.counterexample, 'Time out the first response, then retry with the same key; two orders exist.');
+
+  assert.equal(advise(first, second.replace(/^Invariant: .*$/m, 'Invariant: response.ordered')), undefined);
+  assert.equal(advise(first, second.replace(/^Feature: .*\n/m, '')), undefined);
+  assert.equal(advise(first, 'The test database did not start, so no product cause is verified.'), undefined);
 });
 
 test('skills contract: cleanup rule ships with the skill and is mandatory at every entry point', () => {
