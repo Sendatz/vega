@@ -1,5 +1,5 @@
 import { normalizeFeaturePath, selectMappedFeatures } from './feature-map.js';
-import { planFeature, type FeaturePlanOptions } from './feature-plan.js';
+import { diagnoseFeaturePlan, type FeaturePlanOptions } from './feature-plan.js';
 
 type Entry = FeaturePlanOptions['featureMap'][number];
 
@@ -34,8 +34,8 @@ function duplicateIds(featureMap: readonly Entry[]): ReadonlySet<string> {
 
 function featureGapReason(entry: Entry, options: FeaturePlanOptions): string | undefined {
   if (!isText(entry.scenario)) return 'Feature has no named scenario.';
-  const planned = planFeature(entry, options);
-  if (typeof planned === 'string') return 'Feature does not have a valid trusted verification plan.';
+  const planned = diagnoseFeaturePlan(entry, options);
+  if ('need' in planned) return `A valid trusted verification plan needs ${planned.need}.`;
   if (!isText(planned.driver.exercise)) return 'Feature driver has no exercise.';
   return undefined;
 }
