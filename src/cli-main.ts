@@ -65,6 +65,7 @@ import { candidateVerdict, findVerdict } from './core/candidate-verdict.js';
 import { rejectedLinkedWorkChangeReason } from './core/review-history.js';
 import type { LandingRiskVerdict } from './core/risk-policy.js';
 import { evaluateTrunkImpact, formatLandingReportText, mergeCommitBlockedReason } from './core/landing.js';
+import { claimLandingAttempt, findLandingAttempt, landingAttemptReason, type LandingAttemptHold } from './core/landing-attempt.js';
 import { blockingGateDisplayIds } from './core/gate-admission.js';
 import { mergeHold, type MergeHold } from './core/merge-hold.js';
 import { assessPatchRisk } from './cli-patch-risk.js';
@@ -3524,7 +3525,20 @@ function landingFlags(args: Invocation) {
   return { mergeQueue, unattended: mergeQueue || args.flag('risk-auto') };
 }
 
-function runLanding(
+function attemptHoldNext(hold: LandingAttemptHold, observe: string, check: string): string {
+  return hold === 'merge-requested' ? observe : `Restore access to the Vega cache, then run ${check}`;
+}
+
+function attemptHoldPreview(impact: LandingPreview, hold: LandingAttemptHold, prNumber: number, next: string) {
+  const reason = landingAttemptReason(hold, prNumber);
+  const report = formatLandingReportText(impact).replace(/^Trunk impact: merge$/m, 'Trunk impact: hold-merge-request');
+  return {
+    held: { ...impact, action: 'hold-merge-request' }, detail: { hold: { kind: hold, reason }, next },
+    text: `${report}\n${reason}\nnext: ${next}`,
+  };
+}
+
+async function runLanding(
   args: Invocation,
   state: Awaited<ReturnType<typeof autopilotState>>,
   input: Pick<CliLandingInput, 'prNumber' | 'action' | 'mode' | 'impact' | 'riskVerdict' | 'budgetCurrent'>,
@@ -3533,8 +3547,13 @@ function runLanding(
   const { root, evidenceDir } = state;
   const { prNumber, impact } = input;
   const { mergeQueue, unattended } = landingFlags(args);
-  return runCliLanding({
-    ...input, mergeQueue, mergeCommit: args.flag('merge-commit'), riskAutoOnly: unattended, repoRoot: root, env: args.env,
+  const evaluatedHead = impact.evaluatedRefs?.head;
+  const held = impact.action === 'merge' && input.mode === 'full' && evaluatedHead && Number.isSafeInteger(prNumber)
+    ? findLandingAttempt(evidenceDir, { prNumber, headSha: evaluatedHead }, (await loadWorkStore(defaultWorkStorePath(evidenceDir))).items, taskId)
+    : undefined;
+  const outcome = await runCliLanding({
+    ...input, claimAttempt: (target) => held ?? claimLandingAttempt(evidenceDir, target),
+    mergeQueue, mergeCommit: args.flag('merge-commit'), riskAutoOnly: unattended, repoRoot: root, env: args.env,
     executor: makeGhExecutor(args.env, args.io.workExecutor), dryRun: args.flag('dry-run'),
     readCandidate: async () => {
       const [{ records, legacyRoots }, { items }, headSha, trunk] = await Promise.all([
@@ -3569,6 +3588,10 @@ function runLanding(
       });
     },
   });
+  const { result } = outcome;
+  const previewed = result === undefined && outcome.impact.action === 'merge' ? held : undefined;
+  const refused = result?.status === 'blocked' && result.blocker !== 'test-budget-receipt' ? result.blocker : undefined;
+  return { ...outcome, attemptHold: previewed ?? refused };
 }
 
 async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<number> {
@@ -3655,7 +3678,7 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
       }
     }
   }
-  const { impact, result } = await runLanding(args, state, {
+  const { impact, result, attemptHold } = await runLanding(args, state, {
     action, mode, prNumber, impact: assessed, ...(risk === undefined ? {} : { riskVerdict: risk }),
     ...(budget?.kind === 'valid' ? { budgetCurrent: budget.budgetCurrent } : {}),
   });
@@ -3664,11 +3687,18 @@ async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<n
     budget, result, mode, prNumber, reviewRef: prRef, target: ['pr', 'check-merge', '--pr', String(prNumber)],
     cwd: root, patch, trunkSha: trunk,
   });
-  const next = unattended && (impact.action !== 'merge' || result?.status === 'blocked')
-    ? landingRecovery(args, { prNumber, target: checkTarget, trunkSha: trunk, mode, risk }) : recovery?.next;
+  const attemptNext = attemptHold === undefined ? undefined
+    : attemptHoldNext(attemptHold, `svega pr watch-post-merge ${prNumber}`, landingCheckCommand(args, checkTarget, trunk));
+  const next = attemptNext ?? (unattended && (impact.action !== 'merge' || result?.status === 'blocked')
+    ? landingRecovery(args, { prNumber, target: checkTarget, trunkSha: trunk, mode, risk }) : recovery?.next);
   const details = { ...(risk === undefined ? {} : { risk }), ...(next === undefined ? {} : { next }), ...recovery };
   const advice = next === undefined ? '' : `\nnext: ${next}`;
   if (result === undefined) {
+    if (attemptHold !== undefined && attemptNext !== undefined) {
+      const { held, detail, text } = attemptHoldPreview(impact, attemptHold, prNumber, attemptNext);
+      args.print({ ...held, ...detail, ...(risk === undefined ? {} : { risk }) }, text);
+      return 1;
+    }
     if (mode === 'full' && impact.action === 'merge') {
       const preview = await previewMergeWithRequiredCi(root, prNumber, impact, args.env, args.io.workExecutor);
       if (preview.hold !== undefined) {
@@ -5948,11 +5978,12 @@ async function workLand(
 
   const { patch, impact: assessed, riskVerdict, trunk, budget } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode,
     unattended ? { items: reconciledStore.items, prNumber } : undefined);
-  const { impact, result } = await runLanding(args, { ...state, root: worktreeRoot }, {
+  const { impact, result, attemptHold } = await runLanding(args, { ...state, root: worktreeRoot }, {
     prNumber, mode, impact: assessed, action: doMerge ? 'merge' : 'check', riskVerdict,
     ...(budget?.kind === 'valid' ? { budgetCurrent: budget.budgetCurrent } : {}),
   }, item.id);
   const checkCommand = landingCheckCommand(args, checkTarget, trunk);
+  const attemptNext = attemptHold === undefined ? undefined : attemptHoldNext(attemptHold, 'svega task status', checkCommand);
   const baseMismatch = diagnosePinnedBaseMismatch(item, patch, impact, mode);
   const recovery = baseMismatch !== undefined ? undefined : landingBudgetRecovery(args, {
     budget, result, mode, prNumber, reviewRef: item.verdict.prRef, target: ['task', 'check-merge', displayId],
@@ -5967,6 +5998,11 @@ async function workLand(
     const next = nextAction({ ...item, pr: prNumber }, seen, {
       svegaRoot, trunkRef: isCommandSafeRef(requestedTrunk) ? requestedTrunk : trunk, landingAction: impact.action,
     });
+    if (attemptHold !== undefined && attemptNext !== undefined) {
+      const { held, detail, text } = attemptHoldPreview(impact, attemptHold, prNumber, attemptNext);
+      args.print({ item, prNumber, impact: held, ...detail, risk: riskVerdict }, text);
+      return 1;
+    }
     if (mode === 'full' && impact.action === 'merge') {
       const preview = await previewMergeWithRequiredCi(worktreeRoot, prNumber, impact, args.env, args.io.workExecutor);
       if (preview.hold !== undefined) {
@@ -6017,8 +6053,9 @@ async function workLand(
     }
     if (!confirmed) {
       const nextLine = 'svega task status';
-      args.print({ item, impact, result, risk: riskVerdict, error: 'GitHub did not confirm the merge.', next: nextLine },
-        `GitHub did not confirm the merge.\nnext: ${nextLine}`);
+      const reason = 'GitHub did not confirm the merge.';
+      args.print({ item, impact, result: { status: 'unconfirmed', reason }, risk: riskVerdict, error: reason, next: nextLine },
+        `${reason}\nnext: ${nextLine}`);
       return 1;
     }
     const landing = {
@@ -6075,7 +6112,7 @@ async function workLand(
     return 0;
   }
 
-  const nextLine = baseMismatch?.recovery ?? recovery?.next ?? (unattended && result.status === 'blocked'
+  const nextLine = baseMismatch?.recovery ?? recovery?.next ?? attemptNext ?? (unattended && result.status === 'blocked'
     ? landingRecovery(args, { prNumber, target: checkTarget, trunkSha: trunk, mode, risk: riskVerdict }) : 'svega task status');
   const shown = landingResultForDisplay(args, result, recovery);
   args.print({ item, impact, result: shown, risk: riskVerdict, ...(baseMismatch === undefined ? {} : { baseMismatch }), ...recovery, next: nextLine },
@@ -6228,6 +6265,12 @@ async function workNext(args: Invocation, state: Awaited<ReturnType<typeof workS
         const prNumber = item.pr ?? (seen.remote.available ? seen.remote.pr?.number : undefined);
         const refs = impact.evaluatedRefs;
         if (impact.action === 'merge' && prNumber !== undefined && refs !== undefined && refs.head.length > 0 && refs.trunk.length > 0) {
+          const held = findLandingAttempt(state.evidenceDir, { prNumber, headSha: refs.head }, store.items, item.id);
+          if (held !== undefined) {
+            actions.push({ id: item.id, title: item.title, stage: item.stage, stageLabel: formatTaskStageLabel(item),
+              actor: 'none', action: landingAttemptReason(held, prNumber), command: 'svega task status' });
+            continue;
+          }
           requiredCi = await readWorkPrRequiredCi(wtRoot, prNumber, refs.head, refs.trunk, args.env, args.io.workExecutor);
         }
       } catch (error) {

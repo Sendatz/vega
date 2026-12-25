@@ -75,6 +75,9 @@ process.exit(1);
     record,
     cli,
     calls: (): string[] => existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [],
-    reset: (): void => rmSync(log, { force: true }),
+    reset: (): void => {
+      rmSync(log, { force: true });
+      rmSync(join(fx.stateDir(), 'landing-attempts'), { recursive: true, force: true });
+    },
   };
 }
