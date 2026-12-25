@@ -35,7 +35,7 @@
       "coveredFiles": [
         "src/core/automation-hold.ts"
       ],
-      "syncedCommitSha": "5ff3ea4ca3aa57fdb0147eb94a17b6b62ef8ece7"
+      "syncedCommitSha": "9e99ea95bedc799900b610c3e6fe5cd86fb77dae"
     },
     {
       "id": "mission-scheduling",
