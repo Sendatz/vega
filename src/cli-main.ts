@@ -20,7 +20,7 @@ import { createDefaultSvegaConfig, defaultSvegaConfigDir, loadSvegaConfig, resol
 import { appendGateLog, appendTestTiming, loadFormalLastRun, readGateLog, saveFormalLastRun } from './core/audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, resolveRepoStateDir, writeJsonAtomic } from './core/cache.js';
 import { automationHoldDir } from './cli-feature-decision.js';
-import { reopenChecksPassedForGate } from './core/work-gate-claim.js';
+import { carriedReviewForGate, reopenCarriedReviewForGate, reopenChecksPassedForGate } from './core/work-gate-claim.js';
 import { reconcileObservedSnapshot } from './cli-work-snapshot.js';
 import { parseFeatureArguments } from './cli-feature-arguments.js';
 import { assertHoldRecordingOptions } from './cli-hold-options.js';
@@ -5057,7 +5057,8 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
   const preItem = findWorkItemOrThrow(preview.store, rawId);
   const storedId = preItem.id;
   const displayId = formatTaskDisplayId(storedId);
-  if (preItem.stage !== 'in-progress' && preItem.stage !== 'checks-passed') {
+  if (preItem.stage !== 'in-progress' && preItem.stage !== 'checks-passed'
+    && carriedReviewForGate(preItem, preview.observations[storedId]) === undefined) {
     const fix = preItem.stage === 'created' && preItem.kind === 'bug'
       ? `Run svega task reproduce ${displayId} -- <failing command> first.`
       : preItem.stage === 'created' || preItem.stage === 'base-result-recorded'
@@ -5100,14 +5101,22 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     if (reconciled.staleIds.has(storedId)) {
       throw new Error(`Task ${displayId} changed during observation. Retry the action.`);
     }
-    if (current.stage !== 'in-progress' && current.stage !== 'checks-passed') {
+    const carried = carriedReviewForGate(active, reconciled.observations[storedId]);
+    if (current.stage !== 'in-progress' && current.stage !== 'checks-passed' && carried === undefined) {
       throw new Error(`Cannot run checks on ${displayId} in stage ${current.stage}.`);
     }
     const blockingTasks = blockingGateDisplayIds(store, storedId);
     if (blockingTasks.length > 0) {
       return { store, result: { blockingTasks } };
     }
-    if (active.stage === 'checks-passed') {
+    let updated: WorkItem = active;
+    if (active.stage === 'checks-passed') updated = reopenChecksPassedForGate(active, now);
+    if (carried !== undefined) {
+      await assertBoundWorktreeIdentity(worktreeRoot, carried.binding.branch, headSha, displayId);
+      const { records } = await loadSharedVerdictLedgerReadOnly(state.ledger, state.legacy);
+      updated = reopenCarriedReviewForGate(carried, records, headSha, now);
+    }
+    if (updated !== active) {
       const artifactPath = join(workArtifactsDir(state.evidenceDir, storedId), 'gate.json');
       try {
         await rename(artifactPath, join(dirname(artifactPath), `gate-${token}.json`));
@@ -5115,7 +5124,6 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
         if (!(error instanceof Error && 'code' in error && error.code === 'ENOENT')) throw error;
       }
     }
-    const updated = active.stage === 'checks-passed' ? reopenChecksPassedForGate(active, now) : active;
     return {
       store: { ...reconciled.store, updatedAt: now, items: reconciled.store.items.map((entry) => entry.id === storedId ? updated : entry) },
       result: { item: updated },
