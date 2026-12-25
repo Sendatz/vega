@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { assertLegalGraph, assertViolationGraph, writeLegalGraph, writeViolationGraph } from './self-gate-layers.test.fixture.js';
 
 const proj = fileURLToPath(new URL('..', import.meta.url));
 
@@ -23,12 +24,8 @@ async function runCase(t: TestContext, setup?: (d: string) => Promise<void>) {
 
 test('self-gate runs dependency-cruiser without a shell shim', async (t) => {
   const [a, b, c, d] = await Promise.all([
-    runCase(t),
-    runCase(t, async (dir) => {
-      await mkdir(join(dir, 'src', 'core'), { recursive: true });
-      await writeFile(join(dir, 'src', 'core', 'git.ts'), 'export const g = 1;\n');
-      await writeFile(join(dir, 'src', 'core', 'pack-bootstrap.ts'), "import { execFile } from 'node:child_process';\nimport { g } from './git.js';\nexport const x = [execFile, g];\n");
-    }),
+    runCase(t, writeLegalGraph),
+    runCase(t, writeViolationGraph),
     runCase(t, async (dir) => {
       await writeFile(join(dir, 'scripts', 'run-tests.mjs'), '// marker\n');
     }),
@@ -43,12 +40,8 @@ test('self-gate runs dependency-cruiser without a shell shim', async (t) => {
       }));
     }),
   ]);
-  assert.equal(a.ok, true, a.err);
-  assert.match(a.out, /self-gate pass/);
-  assert.equal(b.ok, false);
-  assert.match(b.err, /bootstrap-scanner-no-exec/);
-  assert.match(b.err, /child_process/);
-  assert.match(b.err, /src\/core\/git\.ts/);
+  assertLegalGraph(a);
+  assertViolationGraph(b);
   assert.equal(c.ok, false);
   assert.match(c.err, /self\/test-budget-baseline/);
   assert.equal(d.ok, false);
