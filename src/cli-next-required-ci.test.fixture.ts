@@ -3,10 +3,8 @@ import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
-import { inProcessCliWorkExecutor } from './cli-test-runner.test.fixture.js';
-import { requiredCiFixture } from './core/required-ci.test.fixture.js';
+import { answer, recordedGh, requiredCiReply, type GhReply } from './cli-required-ci-reader.test.fixture.js';
 import { defaultWorkStorePath } from './core/work.js';
-import { immediateWorkExecResult, markImmediateWorkExecutor } from './runners/work.js';
 import { makeFixture } from './work-cli.test.fixture.js';
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -60,87 +58,24 @@ export const PREVIEW_SCENARIOS: readonly Scenario[] = [
   { name: 'unreadable runs', runsReadable: false, expectedCommand: false, expectedCheckCalls: 3, expectedReason: 'required CI data is unreadable', expectedDetail: 'Check result pages are malformed or incomplete.' },
 ];
 
-interface GhReply {
-  readonly exitCode: number;
-  readonly stdout: string;
-  readonly stderr: string;
-}
-
-interface RunsPage {
-  readonly data: { readonly repository: { readonly object: {
-    oid: string;
-    readonly statusCheckRollup: { readonly contexts: { nodes: unknown[]; totalCount: number } };
-  } } };
-}
-
 const NO_PULL_REQUEST: GhReply = { exitCode: 1, stdout: '', stderr: 'no pull requests found' };
 
-function answer(body: unknown): GhReply {
-  return { exitCode: 0, stdout: JSON.stringify(body), stderr: '' };
-}
-
-function ghReply(args: readonly string[], trunk: string, head: string, scenario: Scenario): GhReply {
-  const asks = (...expected: string[]) => isDeepStrictEqual(args, expected);
-
-  if (asks('repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url')) {
-    return answer(scenario.repoReadable === false
-      ? { nameWithOwner: 'wrong/repo' }
-      : { defaultBranchRef: { name: 'main', target: { oid: trunk } }, nameWithOwner: 'org/repo', url: 'https://github.com/org/repo' });
-  }
-  if (asks('pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid')) {
-    if (scenario.prReadable === false) return NO_PULL_REQUEST;
-    return answer({ state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: head, baseRefOid: trunk });
-  }
-  if (asks('pr', 'view', 'svega/task-1', '--json', 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup')) {
-    if (scenario.prReadable === false) return NO_PULL_REQUEST;
-    return answer({ number: 42, state: 'OPEN', headRefOid: head, mergedAt: null, mergeCommit: null, statusCheckRollup: [] });
-  }
-
-  const ci = isDeepStrictEqual(args.slice(-2), ['--hostname', 'github.com'])
-    ? requiredCiFixture(args, {
-      repo: 'org/repo', branch: 'main', trunk, head,
-      ...(scenario.conclusion === undefined ? {} : { conclusion: scenario.conclusion }),
-      ...(scenario.appId === undefined ? {} : { appId: scenario.appId }),
-    })
-    : undefined;
-  if (ci === undefined) {
-    return { exitCode: 97, stdout: '', stderr: `write or unexpected gh operation blocked: ${args.join(' ')}` };
-  }
-  if (args[1] === 'repos/org/repo/branches/main') {
-    if (scenario.branchReadable === false) return { exitCode: 1, stdout: '', stderr: 'branch unavailable' };
-    return answer(scenario.required === false
-      ? { name: 'main', commit: { sha: trunk }, protection: { required_status_checks: { contexts: [], checks: [] } } }
-      : ci);
-  }
-  if (args[1] !== 'graphql') return answer(ci);
-  if (scenario.runsReadable === false) return answer(null);
-  const pages = ci as RunsPage[];
-  for (const { data: { repository: { object } } } of pages) {
-    if (scenario.runHead !== undefined) object.oid = scenario.runHead;
-    if (scenario.emptyRuns === true) {
-      object.statusCheckRollup.contexts.nodes = [];
-      object.statusCheckRollup.contexts.totalCount = 0;
-    }
-  }
-  return answer(pages);
-}
-
 function fakeGh(trunk: string, head: string, scenario: Scenario) {
-  const calls: string[][] = [];
-  const workExecutor = markImmediateWorkExecutor((command, args, options) => {
-    if (command !== 'gh') return inProcessCliWorkExecutor(command, args, options);
-    calls.push([...args]);
-    const reply = ghReply(args, trunk, head, scenario);
-    return immediateWorkExecResult({
-      exitCode: reply.exitCode,
-      signal: null,
-      timedOut: false,
-      stdout: Buffer.from(reply.stdout),
-      stderr: Buffer.from(reply.stderr),
-      durationMs: 0,
+  const missingPr = scenario.prReadable === false ? NO_PULL_REQUEST : undefined;
+  return recordedGh((args) => {
+    if (isDeepStrictEqual(args, ['pr', 'view', 'svega/task-1', '--json', 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup'])) {
+      return missingPr ?? answer({ number: 42, state: 'OPEN', headRefOid: head, mergedAt: null, mergeCommit: null, statusCheckRollup: [] });
+    }
+    return requiredCiReply(args, {
+      ...scenario, trunk, head,
+      unreadable: {
+        repo: scenario.repoReadable === false ? answer({ nameWithOwner: 'wrong/repo' }) : undefined,
+        pr: missingPr,
+        branch: scenario.branchReadable === false ? { exitCode: 1, stdout: '', stderr: 'branch unavailable' } : undefined,
+        runs: scenario.runsReadable === false ? answer(null) : undefined,
+      },
     });
   });
-  return { workExecutor, readCalls: () => [...calls] };
 }
 
 function stateSnapshot(root: string): string {
