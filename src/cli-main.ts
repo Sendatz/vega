@@ -165,7 +165,7 @@ import { enforcesArchitecture, parseArchitecturePolicy } from './core/architectu
 import { MISSION_PROCESS_LIMITS, previewTsJsTestCommand, runGenericJsSyntaxCheck, runTsJsPolicyAudit, runTsJsStaticChecks, runTsJsTest } from './runners/ts-js.js';
 import { formatVerifyReportText, runUiVerify } from './runners/verify.js';
 import { checkReproCommandGuard, defaultWorkExecutor, immediateWorkExecResult, isImmediateWorkExecutor, markImmediateWorkExecutor, observeWork, readImmediateWorkExecResult, runReproCommand, runWorkGate, writeReproArtifacts } from './runners/work.js';
-import { matchRecordedFailure } from './runners/repro-node-match.js';
+import { isUnreadableNodeFailure, matchRecordedFailure } from './runners/repro-node-match.js';
 import type { WorkExecResult, WorkExecutor } from './runners/work.js';
 import { runSuppressionAudit } from './core/suppression-audit.js';
 import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrust, isTrustedSource, loadTrustStore,
@@ -4828,22 +4828,23 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
       : await execGit(validatedWorktree, ['status', '--porcelain', '--untracked-files=all']).catch(() => 'dirty');
     const isolated = currentHead !== claimed.binding.baseSha || dirty.trim().length > 0;
 
-    const output = isolated
+    const runBase = async (cwd: string) => {
+      const result = await runReproCommand({
+        argv, cwd, env: args.env, timeoutMs, scratchRoot, baseSha: claimed.binding.baseSha, isolated,
+        ...(args.io.workExecutor === undefined ? {} : { executor: args.io.workExecutor }),
+      });
+      return { output: result, unreadable: claimed.kind === 'bug' && isUnreadableNodeFailure(result, cwd) };
+    };
+    const { output, unreadable } = isolated
       ? await withDetachedWorktree(
           state.root,
           state.repoCacheRoot,
           state.cacheRoot,
           `repro-${storedId}-${attempt}-${randomUUID().slice(0, 8)}`,
           claimed.binding.baseSha,
-          (detachedPath) => runReproCommand({
-            argv, cwd: detachedPath, env: args.env, timeoutMs, scratchRoot, baseSha: claimed.binding.baseSha, isolated: true,
-            ...(args.io.workExecutor === undefined ? {} : { executor: args.io.workExecutor }),
-          }),
+          runBase,
         )
-      : await runReproCommand({
-          argv, cwd: validatedWorktree, env: args.env, timeoutMs, scratchRoot, baseSha: claimed.binding.baseSha, isolated: false,
-          ...(args.io.workExecutor === undefined ? {} : { executor: args.io.workExecutor }),
-        });
+      : await runBase(validatedWorktree);
 
     const artifacts = await writeReproArtifacts(workArtifactsDir(state.evidenceDir, storedId), attempt, output);
 
@@ -4868,7 +4869,10 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
       const cleaned = clearActiveRun(current);
       const now = new Date().toISOString();
       try {
-        const nextItem = applyRepro(cleaned, output.run, allowPass, now);
+        const applied = applyRepro(cleaned, output.run, allowPass, now);
+        const nextItem: WorkItem = unreadable
+          ? { ...cleaned, reproAttempts: applied.reproAttempts, updatedAt: now }
+          : applied;
         return {
           store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },
           result: nextItem,
@@ -4885,6 +4889,15 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
     if (applyError !== undefined) {
       const nextLine = `fix the command and re-run svega task reproduce ${displayId} -- <failing command>`;
       args.print({ item: updated, error: applyError.message, artifacts, next: nextLine }, `${applyError.message}\nnext: ${nextLine}`);
+      return 1;
+    }
+
+    if (unreadable) {
+      const message = `The command failed on the base revision, but its output does not identify a failed test (attempt ${updated.reproAttempts}). `
+        + 'The failure was not recorded. Vega needs one complete Node test report with unique top-level test titles and at least one failed assertion.';
+      const nextLine = 'replace direct stdout and stderr writes in the test with t.diagnostic(), '
+        + `then run svega task reproduce ${displayId} -- node --test --test-reporter=tap <test file>`;
+      args.print({ item: updated, run: output.run, error: message, artifacts, next: nextLine }, `${message}\nnext: ${nextLine}`);
       return 1;
     }
 
