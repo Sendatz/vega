@@ -178,12 +178,36 @@ test('a replaced or missing cache is reported with its path and never deleted', 
     });
     assert.deepEqual(results, ['a']);
     assert.equal(failures.length, 1);
-    assert.ok(failures[0]?.message.includes(`${runCache}: the directory was replaced or removed`), failures[0]?.message);
+    const reason = index < 2
+      ? 'another entry replaced the created directory and was left intact'
+      : 'the created directory is no longer at this path';
+    assert.equal(failures[0]?.message, `test run cache cleanup failed for ${runCache}: ${reason}`);
     assert.equal(existsSync(join(runCache, 'source.ts')), index < 2);
     assert.equal(existsSync(`${runCache}-moved`), true);
   }
   assert.equal(readFileSync(source, 'utf8'), 'source');
   assert.deepEqual(signals.eventNames(), []);
+});
+
+test('a failed signal setup starts no worker and still attempts every cleanup', async (t) => {
+  const { cacheRoot, signals, run } = fixture(t);
+  signals.on('removeListener', (signal: string | symbol) => {
+    throw new Error(`${String(signal)} removal failed`);
+  });
+  signals.on = (signal, listener) => {
+    signals.addListener(signal, listener);
+    if (signal === 'SIGTERM') throw new Error('setup failed');
+    return signals;
+  };
+  const { results, failures } = await run(['a'], 1, async () => assert.fail('no worker may start'));
+  assert.deepEqual(results, [undefined]);
+  assert.deepEqual(failures.map(({ message }) => message), [
+    'could not listen for interrupts: setup failed',
+    'could not stop listening for SIGINT: SIGINT removal failed',
+    'could not stop listening for SIGTERM: SIGTERM removal failed',
+  ]);
+  assert.deepEqual(readdirSync(cacheRoot).sort(), callerEntries);
+  assert.deepEqual(signals.eventNames(), ['removeListener']);
 });
 
 test('cleanup removes links to the project without following them', async (t) => {
