@@ -8,7 +8,8 @@ import { mergePolicyPacks } from './core/policy-pack.js';
 import { computeWorktreeId } from './core/stack-detector.js';
 import { computeConfigHash } from './core/trust.js';
 import { computeDeltaFingerprint, computeGitPatchId, defaultVerdictLedgerPath, recordVerdict } from './core/verdict-ledger.js';
-import { fixture, previewLanding, recordArgs } from './inverted-pyramid.test.fixture.js';
+import { previewLanding } from './inverted-pyramid-preview.test.fixture.js';
+import { fixture, recordArgs } from './inverted-pyramid.test.fixture.js';
 
 test('the shared stores import legacy records from each linked checkout and preserve signed verdicts', async (t) => {
   const main = fixture(t);

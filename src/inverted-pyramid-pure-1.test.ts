@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { symlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { fixture, previewLanding, recordArgs } from './inverted-pyramid.test.fixture.js';
+import { previewLanding } from './inverted-pyramid-preview.test.fixture.js';
+import { fixture, recordArgs } from './inverted-pyramid.test.fixture.js';
 
 test('linked worktrees share fleet items and verdicts while enforcing checkout policy', async (t) => {
   const main = fixture(t);
