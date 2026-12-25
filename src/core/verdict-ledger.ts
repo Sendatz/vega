@@ -24,6 +24,7 @@ import { reviewCoversHead, reviewScopeKeys, verdictPrKey } from './review-scope-
 import { ambientEnv, withoutReceiptSigningKeys } from './signing-env.js';
 import { exceptionSummary, hasExceptionSummary } from './task-exception-text.js';
 import { isExceptionReceipt, taskExceptionValid } from './task-exception.js';
+import { isApprovalId } from './task-review-commit.js';
 import { resolveEffectiveModeBudgets } from './test-budget.js';
 import {
   compareTestBudgetBaselines, isTestBudgetBaselinePath, readRevisionTestBudgetBaseline,
@@ -1314,6 +1315,7 @@ function isVerdict(value: unknown): value is VerdictRecord {
       value.summary, value.gateSummary, value.recordedAt].every(isString)
     && [value.deltaFingerprint, value.policyHash, value.runId, value.receiptDigest, value.signature].every(isOptionalString)
     && (value.testBudgetDigest === undefined || (isString(value.testBudgetDigest) && /^[0-9a-f]{64}$/.test(value.testBudgetDigest)))
+    && (value.approvalId === undefined || isApprovalId(value.approvalId))
     && isDecision(value.decision)
     && Array.isArray(value.liveEvidence) && value.liveEvidence.every(isString)
     && Array.isArray(value.gateLoosening) && value.gateLoosening.every(isFinding)
@@ -1455,13 +1457,14 @@ type CountersignInput = Omit<CountersignRecord, 'signedAt'>;
 
 export function computeVerdictReceiptDigest({
   prRef, baseSha, headSha, patchId, deltaFingerprint, policyHash, ownerId, verifierId,
-  decision, summary, liveEvidence, gateSummary, gateLoosening, exception, testBudgetDigest,
+  decision, summary, liveEvidence, gateSummary, gateLoosening, exception, testBudgetDigest, approvalId,
 }: VerdictInput): string {
   return computeConfigHash({
     prRef, baseSha, headSha, patchId, deltaFingerprint, policyHash, ownerId, verifierId,
     decision, summary, liveEvidence, gateSummary, gateLoosening,
     ...(exception === undefined ? {} : { exception }),
     ...(testBudgetDigest === undefined ? {} : { testBudgetDigest }),
+    ...(approvalId === undefined ? {} : { approvalId }),
   });
 }
 
@@ -1599,6 +1602,7 @@ export function checkVerdictValidity({
     return invalid('PR base changed for the same head commit. Fresh independent verification is required.');
   }
   if (record.decision === 'fail') return invalid('Independent verification failed.');
+  if (record.retired === 'unsaved') return invalid('The task never saved this review. Fresh independent verification is required.');
   if (record.retired) return invalid('A later check run retired this review. Fresh independent verification is required.');
   if (!reviewCoversHead(record, currentHeadSha)) {
     return invalid('This review approved an over-limit scope for its reviewed commit only. Fresh independent verification is required.');
@@ -1825,6 +1829,9 @@ async function persistVerdict(
   if (Object.hasOwn(record, 'rejectionHistory')) throw new TypeError('rejectionHistory is derived and cannot be supplied.');
   if (Object.hasOwn(record, 'retired')) throw new TypeError('retired is derived and cannot be supplied.');
   if (Object.hasOwn(record, 'scopeBound')) throw new TypeError('scopeBound is derived and cannot be supplied.');
+  if (record.approvalId !== undefined && !isApprovalId(record.approvalId)) {
+    throw new TypeError('approvalId must be a random UUID qualified by its task ID.');
+  }
   if (record.ownerId.trim() === record.verifierId.trim()) throw new Error('A verdict requires an independent verifier');
   if (!isAuthorized(record.verifierId, authPolicy?.authorizedVerifiers)) throw new Error('Verdict requires an authorized verifier.');
   const evidenceError = verdictEvidenceError(record);

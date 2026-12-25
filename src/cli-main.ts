@@ -118,6 +118,7 @@ import { formatGateReportText, formatUngatedList, uiChangeAdvisories } from './c
 import { exceptionTargetId } from './core/task-exception-target.js';
 import { exceptionFindingText, exceptionSummary } from './core/task-exception-text.js';
 import { taskExceptionValid } from './core/task-exception.js';
+import { newApprovalId } from './core/task-review-commit.js';
 import { appendTaskException } from './core/work-exception.js';
 import { matchesRejectedChange } from './core/review-rejection.js';
 import { DEFAULT_HARD_MAX_DIFF_LINES, DEFAULT_MAX_DIFF_LINES } from './core/scope-budget.js';
@@ -3398,7 +3399,7 @@ async function verdict(args: Invocation): Promise<number> {
   const { records, legacyRoots } = await loadSharedVerdictLedger(ledger, legacy);
   if (action === 'list') {
     const lines = records.map(({ prRef, decision, retired, summary }) =>
-      `${prRef} ${retired ? `withdrawn (${decision})` : decision} — ${summary}`);
+      `${prRef} ${retired ? `${retired === 'unsaved' ? retired : 'withdrawn'} (${decision})` : decision} — ${summary}`);
     args.print(records, lines.join('\n') || 'No reviews recorded.');
     return 0;
   }
@@ -5411,6 +5412,7 @@ function taskVerdictTransitionInput({
     readonly headSha: string;
     readonly patchId: string;
     readonly recordedAt: string;
+    readonly approvalId?: string;
   };
   readonly scopeDecision: ScopeDecision | undefined;
 }): WorkVerdictInput {
@@ -5510,8 +5512,10 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
     ...(exception === undefined ? {} : { exception }),
     ...patch,
   };
+  const approval = decision === 'fail' ? {} : { approvalId: newApprovalId(storedId) };
   const ledgerInput = {
     ...input,
+    ...approval,
     ...(countersign !== undefined && hasMatchingCountersign(input, countersign) ? { countersign } : {}),
   };
   const now = new Date().toISOString();
@@ -5547,6 +5551,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
           headSha: input.headSha,
           patchId: input.patchId,
           recordedAt: now,
+          ...approval,
         },
         scopeDecision,
       }), now);
@@ -5576,6 +5581,7 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
           headSha: record.headSha,
           patchId: record.patchId,
           recordedAt: record.recordedAt,
+          ...approval,
         },
         scopeDecision,
       }), now);
