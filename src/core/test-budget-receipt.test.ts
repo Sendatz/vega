@@ -294,6 +294,29 @@ test('external cache stores and validates receipts and baseline observations whi
   assert.equal(await readCachedBaselineObservation(cacheRoot, cacheKey, OID_T, 'unit'), undefined);
 });
 
+test('an optional recoveryDigest is validated and signed without changing ordinary receipts or manual verification', () => {
+  const input = {
+    policyDigest: DIGEST_A, baseSha: OID_A, headSha: OID_B, trunkSha: OID_C, candidateTreeSha: OID_T,
+    ownerId: 'Builder', verifierId: 'Reviewer', signingKey: SIGNING_KEY, modes: {},
+  };
+  const failure = (value: unknown) => {
+    const result = verifyTestBudgetReceipt(value, { ...input, requireSignature: true, requiredModes: {} });
+    return result.valid ? undefined : result.failure;
+  };
+  const ordinary = createTestBudgetReceipt(input);
+  const bound = createTestBudgetReceipt({ ...input, recoveryDigest: DIGEST_B });
+  assert.equal(Object.hasOwn(ordinary, 'recoveryDigest'), false);
+  assert.notEqual(bound.receiptDigest, ordinary.receiptDigest);
+  assert.deepEqual([failure(ordinary), failure(bound)], [undefined, undefined]);
+  for (const [receipt, recoveryDigest] of [[ordinary, DIGEST_B], [bound, DIGEST_A], [bound, undefined]] as const) {
+    assert.equal(failure({ ...receipt, recoveryDigest }), 'digest-mismatch');
+  }
+  for (const recoveryDigest of [null, 7, '', 'B'.repeat(64), 'b'.repeat(63)]) {
+    assert.equal(failure({ ...bound, recoveryDigest }), 'malformed-receipt');
+  }
+  assert.throws(() => createTestBudgetReceipt({ ...input, recoveryDigest: 'b'.repeat(63) }), /SHA-256 recoveryDigest/);
+});
+
 test('computeVerdictReceiptDigest preserves legacy digest when testBudgetDigest is absent and binds it when present', () => {
   const baseVerdict: Omit<VerdictRecord, 'recordedAt'> = {
     prRef: '42',
