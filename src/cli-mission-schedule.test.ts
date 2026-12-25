@@ -9,35 +9,34 @@ import test from 'node:test';
 import { job, outside, posixOnly, setup } from './cli-mission-schedule.test.fixture.js';
 
 test('plan-waves and job-run dispatch the same path, feature, and resource waves', posixOnly, async (t) => {
-  const paths = await setup(t);
-  await paths.assertParity([
+  const { assertParity, dispatchWaves } = await setup(t);
+  await assertParity([
     job('directory', 'inspect', ['dir/']),
     job('descendant', 'inspect', ['dir/file.txt']),
   ], [['directory'], ['descendant']]);
 
-  const folded = await setup(t);
-  await folded.assertParity([
+  await assertParity([
     job('upper', 'inspect', ['Café/']),
     job('lower', 'inspect', ['café/file.txt']),
   ], [['upper'], ['lower']]);
 
-  const disjoint = await setup(t);
-  await disjoint.assertParity([
+  await assertParity([
     job('dir', 'inspect PAIR', ['dir/']),
     job('dir2', 'inspect PAIR', ['dir2/file.txt']),
   ], [['dir', 'dir2']]);
 
-  const feature = await setup(t);
-  await feature.assertParity([
+  await assertParity([
     { ...job('feature-a', 'inspect', ['a.txt']), features: ['login'] },
     { ...job('feature-b', 'inspect', ['b.txt']), features: ['login'] },
   ], [['feature-a'], ['feature-b']]);
 
-  const resource = await setup(t);
-  await resource.assertParity([
+  await assertParity([
     { ...job('resource-a', 'inspect', ['a.txt']), resources: ['db'] },
     { ...job('resource-b', 'inspect', ['b.txt']), resources: ['db'] },
   ], [['resource-a'], ['resource-b']]);
+
+  assert.equal(dispatchWaves().join(' '),
+    'directory descendant upper lower dir,dir2 feature-a feature-b resource-a resource-b');
 });
 
 test('plan-waves and job-run account for both paths of a rename declaration', posixOnly, async (t) => {
