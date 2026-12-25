@@ -633,32 +633,6 @@ function tryEvalSimpleGhShimOnPath(
         }
         return buildWorkExecResult(1, '', 'unexpected gh call');
       }
-      if (text.includes('"$dir/calls.jsonl"') && text.includes('"$dir/resp_graphql.out"')) {
-        const emitFirstLine = (file: string): string => readFileSync(join(dir, file), 'utf8').split(/\r?\n/)[0] ?? '';
-        if (text.includes('"$dir/pr.out"')) {
-          appendFileSync(join(dir, 'calls.jsonl'), `${JSON.stringify(args)}\n`);
-          if (args[0] === 'repo' && args[1] === 'view') {
-            if (statSync(join(dir, 'repo.fail'), { throwIfNoEntry: false })?.isFile()) {
-              return buildWorkExecResult(1, '', 'unavailable');
-            }
-            return buildWorkExecResult(0, emitFirstLine('repo.out'));
-          }
-          if (args[0] === 'pr' && args[1] === 'view') {
-            return buildWorkExecResult(0, emitFirstLine('pr.out'));
-          }
-          if (args[0] === 'api') {
-            if (args[1] === 'graphql') {
-              if (statSync(join(dir, 'runs.fail'), { throwIfNoEntry: false })?.isFile()) {
-                return buildWorkExecResult(1, '', 'unavailable');
-              }
-              return buildWorkExecResult(0, emitFirstLine('resp_graphql.out'));
-            }
-            if (args[1] === 'repos/org/repo/branches/main') return buildWorkExecResult(0, emitFirstLine('resp_branch.out'));
-            if (args[1] === 'repos/org/repo/rules/branches/main?per_page=100') return buildWorkExecResult(0, emitFirstLine('resp_rules.out'));
-          }
-          return buildWorkExecResult(1, '', `unavailable or unexpected: ${args.join(' ')}`);
-        }
-      }
       if (
         text === '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$SVEGA_TEST_GH_LOG"\nexit 1\n'
         || text === '#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$SVEGA_TEST_GH_LOG"\nexit 1'

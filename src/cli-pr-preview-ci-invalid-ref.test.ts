@@ -12,11 +12,11 @@ test('full previews never advise a merge for a PR reference that is not a positi
   for (const prRef of ['42abc', '0', '1e3', '9007199254740993', 'topic']) {
     for (const spelling of SPELLINGS) {
       const label = `${prRef}: ${spelling.join(' ')}`;
-      const env = gh.env({});
-      const json = await fx.run([...spelling, '--pr', prRef, '--json'], { env });
+      const options = gh.options({});
+      const json = await fx.run([...spelling, '--pr', prRef, '--json'], options);
       assert.equal(json.code, 1, `${label}: ${json.stdout}${json.stderr}`);
       assert.partialDeepStrictEqual(JSON.parse(json.stdout), { action: 'hold-required-ci', hold: { kind: 'ci-unreadable' } });
-      const text = await fx.run([...spelling, '--pr', prRef], { env });
+      const text = await fx.run([...spelling, '--pr', prRef], options);
       assert.equal(text.code, 1, label);
       assert.doesNotMatch(text.stdout, /Trunk impact: merge/, label);
       assert.deepEqual(gh.calls(), [], label);
