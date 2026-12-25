@@ -44,21 +44,25 @@ test('a lost merge response is not retried from the task, the PR or a linked wor
   const landingPending = { status: 'queued', at: '2026-12-15T00:00:00.000Z' };
   writeFileSync(storePath, JSON.stringify({ ...store, items: store.items.map((item) => ({ ...item, pr: 42, landingPending })) }));
   assert.partialDeepStrictEqual(await run(1, ['task', 'merge', 'task-1']), { result: refused });
+  writeFileSync(storePath, reviewed);
+  assert.partialDeepStrictEqual(await run(1, ['task', 'merge', 'task-1', '--dry-run']), { result: { status: 'dry-run' } });
   assert.equal(gh.merges(), 0);
   assert.equal(existsSync(join(fx.stateDir(), 'landing-attempts')), false);
-  writeFileSync(storePath, reviewed);
 
   assert.partialDeepStrictEqual(await run(1, ['task', 'merge', 'task-1']), { result: { status: 'unconfirmed' } });
   assert.equal(gh.merges(), 1);
-  assert.partialDeepStrictEqual(await run(1, ['task', 'check-merge', 'task-1']), {
-    impact: { action: 'hold-merge-request' }, next: 'svega task status',
-  });
+  const hold = { action: 'hold-merge-request' };
+  assert.partialDeepStrictEqual(await run(1, ['task', 'check-merge', 'task-1']), { impact: hold, next: 'svega task status' });
   assert.partialDeepStrictEqual(await run(0, ['task', 'next']), [{ actor: 'none', command: 'svega task status' }]);
-  assert.partialDeepStrictEqual(await run(1, ['task', 'merge', 'task-1']), { result: refused, next: 'svega task status' });
 
   const watch = 'svega pr watch-post-merge 42';
-  assert.partialDeepStrictEqual(await run(1, ['pr', 'check-merge', '--pr', '42'], worktree), { action: 'hold-merge-request', next: watch });
-  assert.partialDeepStrictEqual(await run(1, ['pr', 'merge', '--pr', '42'], worktree), { result: refused, next: watch });
+  assert.partialDeepStrictEqual(await run(1, ['pr', 'check-merge', '--pr', '42'], worktree), { ...hold, next: watch });
+  for (const flags of [[], ['--dry-run']]) {
+    assert.partialDeepStrictEqual(await run(1, ['task', 'merge', 'task-1', ...flags]), { result: refused, next: 'svega task status' });
+    assert.partialDeepStrictEqual(await run(1, ['pr', 'merge', '--pr', '42', ...flags], worktree), { result: refused, next: watch });
+  }
+  const landPreview = ['land', 'merge', '--pr', '42', '--mode', 'full', '--dry-run'];
+  assert.partialDeepStrictEqual(await run(1, landPreview, worktree), { result: refused, next: watch });
   assert.equal(gh.merges(), 1);
   for (const root of [fx.repo, worktree]) assert.equal(fx.git(root, 'status', '--porcelain'), '');
 

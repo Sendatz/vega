@@ -82,8 +82,7 @@ test('dry runs and refused preflights keep the opportunity', async (t) => {
   const { input, merges } = landing(dir);
   assert.equal((await executeSafeLanding({ ...input, dryRun: true })).status, 'dry-run');
   assert.equal((await executeSafeLanding({ ...input, mode: 'stack' })).status, 'verified');
-  assert.equal((await executeSafeLanding(input, async () => false)).status, 'blocked');
-  assert.equal((await executeReviewedLanding(input, async () => false)).status, 'blocked');
+  for (const land of [executeSafeLanding, executeReviewedLanding]) assert.equal((await land(input, async () => false)).status, 'blocked');
   for (const remote of [{ conclusion: 'FAILURE' }, { prHead: 'c'.repeat(40) }]) {
     assert.equal((await executeSafeLanding(landing(dir, 'open', remote).input)).status, 'blocked');
   }

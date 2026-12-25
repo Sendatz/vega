@@ -3588,10 +3588,11 @@ async function runLanding(
       });
     },
   });
-  const { result } = outcome;
+  const result: typeof outcome.result = held !== undefined && outcome.result?.status === 'dry-run'
+    ? { status: 'blocked', blocker: held, reason: landingAttemptReason(held, prNumber) } : outcome.result;
   const previewed = result === undefined && outcome.impact.action === 'merge' ? held : undefined;
   const refused = result?.status === 'blocked' && result.blocker !== 'test-budget-receipt' ? result.blocker : undefined;
-  return { ...outcome, attemptHold: previewed ?? refused };
+  return { ...outcome, result, attemptHold: previewed ?? refused };
 }
 
 async function land(args: Invocation, legacyDefaultMergeStack = true): Promise<number> {
