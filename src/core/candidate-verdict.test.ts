@@ -211,6 +211,53 @@ test('landing never carries an earlier approval past a refusal of the same patch
   expectLanding(current, [current, refusal]);
 });
 
+const moved = 'c'.repeat(40);
+
+function carriedTask(id: string) {
+  return { ...landingTask(id), verdict: { ...task(id, moved).verdict, patchId: 'patch' } };
+}
+
+test('landing follows the stored review after a second move or a return to its original head', () => {
+  const item = carriedTask('a');
+  const byBranch = { id: 'a', binding, verdict: item.verdict };
+  for (const headSha of [earlier, head]) {
+    const original = review('work:a', { headSha, signature: 'signed' });
+    for (const work of [item, byBranch]) {
+      expectLanding(original, [original, review('7', { retired: true }), review('8')], [work]);
+    }
+  }
+});
+
+test('landing never replaces the stored review with another record of the task', () => {
+  const item = carriedTask('a');
+  for (const headSha of [earlier, head, moved]) {
+    const original = review('work:a', { headSha });
+    const withdrawn = review('work:a', { headSha, retired: true });
+    const unrelated = review('work:a', { headSha, recordedAt: 'other' });
+    for (const record of [withdrawn, unrelated, review('work:a', { headSha, patchId: 'other' })]) {
+      expectLanding(undefined, [record, review('8')], [item]);
+    }
+    expectLanding(undefined, [withdrawn, unrelated], [item]);
+    expectLanding(undefined, [original, unrelated], [item]);
+    expectLanding(undefined, [original], [{ ...item, id: 'b' }]);
+    expectLanding(undefined, [original, review('work:b', { headSha })], [item, carriedTask('b')]);
+  }
+});
+
+test('landing never carries the stored review past a refusal of its task', () => {
+  const item = carriedTask('a');
+  const original = review('work:a', { headSha: earlier });
+  const returned = review('work:a');
+  const refusal = review('work:a', { decision: 'fail', recordedAt: 'later' });
+  const samePatch = { ...refusal, headSha: 'd'.repeat(40) };
+  const otherPatch = { ...refusal, patchId: 'other' };
+  for (const refused of [refusal, samePatch, otherPatch, review('#7', { headSha: earlier, decision: 'fail' })]) {
+    expectLanding(refused, [original, refused], [item]);
+  }
+  expectLanding(refusal, [returned, refusal], [item]);
+  expectLanding(original, [original, { ...samePatch, patchId: 'other' }], [item]);
+});
+
 test('current linked decisions survive earlier history and unrelated current PR refusals', () => {
   const history = review('work:a', { headSha: earlier });
   const unrelatedRefusal = review('8', { decision: 'fail' });

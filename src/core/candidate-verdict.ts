@@ -53,19 +53,21 @@ export function candidateVerdict(
   return direct.find((record) => record.prRef === pr) ?? direct[0] ?? (linked.length === 1 ? linked[0] : undefined);
 }
 
+function isStoredReview(record: VerdictRecord, { prRef, patchId, recordedAt }: WorkVerdictRef): boolean {
+  return record.retired === undefined && record.prRef === prRef
+    && record.patchId === patchId && record.recordedAt === recordedAt;
+}
+
 function landingLinks(
-  ledger: readonly VerdictRecord[], items: readonly LandingTask[], { prNumber, headBranch, headSha }: LandingTarget,
+  ledger: readonly VerdictRecord[], items: readonly LandingTask[], { prNumber, headBranch }: LandingTarget,
 ): readonly ReviewLink[] {
   return items.flatMap(({ id, pr, binding, verdict }): readonly ReviewLink[] => {
     const relevant = pr === undefined ? binding.branch === headBranch : pr === prNumber;
     if (!relevant) return [];
     if (verdict === undefined) return [{ id, pr: prNumber }];
     const { prRef } = verdict;
-    const carriedHeads = verdict.headSha !== headSha ? [] : ledger
-      .filter((record) => record.prRef === prRef && record.patchId === verdict.patchId
-        && record.recordedAt === verdict.recordedAt)
-      .map((record) => record.headSha);
-    return [...new Set([verdict.headSha, ...carriedHeads])]
+    const reviewedHeads = ledger.filter((record) => isStoredReview(record, verdict)).map((record) => record.headSha);
+    return [...new Set([verdict.headSha, ...reviewedHeads])]
       .map((reviewedHead) => ({ id, pr: prNumber, verdict: { prRef, headSha: reviewedHead } }));
   });
 }
@@ -85,5 +87,11 @@ export function landingVerdict(
   const selected = candidateVerdict(ledger, links, prNumber, headSha);
   if (selected === undefined || selected.headSha === headSha) return selected;
   const { direct, linked } = activeReviews(ledger, links, prNumber);
-  return [...direct, ...linked].find((record) => record.decision === 'fail' && record.patchId === patchId) ?? selected;
+  const sameRef = ledger.filter((record) => record.retired === undefined && record.prRef === selected.prRef);
+  const refusal = [...direct, ...linked, ...sameRef].find((record) =>
+    record.decision === 'fail' && (record.headSha === headSha || record.patchId === patchId));
+  if (refusal !== undefined) return refusal;
+  const carries = direct.includes(selected)
+    || items.some(({ verdict }) => verdict !== undefined && isStoredReview(selected, verdict));
+  return carries ? selected : undefined;
 }
