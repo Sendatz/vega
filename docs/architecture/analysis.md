@@ -47,12 +47,21 @@ From a Vega checkout, build the CLI first. The following example creates a tempo
 `--head` defaults to `HEAD` when you omit it. The example passes both commit IDs to make the compared snapshots explicit.
 
 ```sh
+(
 set -eu
 
 VEGA_CLI="$(pwd)/dist/cli.js"
-CACHE_ROOT="${SVEGA_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/svega}"
-mkdir -p "$CACHE_ROOT"
-AUDIT_ROOT="$(mktemp -d "$CACHE_ROOT/architecture-audit.XXXXXX")"
+SCRATCH_ROOT="${SVEGA_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/svega}/scratch"
+mkdir -p "$SCRATCH_ROOT"
+SCRATCH_ROOT="$(CDPATH= cd -- "$SCRATCH_ROOT" && pwd -P)"
+AUDIT_ROOT="$(mktemp -d "$SCRATCH_ROOT/architecture-audit.XXXXXX")"
+readonly AUDIT_ROOT
+cleanup() {
+  node -e 'require("node:fs").rmSync(process.argv[1], { recursive: true, force: true })' "$AUDIT_ROOT"
+}
+trap 'cleanup || exit 1' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 REPO="$AUDIT_ROOT/repo"
 POLICY="$AUDIT_ROOT/policy.json"
 mkdir -p "$REPO/ui" "$REPO/db"
@@ -91,7 +100,7 @@ set -e
 AFTER="$(git -C "$REPO" status --short)"
 printf 'exit codes: clean=%s violation=%s invalid=%s\n' "$CLEAN_EXIT" "$VIOLATION_EXIT" "$INVALID_EXIT"
 printf 'worktree status: before=%s after=%s\n' "${BEFORE:-clean}" "${AFTER:-clean}"
-node -e 'require("node:fs").rmSync(process.argv[1], { recursive: true, force: true })' "$AUDIT_ROOT"
+)
 ```
 
 The clean comparison reports `status: "pass"` and exits with code 0. The second comparison reports `status: "fail"` with an introduced finding and exits with code 1. The invalid revision prints an error to stderr and exits with code 1. Both worktree status values are `clean`; the command reads the selected commits and makes no automatic edits. A failing standalone audit is a report result. It does not block `svega check` or run automatically in a harness.

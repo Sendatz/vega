@@ -32,7 +32,7 @@ The coordinator, implementer, and independent reviewer each own their cleanup. V
   mkdir -p "$root"
   scratch=$(mktemp -d "$root/check.XXXXXXXX")
   readonly scratch
-  trap 'rm -r -- "$scratch" || exit 1' EXIT
+  trap 'rm -r -- "$scratch" </dev/null || exit 1' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
   printf 'Allocated %s\n' "$scratch"
