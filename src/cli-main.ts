@@ -4639,11 +4639,11 @@ async function observeAndReconcileAll(
   return { store: snapshot.store, observations, changes, remote, discoveredTrunk, now, sharedLedger, grouped };
 }
 
-async function clearActiveRunSafe(storePath: string, id: string, token: string): Promise<void> {
-  await updateWorkStore(storePath, (current) => {
+async function clearActiveRunSafe(storePath: string, id: string, token: string): Promise<boolean> {
+  return updateWorkStore(storePath, (current) => {
     const found = current.items.find((entry) => entry.id === id);
     if (found === undefined || found.activeRun?.token !== token) {
-      return { store: current, result: undefined };
+      return { store: current, result: false };
     }
     const now = new Date().toISOString();
     const cleaned = clearActiveRun(found);
@@ -4653,9 +4653,9 @@ async function clearActiveRunSafe(storePath: string, id: string, token: string):
         updatedAt: now,
         items: current.items.map((entry) => entry.id === id ? cleaned : entry),
       },
-      result: undefined,
+      result: isOpenWorkItem(found),
     };
-  }).catch(() => undefined);
+  }).catch(() => false);
 }
 
 async function workAdd(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
@@ -4854,9 +4854,11 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
         const afterStatus = await execGit(validatedWorktree, ['status', '--porcelain', '-z']);
         if (afterStatus.length > 0) {
           const paths = afterStatus.split('\0').filter(Boolean).map((entry) => entry.slice(3));
-          await clearActiveRunSafe(state.storePath, storedId, token);
+          const released = await clearActiveRunSafe(state.storePath, storedId, token);
           const message = `The base command modified tracked files: ${paths.join(', ')}`;
-          const nextLine = `discard or isolate the command side effects, then re-run svega task reproduce ${displayId} -- <command>`;
+          const nextLine = released
+            ? `discard or isolate the command side effects, then re-run svega task reproduce ${displayId} -- <command>`
+            : 'svega task status';
           args.print({ id: storedId, error: message, modifiedPaths: paths, artifacts, next: nextLine }, `${message}\nnext: ${nextLine}`);
           return 1;
         }
