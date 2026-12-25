@@ -10,12 +10,14 @@ import {
   checkVerdictValidity, loadSharedVerdictLedger, loadSharedVerdictLedgerReadOnly, loadVerdictLedger, recordVerdict,
 } from './verdict-ledger.js';
 import {
-  applyGate, applyVerdict, createWork, defaultWorkStorePath, emptyWorkStore, reconcile, scopeTargetForReview, withScopeReview,
+  applyGate, applyLanding, applyVerdict, createWork, defaultWorkStorePath, emptyWorkStore, reconcile, scopeTargetForReview,
+  withScopeReview,
 } from './work.js';
 
 const BASE = 'a'.repeat(40);
 const HEAD = 'b'.repeat(40);
 const MOVED = 'c'.repeat(40);
+const NEXT = 'd'.repeat(40);
 const at = (hour: number) => `2026-01-01T0${hour}:00:00.000Z`;
 
 function review(fields: Partial<VerdictRecord> = {}): VerdictRecord {
@@ -38,13 +40,13 @@ function checked(item: WorkItem, headSha: string, ranAt: string, overLimit: bool
   return applyGate(item, { passed: true, proof: withScopeReview(proof, overLimit ? scope : undefined) }, ranAt);
 }
 
-function reviewed(item: WorkItem, { prRef, headSha, patchId, recordedAt }: VerdictRecord): WorkItem {
+function reviewed(item: WorkItem, { prRef, verifierId, headSha, patchId, recordedAt }: VerdictRecord): WorkItem {
   const target = scopeTargetForReview(item);
   const scoped = target === undefined ? {} : {
-    scopeDecision: makeScopeDecision(target, scopeTargetKey(target), 'reviewer', 'approve', 'One coherent change'),
+    scopeDecision: makeScopeDecision(target, scopeTargetKey(target), verifierId, 'approve', 'One coherent change'),
   };
   return applyVerdict(item, {
-    decision: 'pass', prRef, verifierId: 'reviewer', headSha, patchId, recordedAt, ...scoped,
+    decision: 'pass', prRef, verifierId, headSha, patchId, recordedAt, ...scoped,
   }, recordedAt);
 }
 
@@ -146,6 +148,76 @@ test('a fresh review follows its own scope and leaves the earlier approval bound
   assert.deepEqual(records.map((record) => validity(record, MOVED).valid), [true, false]);
   assert.deepEqual(selections(records, [item], MOVED), [records[0], records[0]]);
   assert.equal(validity(records[0], HEAD).valid, false);
+});
+
+const approvalTimes = ['2025-12-31T02:00:00.000Z', '2026-01-01T01:59:59.999Z', at(2), at(5)];
+
+function carriedTo(item: WorkItem, record: VerdictRecord, headSha: string): WorkItem {
+  const carried = reconcile(item, { ...seen(headSha), verdictValid: validity(record, headSha) }, at(6)).item;
+  assert.equal(carried.stage, 'review-passed');
+  assert.equal(carried.rebases, 1);
+  return carried;
+}
+
+test('an independent approval of a moved head never releases the earlier scoped review at any clock time', async (t) => {
+  const earlier = review({ prRef: 'work:task-1' });
+  const stale = reconcile(approvedTask(earlier, true), seen(MOVED), at(3)).item;
+  for (const recordedAt of approvalTimes) {
+    const later = review({ headSha: MOVED, verifierId: 'reviewer2', recordedAt });
+    const approved = reviewed(checked(stale, MOVED, at(4), false), later);
+    for (const item of [approved, carriedTo(approved, later, NEXT)]) {
+      const records = await load(t, item, [earlier, later]);
+      assert.deepEqual(records, [{ ...earlier, scopeBound: true }, later]);
+      const [first, second] = records;
+      assert.deepEqual([HEAD, MOVED, NEXT].map((head) => validity(first, head).valid), [true, false, false]);
+      assert.deepEqual([MOVED, NEXT].map((head) => validity(second, head).valid), [true, true]);
+      for (const head of [MOVED, NEXT]) assert.deepEqual(selections(records, [item], head), [second, second]);
+    }
+  }
+});
+
+test('an ordinary replacement on the same head carries without releasing another receipt of that reviewer', async (t) => {
+  const earlier = review({ prRef: 'work:task-1' });
+  const stale = reconcile(approvedTask(earlier, true), seen(MOVED), at(3)).item;
+  for (const recordedAt of approvalTimes) {
+    for (const prRef of ['42', 'work:task-1']) {
+      const ordinary = review({ prRef, recordedAt });
+      const others = prRef === earlier.prRef ? [] : [earlier];
+      const approved = reviewed(checked(stale, HEAD, at(4), false), ordinary);
+      for (const item of [approved, carriedTo(approved, ordinary, NEXT)]) {
+        const records = await load(t, item, [ordinary, ...others]);
+        assert.deepEqual(records, [ordinary, ...others.map((record) => ({ ...record, scopeBound: true }))]);
+        assert.equal(validity(records[0], NEXT).carriedByPatchId, true);
+        assert.equal(selections(records, [item], NEXT)[1], records[0]);
+        for (const record of records.slice(1)) assert.equal(validity(record, NEXT).valid, false);
+      }
+    }
+  }
+});
+
+test('a receipt on a scoped head carries only while the task identifies it as the ordinary replacement', async (t) => {
+  const ordinary = review();
+  const stale = reconcile(approvedTask(ordinary, true), seen(MOVED), at(3)).item;
+  const item = reviewed(checked(stale, HEAD, at(4), false), ordinary);
+  const landed = applyLanding(item, { prNumber: 42, mode: 'full', mergedAt: at(6) }, at(6));
+  assert.deepEqual(await load(t, landed, [ordinary]), [ordinary]);
+
+  const unidentified: readonly Partial<VerdictRecord>[] = [
+    { recordedAt: at(6) }, { patchId: 'other' }, { prRef: '#42' }, { prRef: 'work:w1' },
+  ];
+  for (const fields of unidentified) {
+    assert.deepEqual(await load(t, item, [review(fields)]), [review({ ...fields, scopeBound: true })]);
+  }
+
+  const invalid = { ...seen(NEXT), verdictValid: { valid: false, carriedByPatchId: false, reason: 'Patch changed' } };
+  const withdrawn = reconcile(item, invalid, at(6)).item;
+  const reopened = reconcile(approvedTask(ordinary, false), invalid, at(3)).item;
+  const rescoped = reviewed(checked(reopened, HEAD, at(4), true), ordinary);
+  for (const current of [withdrawn, rescoped]) {
+    const records = await load(t, current, [ordinary]);
+    assert.deepEqual(records, [{ ...ordinary, scopeBound: true }]);
+    assert.deepEqual([HEAD, NEXT].map((head) => validity(records[0], head).valid), [true, false]);
+  }
 });
 
 test('selection never carries a bound review, widens an ambiguous choice or hides a refusal', () => {

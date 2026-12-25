@@ -32,19 +32,23 @@ function approvesScopeOf({ scopeDecision }: WorkEvent, record: VerdictRecord): b
     && target.ownerId.trim() === record.ownerId.trim() && verifierId.trim() === record.verifierId.trim();
 }
 
-function hasLaterOrdinaryReview(history: readonly WorkEvent[], index: number, recordedAt: string): boolean {
-  const recorded = Date.parse(recordedAt);
-  return history.slice(index + 1).some((event) => event.to === 'review-passed'
-    && event.scopeDecision === undefined && Date.parse(event.at) <= recorded);
+function isActiveOrdinaryReview(item: WorkItem, record: VerdictRecord): boolean {
+  if (item.stage !== 'review-passed' && item.stage !== 'merged') return false;
+  const { gate, verdict, history } = item;
+  const approval = history.findLast(({ to }) => to === 'review-passed');
+  return approval !== undefined && approval.scopeDecision === undefined
+    && verdict.prRef === record.prRef && verdict.recordedAt === record.recordedAt
+    && verdict.patchId === record.patchId && verdict.verifierId.trim() === record.verifierId.trim()
+    && gate.headSha === record.headSha && gate.baseSha === record.baseSha;
 }
 
 export function scopeBoundReviews(items: readonly WorkItem[]): (record: VerdictRecord) => boolean {
   const scoped = items
     .filter(({ history }) => history.some(({ scopeDecision }) => scopeDecision?.decision === 'approve'))
-    .map((item) => ({ keys: taskReviewKeys(item), history: item.history }));
-  return (record) => record.decision !== 'fail' && scoped.some(({ keys, history }) =>
-    keys.has(verdictPrKey(record.prRef)) && history.some((event, index) =>
-      approvesScopeOf(event, record) && !hasLaterOrdinaryReview(history, index, record.recordedAt)));
+    .map((item) => ({ item, keys: taskReviewKeys(item) }));
+  return (record) => record.decision !== 'fail' && scoped.some(({ item, keys }) =>
+    keys.has(verdictPrKey(record.prRef)) && item.history.some((event) => approvesScopeOf(event, record))
+      && !isActiveOrdinaryReview(item, record));
 }
 
 export function reviewCoversHead(record: VerdictRecord, headSha: string): boolean {
