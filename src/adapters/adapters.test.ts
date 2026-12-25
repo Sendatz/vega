@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { fixture } from './adapters.test.fixture.js';
-import { svegaBinary } from '../cli-test-runner.test.fixture.js';
+import { svegaBinary } from './binary.test.fixture.js';
 import { installHarnesses } from './harness-installer.js';
 import { generateScheduleArtifact } from './schedules.js';
 

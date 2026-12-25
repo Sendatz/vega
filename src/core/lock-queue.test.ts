@@ -6,6 +6,7 @@ import test from 'node:test';
 import type { TestContext } from 'node:test';
 import { acquireLock, releaseLock } from './lock.js';
 import { withQueuedLock } from './lock-queue.js';
+import { settle, virtualClock, type AlarmCounts } from './lock-queue.test.fixture.js';
 
 const HELD = /^Error: Lock shared is held by PID \d+$/;
 
@@ -19,31 +20,6 @@ function gate(): { readonly opened: Promise<void>; readonly open: () => void } {
   let open = (): void => undefined;
   const opened = new Promise<void>((resolve) => { open = resolve; });
   return { opened, open };
-}
-
-const settle = (): Promise<void> => new Promise((resolve) => { setImmediate(resolve); });
-
-function virtualClock(t: TestContext) {
-  let now = 0;
-  const delays: number[] = [];
-  t.mock.method(performance, 'now', () => now);
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  const schedule = globalThis.setTimeout;
-  t.mock.method(globalThis, 'setTimeout', (run: () => void, ms: number) => {
-    delays.push(ms);
-    return schedule(run, ms);
-  });
-  return {
-    delays,
-    jump: (ms: number): void => { now += ms; },
-    async advance(ms: number): Promise<void> {
-      for (let elapsed = 0; elapsed < ms; elapsed += 25) {
-        now += 25;
-        t.mock.timers.tick(25);
-        await settle();
-      }
-    },
-  };
 }
 
 test('jobs for one lock run one at a time in arrival order, even after a failure or a late arrival', async (t) => {
@@ -70,6 +46,33 @@ test('jobs for one lock run one at a time in arrival order, even after a failure
   await late;
   assert.deepEqual(events, ['start a', 'end a', 'start b', 'end b', 'start c', 'end c', 'start late', 'end late']);
   assert.deepEqual(readdirSync(directory), []);
+});
+
+test('the last waiter to enter cancels the alarm before any time passes', async (t) => {
+  const clock = virtualClock(t);
+  const directory = lockDirectory(t);
+  const holder = gate();
+  const last = gate();
+  const lastEntered = gate();
+  const atEntry: AlarmCounts[] = [];
+  const run = (body: () => Promise<void>): Promise<void> => withQueuedLock(directory, 'shared', () => {
+    atEntry.push(clock.alarms());
+    return body();
+  });
+  const jobs = [
+    run(() => holder.opened),
+    run(() => Promise.resolve()),
+    run(() => { lastEntered.open(); return last.opened; }),
+  ];
+  holder.open();
+  await lastEntered.opened;
+  const waiting = { pending: 1, fired: 0, cancelled: 0 };
+  const drained = { pending: 0, fired: 0, cancelled: 1 };
+  assert.deepEqual(atEntry, [waiting, waiting, drained]);
+  await clock.advance(30_000);
+  assert.deepEqual(clock.alarms(), drained);
+  last.open();
+  await Promise.all(jobs);
 });
 
 test('timer requests do not grow with the number of waiting jobs', async (t) => {
@@ -105,9 +108,13 @@ test('a job gives up after 30 seconds behind a stalled holder without admitting 
   await clock.advance(25);
   assert.match(String(failure), HELD);
   assert.equal(laterEntered, false);
+  const stalled = clock.alarms();
+  assert.ok(stalled.fired > 0);
+  assert.deepEqual(stalled, { pending: 1, fired: stalled.fired, cancelled: 0 });
   holder.open();
   await Promise.all([holding, expired, later]);
   assert.deepEqual([expiredEntered, laterEntered], [false, true]);
+  assert.deepEqual(clock.alarms(), { pending: 0, fired: stalled.fired, cancelled: 1 });
 });
 
 test('a release that beats the alarm does not admit an expired job', async (t) => {
