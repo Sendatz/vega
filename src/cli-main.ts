@@ -6058,6 +6058,13 @@ async function workLand(
     };
     const updated = await updateWorkStore(state.storePath, (store) => {
       const current = findWorkItemOrThrow(store, storedId);
+      const observed = {
+        ...applyLanding(item, landing, current.updatedAt),
+        history: [...item.history, { at: current.updatedAt, from: 'review-passed', to: 'merged', cause: 'observed' }],
+      };
+      if (mergeCommitSha !== undefined && isDeepStrictEqual(current, observed)) {
+        return { store, result: current };
+      }
       const nextItem = applyLanding(current, landing, now);
       return {
         store: { ...store, updatedAt: now, items: store.items.map((entry) => entry.id === storedId ? nextItem : entry) },

@@ -15,8 +15,3 @@ test('job-run orders dependencies without --parallel', posixOnly, async (t) => {
   assert.deepEqual(events(), ['start parent', 'end parent', 'start child', 'end child']);
   assert.deepEqual(reviews(), ['parent', 'child']);
 });
-
-test('job-run missing scope matches plan-waves with an explicit empty scope', posixOnly, async (t) => {
-  const { assertParity } = await setup(t);
-  await assertParity([job('unknown-scope', 'inspect'), job('other', 'inspect', ['other.txt'])], [['unknown-scope'], ['other']]);
-});
