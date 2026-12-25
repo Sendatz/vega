@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type test from 'node:test';
+import { landingGh, summaryPullRequest } from './cli-landing-reads.test.fixture.js';
 import { initCommittedGitRepo, runCliInProcess, linkHostTools } from './cli-test-runner.test.fixture.js';
 import { copyTemplateDirSync, ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { defaultWorkStorePath } from './core/work.js';
@@ -21,53 +21,6 @@ export const caller = (extra = '') => `import { value } from './lib.mjs';\n\nexp
 export const notes = (marks: Readonly<Record<number, string>> = {}) =>
   `${Array.from({ length: 10 }, (_, i) => `line ${i + 1}${marks[i + 1] ?? ''}`).join('\n')}\n`;
 const libTest = "import test from 'node:test';\nimport { value } from './lib.mjs';\ntest('value', () => { if (value() !== 2) throw new Error('value'); });\n";
-
-let sharedLandingCarryGhShim: string | undefined;
-
-function installFakeGh(root: string): void {
-  if (sharedLandingCarryGhShim === undefined) {
-    const dir = mkdtempSync(join(tmpdir(), 'svega-landing-carry-gh-'));
-    process.once('exit', () => {
-      try { rmSync(dir, { recursive: true, force: true }); } catch {}
-    });
-    const shim = join(dir, 'gh');
-    writeFileSync(shim, `#!/bin/sh
-set -eu
-PATH="/usr/bin:/bin:\${PATH-}"
-bin_dir="\${0%/*}"
-root_dir="\${bin_dir%/*}"
-read -r branch < "$root_dir/branch" || [ -n "$branch" ]
-if [ -d .git ]; then gd=.git
-elif [ -f .git ]; then
-  IFS=' ' read -r _ rawgd < .git || [ -n "$rawgd" ]
-  if [ -f "$rawgd/commondir" ]; then read -r cd < "$rawgd/commondir" || [ -n "$cd" ]; gd="$rawgd/$cd"; else gd="$rawgd"; fi
-else gd=''; fi
-if [ -n "$gd" ] && [ -f "$gd/refs/heads/$branch" ]; then read -r head < "$gd/refs/heads/$branch" || [ -n "$head" ]; else head="$(git rev-parse "refs/heads/$branch")"; fi
-if [ -n "$gd" ] && [ -f "$gd/refs/remotes/origin/main" ]; then read -r trunk < "$gd/refs/remotes/origin/main" || [ -n "$trunk" ]; else trunk="$(git rev-parse "refs/remotes/origin/main")"; fi
-if [ "$1" = "api" ]; then
-  case "$2" in
-    repos/lab/repo/branches/main)
-      printf '{"name":"main","commit":{"sha":"%s"},"protection":{"required_status_checks":{"contexts":["unit"],"checks":[{"context":"unit","app_id":15368}]}}}' "$trunk" ;;
-    'repos/lab/repo/rules/branches/main?per_page=100')
-      printf '[[]]' ;;
-    graphql)
-      printf '[{"data":{"repository":{"object":{"oid":"%s","statusCheckRollup":{"contexts":{"nodes":[{"__typename":"CheckRun","name":"unit","status":"COMPLETED","conclusion":"SUCCESS","checkSuite":{"app":{"databaseId":15368}}}],"totalCount":1,"pageInfo":{"hasNextPage":false}}}}}}}]' "$head" ;;
-    *) exit 1 ;;
-  esac
-elif [ "$1" = "repo" ]; then
-  printf '{"defaultBranchRef":{"name":"main","target":{"oid":"%s"}},"nameWithOwner":"lab/repo","url":"https://github.com/lab/repo"}' "$trunk"
-elif [ "$2" = "view" ]; then
-  printf '{"number":42,"state":"OPEN","baseRefName":"main","baseRefOid":"%s","headRefOid":"%s","mergedAt":null,"mergeCommit":null,"statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"}]}' "$trunk" "$head"
-else
-  exit 1
-fi
-`, { mode: 0o755 });
-    sharedLandingCarryGhShim = shim;
-  }
-  const ghTarget = join(root, 'bin', 'gh');
-  rmSync(ghTarget, { force: true });
-  symlinkSync(sharedLandingCarryGhShim, ghTarget);
-}
 
 export async function commitPatchId(
   gitFn: (...args: string[]) => string,
@@ -107,7 +60,7 @@ export async function reviewedTask(t: test.TestContext, overlap = false, linkPrB
     if (fast !== undefined) return fast.trim();
     return execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
   };
-  installFakeGh(root);
+  const gh = landingGh(repo, env, 'main', summaryPullRequest);
   initCommittedGitRepo(repo, {
     'lib.mjs': lib(1),
     'caller.mjs': caller(),
@@ -127,7 +80,7 @@ export async function reviewedTask(t: test.TestContext, overlap = false, linkPrB
     `${readFileSync(join(repo, '.git', 'config'), 'utf8')}[remote "origin"]\n\turl = ${origin.replaceAll('\\', '/')}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n`,
   );
   const run = (...args: string[]): Promise<Run> =>
-    runCliInProcess(['--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeoutMs: 90_000 });
+    runCliInProcess(['--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeoutMs: 90_000, workExecutor: gh.workExecutor });
   const succeed = async (...args: string[]): Promise<Run> => {
     const result = await run(...args);
     assert.equal(result.code, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
@@ -137,7 +90,7 @@ export async function reviewedTask(t: test.TestContext, overlap = false, linkPrB
   const worktree = /^Worktree {2}(.+)$/m.exec(added.stdout)?.[1];
   assert.ok(worktree, added.stdout);
   const branch = git(worktree, 'symbolic-ref', '--short', 'HEAD');
-  writeFileSync(join(root, 'branch'), branch);
+  gh.register(branch);
   const valueTapProbe = `PATH=/usr/bin:/bin
 if grep -Eq '^  return [12];$' lib.mjs; then
   printf "TAP version 13\\n# Subtest: value\\nok 1 - value\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
