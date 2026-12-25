@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { chmod, readdir, readFile, realpath, stat } from 'node:fs/promises';
+import { readFile, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import test from 'node:test';
 import { execGit } from '../core/git.js';
@@ -11,6 +11,7 @@ import {
 import { enterFeatureDriverGitEnv } from './feature-driver-authorization.test.fixture.js';
 import { fastTeardownCommand, fixtureCommand } from './feature-driver.test.fixture.js';
 import { baselineOf, failRetry, oracle, readRetry, retryOptions } from './feature-retry.test.fixture.js';
+import { baselineAtLimit, holdOpen, restoreRunDirs, writtenObservation } from './feature-timeout.test.fixture.js';
 
 enterFeatureDriverGitEnv();
 
@@ -108,7 +109,7 @@ function assertAuxiliaryFailure(evidence: FeatureDriverEvidence | undefined, dri
 
 test('an auxiliary failure voids an otherwise matching reproduction', async (t) => {
   const cases: readonly [Partial<VerifyDriverSpec>, RegExp][] = [
-    [{ exercise: `${readRetry}; sleep 5; exit 1`, timeoutMs: 500 }, /^Exercise exceeded 500ms/],
+    [{ exercise: `${readRetry}; ${holdOpen}`, timeoutMs: 500 }, /^Exercise exceeded 500ms/],
     [{ start: 'exit 23', teardown: 'true' }, /^Service exited with 23/],
     [{ diagnose: 'exit 1' }, /^Diagnose failed:/],
     [{ teardown: 'exit 7' }, /^Teardown exited with 7:/],
@@ -116,11 +117,12 @@ test('an auxiliary failure voids an otherwise matching reproduction', async (t) 
     [{ exercise: `touch "$SVEGA_REPO_ROOT/stray.txt"; ${failRetry}` }, /^Driver modified the target worktree checkout under test/],
   ];
   for (const [driver, reason] of cases) {
-    const { report, evidence } = await baselineOf(t, driver);
+    const { report, evidence } = await baselineAtLimit(t, driver);
     assertSingle(report);
     assertAuxiliaryFailure(evidence, driver);
     assert.match(evidence?.reasons.at(-1) ?? '', reason);
     if (driver.timeoutMs !== undefined) assert.equal(evidence?.steps.exercise?.timedOut, true);
+    if (driver.timeoutMs !== undefined) assert.equal(await writtenObservation(evidence), '{"retry":3}');
     if (driver.diagnose !== undefined) assert.equal(evidence?.steps.exercise, undefined);
   }
 
@@ -153,12 +155,6 @@ test('an auxiliary failure voids an otherwise matching reproduction', async (t) 
     assert.equal(await realpath(tree), tree);
     assert.equal((await stat(dirname(tree))).mode & 0o777, 0o500);
   } finally {
-    for (const item of await readdir(run.cacheRoot, { withFileTypes: true })) {
-      if (item.isDirectory() && item.name.startsWith('feature-driver-')) {
-        const parent = join(run.cacheRoot, item.name);
-        await chmod(parent, 0o700);
-        assert.equal((await stat(parent)).mode & 0o777, 0o700);
-      }
-    }
+    await restoreRunDirs(run.cacheRoot);
   }
 });
