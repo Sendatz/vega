@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type test from 'node:test';
+import { landingGh, projectedPullRequest } from './cli-landing-reads.test.fixture.js';
 import { initCommittedGitRepo, runCliInProcess, linkHostTools } from './cli-test-runner.test.fixture.js';
 import { copyTemplateDirSync, ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './core/git.js';
@@ -19,29 +19,6 @@ export const caller = (extra = '') => `import { value } from './lib.mjs';\n\nexp
 export const notes = (marks: Readonly<Record<number, string>> = {}) =>
   `${Array.from({ length: 10 }, (_, i) => `line ${i + 1}${marks[i + 1] ?? ''}`).join('\n')}\n`;
 const libTest = "import test from 'node:test';\nimport { value } from './lib.mjs';\ntest('value', () => { if (value() !== 2) throw new Error('value'); });\n";
-
-let sharedLandingBaseGhShim: string | undefined;
-
-function installFakeGh(root: string): void {
-  if (sharedLandingBaseGhShim === undefined) {
-    const dir = mkdtempSync(join(tmpdir(), 'svega-landing-base-gh-'));
-    process.once('exit', () => {
-      try { rmSync(dir, { recursive: true, force: true }); } catch {}
-    });
-    const shim = join(dir, 'gh');
-    writeFileSync(shim, `#!/bin/sh
-set -eu
-bin_dir="\${0%/*}"
-root_dir="\${bin_dir%/*}"
-read -r branch < "$root_dir/branch" || [ -n "$branch" ]
-exec "\${NODE:-node}" "$root_dir/gh-api.cjs" "$@"
-`, { mode: 0o755 });
-    sharedLandingBaseGhShim = shim;
-  }
-  const ghTarget = join(root, 'bin', 'gh');
-  rmSync(ghTarget, { force: true });
-  symlinkSync(sharedLandingBaseGhShim, ghTarget);
-}
 
 export async function reviewedTask(t: test.TestContext, overlap = false, pinBase = false) {
   const cacheRoot = resolveCacheRoot();
@@ -73,7 +50,7 @@ export async function reviewedTask(t: test.TestContext, overlap = false, pinBase
     if (fast !== undefined) return fast.trim();
     return execFileSync('git', args, { cwd, env, encoding: 'utf8' }).trim();
   };
-  installFakeGh(root);
+  const gh = landingGh(repo, env, 'main', projectedPullRequest);
   initCommittedGitRepo(repo, {
     'lib.mjs': lib(1),
     'caller.mjs': caller(),
@@ -93,7 +70,7 @@ export async function reviewedTask(t: test.TestContext, overlap = false, pinBase
     `${readFileSync(join(repo, '.git', 'config'), 'utf8')}[remote "origin"]\n\turl = ${origin.replaceAll('\\', '/')}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n`,
   );
   const run = (...args: string[]): Promise<Run> =>
-    runCliInProcess(['--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeoutMs: 90_000 });
+    runCliInProcess(['--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeoutMs: 90_000, workExecutor: gh.workExecutor });
   const succeed = async (...args: string[]): Promise<Run> => {
     const result = await run(...args);
     assert.equal(result.code, 0, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`);
@@ -103,7 +80,7 @@ export async function reviewedTask(t: test.TestContext, overlap = false, pinBase
   const worktree = /^Worktree {2}(.+)$/m.exec(added.stdout)?.[1];
   assert.ok(worktree, added.stdout);
   const branch = git(worktree, 'symbolic-ref', '--short', 'HEAD');
-  writeFileSync(join(root, 'branch'), branch);
+  gh.register(branch);
   const valueTapProbe = `PATH=/usr/bin:/bin
 if grep -Eq '^  return [12];$' lib.mjs; then
   printf "TAP version 13\\n# Subtest: value\\nok 1 - value\\n  ---\\n  duration_ms: 0.1\\n  type: 'test'\\n  ...\\n1..1\\n# tests 1\\n# suites 0\\n# pass 1\\n# fail 0\\n# cancelled 0\\n# skipped 0\\n# todo 0\\n"
