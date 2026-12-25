@@ -1253,7 +1253,7 @@ export function stopWork(item: WorkItem, reason: StopTheLineReason, note: string
     note: trimmed ? `${reason}: ${trimmed}` : reason,
   };
   return {
-    ...coreFields(item),
+    ...coreFields(clearActiveRun(item)),
     stage: 'stopped',
     kind: item.kind,
     stoppedFrom: item.stage,
