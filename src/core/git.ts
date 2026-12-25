@@ -3402,67 +3402,23 @@ export function isSimpleValidBranchName(branch: string): boolean {
   return branch.split('/').every((part) => part !== '' && !part.startsWith('.') && !part.endsWith('.lock'));
 }
 
-export async function tryAddLinkedWorktreeInProcess(
-  repoRoot: string, worktreePath: string, branchName: string | null, baseSha: string, options?: { readonly existingBranch?: boolean },
-): Promise<boolean> {
-  const created: string[] = [];
-  return addLinkedWorktree(created, repoRoot, worktreePath, branchName, baseSha, options).catch(() => {
-    for (const path of created.filter((entry) => existsSync(entry))) rmSync(path, { recursive: true, force: true });
-    return false;
-  });
-}
-
-async function addLinkedWorktree(
-  created: string[],
-  repoRoot: string,
-  worktreePath: string,
-  branchName: string | null,
-  baseSha: string,
-  options?: { readonly existingBranch?: boolean },
-): Promise<boolean> {
-  if (!isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv(ambientEnv())) return false;
-  if ((branchName !== null && !isSimpleValidBranchName(branchName)) || !/^[0-9a-f]{40}$/.test(baseSha)) return false;
-  if (lstatSync(worktreePath, { throwIfNoEntry: false }) !== undefined) return false;
-  const parentDir = dirname(worktreePath);
-  try {
-    if (realpathSync(parentDir) !== parentDir) return false;
-  } catch {
-    return false;
-  }
-  const dirs = await resolveLocalGitDirs(repoRoot);
-  if (dirs === undefined || basename(dirs.commonDir) !== '.git') return false;
-  if (hasPackedRefsTurnSync(dirs.commonDir)) return false;
-  const localCfg = await readFile(join(dirs.commonDir, 'config'), 'utf8').catch(() => '');
-  if (localCfg === '' || unsafeLocalTreeConfig.test(localCfg)) return false;
-  if (needsWindowsAttributes(dirs, repoRoot, [])) return false;
-  const records = await tryListWorktreeRecordsFast(repoRoot);
-  if (records === undefined) return false;
-  const branchRef = branchName === null ? null : `refs/heads/${branchName}`;
-  if (records.some((r) => (branchRef !== null && r.branchRef === branchRef) || r.worktreePath === worktreePath)) return false;
-  const refFilePath = branchRef === null ? null : join(dirs.commonDir, branchRef);
-  let targetCommitSha = baseSha;
-  if (branchRef !== null && refFilePath !== null) {
-    if (options?.existingBranch === true) {
-      const existingRaw = await readFile(refFilePath, 'utf8').catch(() => undefined);
-      if (existingRaw === undefined) return false;
-      const trimmed = existingRaw.replace(/\r?\n$/, '');
-      if (!/^[0-9a-f]{40}$/.test(trimmed)) return false;
-      targetCommitSha = trimmed;
-    } else if (lstatSync(refFilePath, { throwIfNoEntry: false }) !== undefined) {
-      return false;
-    }
-  }
-  const objectsDirs = resolveObjectsDirs(dirs.commonDir);
-  if (objectsDirs === undefined) return false;
-  const treeSha = readLooseCommitTreeInDirs(objectsDirs, targetCommitSha);
-  if (treeSha === undefined) return false;
-  const pendingFiles: {
+interface LinkedTreePlan {
+  readonly dirsToCreate: readonly string[];
+  readonly pendingFiles: readonly {
     readonly relPath: string;
     readonly pathBuf: Buffer;
     readonly mode: 0o100644 | 0o100755 | 0o120000;
     readonly oidBuf: Buffer;
     readonly bytes: Buffer;
-  }[] = [];
+  }[];
+}
+
+function readLinkedTreePlan(commonDir: string, commitSha: string): LinkedTreePlan | undefined {
+  const objectsDirs = resolveObjectsDirs(commonDir);
+  if (objectsDirs === undefined) return undefined;
+  const treeSha = readLooseCommitTreeInDirs(objectsDirs, commitSha);
+  if (treeSha === undefined) return undefined;
+  const pendingFiles: LinkedTreePlan['pendingFiles'][number][] = [];
   const dirsToCreate: string[] = [];
   let visited = 0;
   const walk = (oid: string, prefix: string): boolean => {
@@ -3516,8 +3472,64 @@ async function addLinkedWorktree(
     }
     return true;
   };
-  if (!walk(treeSha, '')) return false;
+  if (!walk(treeSha, '')) return undefined;
   pendingFiles.sort((a, b) => Buffer.compare(a.pathBuf, b.pathBuf));
+  return { dirsToCreate, pendingFiles };
+}
+
+export async function tryAddLinkedWorktreeInProcess(
+  repoRoot: string, worktreePath: string, branchName: string | null, baseSha: string, options?: { readonly existingBranch?: boolean },
+): Promise<boolean> {
+  const created: string[] = [];
+  return addLinkedWorktree(created, repoRoot, worktreePath, branchName, baseSha, options).catch(() => {
+    for (const path of created.filter((entry) => existsSync(entry))) rmSync(path, { recursive: true, force: true });
+    return false;
+  });
+}
+
+async function addLinkedWorktree(
+  created: string[],
+  repoRoot: string,
+  worktreePath: string,
+  branchName: string | null,
+  baseSha: string,
+  options?: { readonly existingBranch?: boolean },
+): Promise<boolean> {
+  if (!isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv(ambientEnv())) return false;
+  if ((branchName !== null && !isSimpleValidBranchName(branchName)) || !/^[0-9a-f]{40}$/.test(baseSha)) return false;
+  if (lstatSync(worktreePath, { throwIfNoEntry: false }) !== undefined) return false;
+  const parentDir = dirname(worktreePath);
+  try {
+    if (realpathSync(parentDir) !== parentDir) return false;
+  } catch {
+    return false;
+  }
+  const dirs = await resolveLocalGitDirs(repoRoot);
+  if (dirs === undefined || basename(dirs.commonDir) !== '.git') return false;
+  if (hasPackedRefsTurnSync(dirs.commonDir)) return false;
+  const localCfg = await readFile(join(dirs.commonDir, 'config'), 'utf8').catch(() => '');
+  if (localCfg === '' || unsafeLocalTreeConfig.test(localCfg)) return false;
+  if (needsWindowsAttributes(dirs, repoRoot, [])) return false;
+  const records = await tryListWorktreeRecordsFast(repoRoot);
+  if (records === undefined) return false;
+  const branchRef = branchName === null ? null : `refs/heads/${branchName}`;
+  if (records.some((r) => (branchRef !== null && r.branchRef === branchRef) || r.worktreePath === worktreePath)) return false;
+  const refFilePath = branchRef === null ? null : join(dirs.commonDir, branchRef);
+  let targetCommitSha = baseSha;
+  if (branchRef !== null && refFilePath !== null) {
+    if (options?.existingBranch === true) {
+      const existingRaw = await readFile(refFilePath, 'utf8').catch(() => undefined);
+      if (existingRaw === undefined) return false;
+      const trimmed = existingRaw.replace(/\r?\n$/, '');
+      if (!/^[0-9a-f]{40}$/.test(trimmed)) return false;
+      targetCommitSha = trimmed;
+    } else if (lstatSync(refFilePath, { throwIfNoEntry: false }) !== undefined) {
+      return false;
+    }
+  }
+  const plan = readLinkedTreePlan(dirs.commonDir, targetCommitSha);
+  if (plan === undefined) return false;
+  const { dirsToCreate, pendingFiles } = plan;
   const wtBase = join(dirs.commonDir, 'worktrees');
   mkdirSync(wtBase, { recursive: true });
   const rawBaseId = basename(worktreePath).replace(/[^A-Za-z0-9._-]+/g, '-') || 'wt';
@@ -6157,72 +6169,9 @@ function tryAddLinkedWorktreeSync(
       return false;
     }
   }
-  const objectsDirs = resolveObjectsDirs(dirs.commonDir);
-  if (objectsDirs === undefined) return false;
-  const treeSha = readLooseCommitTreeInDirs(objectsDirs, baseSha);
-  if (treeSha === undefined) return false;
-  const pendingFiles: {
-    readonly relPath: string;
-    readonly pathBuf: Buffer;
-    readonly mode: 0o100644 | 0o100755 | 0o120000;
-    readonly oidBuf: Buffer;
-    readonly bytes: Buffer;
-  }[] = [];
-  const dirsToCreate: string[] = [];
-  let visited = 0;
-  const walk = (oid: string, prefix: string): boolean => {
-    visited += 1;
-    if (visited > 128 || pendingFiles.length > 64) return false;
-    const raw = tryReadLooseObjectFromDirs(objectsDirs, oid, 262_144);
-    if (raw === undefined) return false;
-    const nul = raw.indexOf(0);
-    if (nul < 5 || raw.subarray(0, 5).toString('latin1') !== 'tree ') return false;
-    const seenLower = new Set<string>();
-    let offset = nul + 1;
-    while (offset < raw.length) {
-      const sp = raw.indexOf(0x20, offset);
-      if (sp < 0) return false;
-      const entryNul = raw.indexOf(0x00, sp + 1);
-      if (entryNul < 0 || entryNul + 21 > raw.length) return false;
-      const mode = raw.subarray(offset, sp).toString('latin1');
-      const nameBytes = raw.subarray(sp + 1, entryNul);
-      if (nameBytes.length === 0) return false;
-      for (const b of nameBytes) {
-        if (b < 0x20 || b === 0x7f || b === 0x2f) return false;
-      }
-      const name = nameBytes.toString('utf8');
-      if (name.includes('\ufffd') || name === '.' || name === '..' || name === '.git' || name === '.gitignore' || name === '.gitattributes') return false;
-      if (isUnsafeWindowsEntry(name, mode)) return false;
-      const lower = name.toLowerCase();
-      if (seenLower.has(lower)) return false;
-      seenLower.add(lower);
-      const oidBuf = Buffer.from(raw.subarray(entryNul + 1, entryNul + 21));
-      const oidHex = oidBuf.toString('hex');
-      offset = entryNul + 21;
-      const rel = prefix === '' ? name : `${prefix}/${name}`;
-      if (mode === '40000' || mode === '040000') {
-        dirsToCreate.push(rel);
-        if (!walk(oidHex, rel)) return false;
-      } else if (mode === '100644' || mode === '100755' || mode === '120000') {
-        if (pendingFiles.length >= 64) return false;
-        const bytes = readLooseBlobBytesInDirs(objectsDirs, oidHex, 262_144);
-        if (bytes === undefined || bytes.length > 524_288) return false;
-        if (mode === '120000' && (bytes.length === 0 || bytes.includes(0))) return false;
-        pendingFiles.push({
-          relPath: rel,
-          pathBuf: Buffer.from(rel, 'utf8'),
-          mode: mode === '120000' ? 0o120000 : (mode === '100755' ? 0o100755 : 0o100644),
-          oidBuf,
-          bytes,
-        });
-      } else {
-        return false;
-      }
-    }
-    return true;
-  };
-  if (!walk(treeSha, '')) return false;
-  pendingFiles.sort((a, b) => Buffer.compare(a.pathBuf, b.pathBuf));
+  const plan = readLinkedTreePlan(dirs.commonDir, baseSha);
+  if (plan === undefined) return false;
+  const { dirsToCreate, pendingFiles } = plan;
   const created: string[] = [];
   try {
     mkdirSync(wtBase, { recursive: true });
