@@ -3,23 +3,13 @@ import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { job, posixOnly, setup } from './cli-mission-schedule.test.fixture.js';
-import { hermeticGitEnv } from './cli-test-runner.test.fixture.js';
+import { dependent, isolated, targets } from './cli-native-order.test.fixture.js';
 import type { AgentJobSpec } from './core/agent-router.js';
-import { withAmbientEnv } from './core/signing-env.js';
-import {
-  finalizeMissionJob, prepareMission, runMissionGate, type MissionExecutionMode, type MissionVerdict,
-} from './runners/mission.js';
+import { finalizeMissionJob, prepareMission, runMissionGate, type MissionVerdict } from './runners/mission.js';
 
-const target = { id: 'cheap', harness: 'claude' } as const;
-const targets = {
-  builderTarget: target, verifierTarget: target,
-  routing: { version: 1, targets: [target], strategy: { kind: 'fixed', target: 'cheap' } },
-} as const;
 const exercised = {
   tool: 'node-test', mode: 'diff-files', status: 'pass', execution: 'success', durationMs: 0, blocking: [], suppressedBaselineCount: 0, command: 'synthetic',
 } as const;
-const isolated = <T>(use: () => Promise<T>) => withAmbientEnv({ PATH: process.env.PATH, ...hermeticGitEnv }, use);
-const dependent = (id: string, ...dependsOn: string[]): AgentJobSpec => ({ ...job(id, id), dependsOn });
 
 async function native(t: TestContext, jobs: readonly AgentJobSpec[]) {
   const { git, repo: repoRoot, cache: cacheRoot } = await setup(t);
@@ -87,17 +77,4 @@ test('a native job stays blocked behind rejected work and can still be cleaned u
     ...plan, jobs: plan.jobs.map((item) => ({ ...item, dependsOn: 'a' })),
   }));
   await assert.rejects(gate('b'), /Invalid mission manifest/);
-});
-
-test('only native preparation validates and records the job graph', posixOnly, async (t) => {
-  const { repo: repoRoot, cache: cacheRoot } = await setup(t);
-  const prepare = (executionMode: MissionExecutionMode, jobs: readonly AgentJobSpec[]) =>
-    isolated(() => prepareMission({ ...targets, repoRoot, cacheRoot, jobs, executionMode }));
-  await assert.rejects(prepare('harness-native', [dependent('a', 'ghost')]), /unknown task: ghost/);
-  await assert.rejects(prepare('harness-native', [dependent('a', 'b'), dependent('b', 'a')]), /dependency cycle/);
-  await assert.rejects(prepare('harness-native', [job('a', 'a'), job('a', 'a')]), /duplicate mission job ID/);
-  assert.equal(existsSync(join(cacheRoot, 'worktrees')), false);
-  assert.equal(existsSync(join(cacheRoot, 'runs')), false);
-  const headless = await prepare('headless', [dependent('a', 'ghost')]);
-  assert.equal(headless.jobs.some((item) => 'dependsOn' in item), false);
 });
