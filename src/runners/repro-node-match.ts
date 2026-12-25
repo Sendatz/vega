@@ -76,6 +76,32 @@ function oneReport(
   return selected;
 }
 
+function failureReport(...input: Parameters<typeof oneReport>): Report | undefined {
+  const found = oneReport(...input);
+  return found?.status === 'failure' && found.names.length > 0 ? found : undefined;
+}
+
+function strictOutput(output: ReproCommandOutput): { readonly stdout: string; readonly stderr: string } | undefined {
+  if (output.stdoutTruncated || output.stderrTruncated
+    || digest(output.stdout) !== output.run.stdoutDigest
+    || digest(output.stderr) !== output.run.stderrDigest) return undefined;
+  try {
+    return { stdout: strictUtf8.decode(output.stdout), stderr: strictUtf8.decode(output.stderr) };
+  } catch {
+    return undefined;
+  }
+}
+
+export function isUnreadableNodeFailure(output: ReproCommandOutput, cwd: string): boolean {
+  const { command, exitCode, signal, timedOut, workspaceDigest } = output.run;
+  if (exitCode === null || exitCode === 0 || exitCode === 126 || exitCode === 127
+    || timedOut || signal !== undefined && signal !== null
+    || !isNodeTestRepro(command)) return false;
+  const text = strictOutput(output);
+  return text === undefined
+    || failureReport(text.stdout, text.stderr, exitCode, cwd, workspaceDigest, directTargets) === undefined;
+}
+
 function passesRecordedFailures(
   { recorded, rerun, cwd }: NodeReproMatchInput,
   baseline: { readonly stdout: string; readonly stderr: string },
@@ -91,23 +117,13 @@ function passesRecordedFailures(
     || rerun.run.isolated !== recorded.isolated
     || rerun.run.exitCode !== 0
     || rerun.run.signal !== undefined && rerun.run.signal !== null
-    || rerun.run.timedOut
-    || rerun.stdoutTruncated || rerun.stderrTruncated
-    || digest(rerun.stdout) !== rerun.run.stdoutDigest
-    || digest(rerun.stderr) !== rerun.run.stderrDigest) return false;
+    || rerun.run.timedOut) return false;
 
-  let rerunStdout: string;
-  let rerunStderr: string;
-  try {
-    rerunStdout = strictUtf8.decode(rerun.stdout);
-    rerunStderr = strictUtf8.decode(rerun.stderr);
-  } catch {
-    return false;
-  }
-  const before = oneReport(reportText(baseline.stdout), baseline.stderr, recorded.exitCode, cwd, recorded.workspaceDigest, readTargets);
-  const after = oneReport(reportText(rerunStdout), rerunStderr, 0, cwd, rerun.run.workspaceDigest, readTargets);
+  const passing = strictOutput(rerun);
+  if (passing === undefined) return false;
+  const before = failureReport(reportText(baseline.stdout), baseline.stderr, recorded.exitCode, cwd, recorded.workspaceDigest, readTargets);
+  const after = oneReport(reportText(passing.stdout), passing.stderr, 0, cwd, rerun.run.workspaceDigest, readTargets);
   if (before === undefined || after === undefined
-    || before.status !== 'failure' || before.names.length === 0
     || after.status !== 'success' || before.format !== after.format) return false;
   const passed = new Set(after.names);
   return before.names.every((name) => passed.has(name));
