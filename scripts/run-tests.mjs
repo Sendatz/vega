@@ -10,8 +10,8 @@ import {
 import { computeTestModuleFootprints } from '../dist/core/test-module-footprint.js';
 import { buildSharedObserverRuntimeSource } from '../dist/runners/test-budget-preload-source.js';
 import { createGlobalStateGuard } from '../dist/runners/test-global-state.js';
+import { gitPaths, inexactTests, missingTests, phase5File } from './test-inventory.mjs';
 
-const phase5File = 'dist/phase5-mutants.test.js';
 const unsplitFiles = new Set([
   phase5File,
   'dist/check-tests.test.js',
@@ -339,10 +339,9 @@ function buildBalancedWorkerShards(files, workerCount, cached) {
 }
 
 function gitChangedFiles(explicitBase) {
-  const run = (args) => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
-    .split('\n')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const run = (args) => gitPaths(args, (gitArgs) => (
+    execFileSync('git', gitArgs, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+  ));
   const changed = new Set([
     ...run(['diff', '--name-only', 'HEAD']),
     ...run(['diff', '--name-only', '--cached']),
@@ -362,13 +361,16 @@ function gitChangedFiles(explicitBase) {
   return [...changed];
 }
 
-async function selectAffectedTests(inventory, explicitBase) {
-  let changed;
+function tryGitChangedFiles(explicitBase) {
   try {
-    changed = gitChangedFiles(explicitBase);
+    return gitChangedFiles(explicitBase);
   } catch {
-    return inventory;
+    return undefined;
   }
+}
+
+async function selectAffectedTests(inventory, changed) {
+  if (changed === undefined) return inventory;
   if (changed.length === 0) return [];
   if (changed.some((f) => f === 'package.json' || f.startsWith('tsconfig') || f.startsWith('scripts/'))) {
     return inventory;
@@ -396,12 +398,13 @@ async function selectAffectedTests(inventory, explicitBase) {
       dependents.add(file);
     }
   }
+  const escapedInImports = /[^ -~]|["\\]/;
   const queue = [];
   const visited = new Set();
   for (const srcPath of changed) {
     if (srcPath.startsWith('src/') && /\.[cm]?[jt]sx?$/.test(srcPath) && !/\.d\.[cm]?ts$/.test(srcPath)) {
       const distPath = 'dist/' + srcPath.slice('src/'.length).replace(/\.[cm]?tsx?$/, '.js');
-      if (!distSet.has(distPath)) {
+      if (!distSet.has(distPath) || escapedInImports.test(distPath)) {
         return inventory;
       }
       if (!visited.has(distPath)) {
@@ -1021,16 +1024,27 @@ const opts = parseCliArgs(process.argv.slice(2));
 const fullInventory = await discoverInventory();
 const isFullRun = !opts.changed && opts.files.length === 0;
 
-if (isFullRun && !fullInventory.includes(phase5File)) {
-  process.stderr.write(`required test file is missing: ${phase5File}\n`);
+const explicitFiles = opts.files.map((f) => relative(process.cwd(), resolve(f)).split(sep).join('/'));
+const changedFiles = opts.changed && explicitFiles.length === 0 ? tryGitChangedFiles(opts.base) : undefined;
+const targetFiles = explicitFiles.length > 0
+  ? explicitFiles
+  : opts.changed
+    ? await selectAffectedTests(fullInventory, changedFiles)
+    : fullInventory;
+
+const inexact = await inexactTests(targetFiles, process.cwd());
+if (inexact.length > 0) {
+  process.stderr.write(`cannot select exact test file: ${inexact.join(', ')}\nNode would run a different set of files for these paths. Use paths without glob characters or a node_modules folder.\n`);
   process.exit(1);
 }
-
-const targetFiles = opts.files.length > 0
-  ? opts.files.map((f) => relative(process.cwd(), resolve(f)).split(sep).join('/'))
-  : opts.changed
-    ? await selectAffectedTests(fullInventory, opts.base)
-    : fullInventory;
+const missing = await missingTests(
+  { explicit: explicitFiles, changed: changedFiles ?? [], inventory: fullInventory },
+  process.cwd(),
+);
+if (missing.length > 0) {
+  process.stderr.write(`required test file is missing: ${missing.join(', ')}\nRun "npm run build" to compile the tests first.\n`);
+  process.exit(1);
+}
 
 if (targetFiles.length === 0) {
   process.stdout.write('No affected test files to run.\n');

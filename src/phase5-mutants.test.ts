@@ -362,7 +362,7 @@ test('Phase 5 npm pack builds and includes the CLI and all six skills from clean
   assert.deepEqual([...paths].filter((file) => typeof file === 'string' && /^dist\/(?:\S*\.test\.|\S*\.map$)/.test(file)), []);
   assert.ok([...paths].every((file) => typeof file === 'string'
     && /^(?:bin\/|dist\/|skills\/|LICENSE$|README\.md$|README\.ja\.md$|SECURITY\.md$|CONTRIBUTING\.md$|CHANGELOG\.md$|package\.json$)/.test(file)));
-  assert.equal(record(manifest.scripts).prepack, 'npm run build');
+  assert.equal(record(manifest.scripts).prepack, 'npm run build:pack');
 
   const archives = (await readdir(outputDirectory)).filter((file) => file.endsWith('.tgz'));
   assert.equal(archives.length, 1);
@@ -390,7 +390,7 @@ test('Phase 5 npm pack builds and includes the CLI and all six skills from clean
   assert.deepEqual(extractedManifest.bin, { svega: './bin/svega' });
   await mkdir(join(packageDirectory, 'node_modules'));
   await symlink(join(project, 'node_modules', 'typescript'), join(packageDirectory, 'node_modules', 'typescript'), 'junction');
-    const cliEnv = { ...env, SVEGA_CACHE_DIR: join(cache, 'svega'), SVEGA_CONFIG_DIR: join(home, '.config', 'svega') };
+  const cliEnv = { ...env, SVEGA_CACHE_DIR: join(cache, 'svega'), SVEGA_CONFIG_DIR: join(home, '.config', 'svega') };
   const cliPath = join(packageDirectory, 'bin', 'svega');
   const execOpts = { cwd: packageDirectory, env: cliEnv, encoding: 'utf8' as const, timeout: 10_000, killSignal: 'SIGKILL' as const };
   assert.equal(execFileSync(process.execPath, [cliPath, '--version'], execOpts).trim(), `svega ${String(extractedManifest.version)}`);
