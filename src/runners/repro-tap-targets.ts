@@ -23,6 +23,15 @@ function positiveInteger(value: string | undefined): number | undefined {
   return Number.isSafeInteger(number) && number > 0 ? number : undefined;
 }
 
+const MAX_PID = 2_147_483_647;
+const MOCK_TIMERS_WARNING = /^# \(node:([1-9]\d*)\) ExperimentalWarning: The MockTimers API is an experimental feature and might change at any time$/;
+const TRACE_WARNINGS_HINT = '# (Use `node --trace-warnings ...` to show where the warning was created)';
+
+function startsWithMockTimersWarning(lines: readonly string[]): boolean {
+  const pid = positiveInteger(MOCK_TIMERS_WARNING.exec(lines[1] ?? '')?.[1]);
+  return pid !== undefined && pid <= MAX_PID && lines[2] === TRACE_WARNINGS_HINT;
+}
+
 function validNodeLabel(name: string): boolean {
   for (let index = 0; index < name.length; index += 1) {
     const character = name[index];
@@ -116,7 +125,7 @@ export function nodeReproTapTargets(
   if (lines[0] !== 'TAP version 13') return undefined;
   const points: Point[] = [];
   const names = new Set<string>();
-  let index = 1;
+  let index = startsWithMockTimersWarning(lines) ? 3 : 1;
   while (lines[index]?.startsWith('# Subtest: ')) {
     const parsed = point(lines, index, points.length + 1, namesFile);
     if (parsed === undefined || names.has(parsed.point.name)) return undefined;

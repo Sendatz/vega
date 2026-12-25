@@ -6142,6 +6142,7 @@ async function workStop(args: Invocation, state: Awaited<ReturnType<typeof workS
   });
 
   let keptWorktree: string | undefined;
+  let unconfirmedWorktree: string | undefined;
   if (stopped.binding.ownership === 'vega') {
     const wtRoot = stopped.binding.worktreeRoot;
     const [headSha, fastClean] = await Promise.all([
@@ -6158,6 +6159,11 @@ async function workStop(args: Invocation, state: Awaited<ReturnType<typeof workS
         branch: stopped.binding.branch,
         baseSha: stopped.binding.baseSha,
       }, { deleteBranch: false }).catch(() => undefined);
+      try {
+        if (lstatSync(wtRoot, { throwIfNoEntry: false }) !== undefined) keptWorktree = wtRoot;
+      } catch {
+        unconfirmedWorktree = wtRoot;
+      }
     } else {
       keptWorktree = wtRoot;
     }
@@ -6166,9 +6172,15 @@ async function workStop(args: Invocation, state: Awaited<ReturnType<typeof workS
   const lines = [
     `${formatTaskLabel(stopped)} · Stopped (${reason})`,
     ...(keptWorktree === undefined ? [] : [`Kept worktree: ${keptWorktree}`]),
+    ...(unconfirmedWorktree === undefined ? [] : [`Could not confirm worktree removal: ${unconfirmedWorktree}`]),
     'next: svega task status',
   ];
-  args.print({ item: stopped, ...(keptWorktree === undefined ? {} : { keptWorktree }), next: 'svega task status' }, lines.join('\n'));
+  args.print({
+    item: stopped,
+    ...(keptWorktree === undefined ? {} : { keptWorktree }),
+    ...(unconfirmedWorktree === undefined ? {} : { unconfirmedWorktree }),
+    next: 'svega task status',
+  }, lines.join('\n'));
   return 0;
 }
 

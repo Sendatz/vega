@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, writeFileSync } from 'node:fs';
-import { delimiter, join } from 'node:path';
+import { readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import test from 'node:test';
+import { recoveredLandingGh } from './cli-dispatch-recovery-landing.test.fixture.js';
 import {
   hostStartCount, invokeTask, parseSuccess, readHostEntries, seedCompletedDispatchRecovery,
   type DispatchRead, type DispatchWrite,
 } from './cli-dispatch-recovery.test.fixture.js';
-import { installFakeGh } from './cli-landing-install.test.fixture.js';
 import { tryCommitAllLooseSync } from './core/git.js';
 import { defaultWorkStorePath, loadWorkStore } from './core/work.js';
 import type { WorkItem } from './types.js';
@@ -96,20 +96,17 @@ test('recovered dispatch task completes reproduction, checks, review, and holds 
   if (reviewedItem.stage !== 'review-passed') assert.fail(`expected persisted review-passed, got ${reviewedItem.stage}`);
 
   const trunkSha = fx.git(fx.repo, 'rev-parse', 'main');
-  const fakeGhBin = join(fx.root, 'fake-gh-bin');
-  const ghLog = join(fx.root, 'fake-gh.log');
-  installFakeGh(fakeGhBin, ghLog, implementedHead, trunkSha, 41);
-  const ghEnv = { ...fx.env, PATH: `${fakeGhBin}${delimiter}${fx.env.PATH ?? ''}` };
-  const ghMergeWrites = () => (existsSync(ghLog) ? readFileSync(ghLog, 'utf8').trim().split('\n') : []).filter((call) => call === 'pr merge');
+  const gh = recoveredLandingGh(readyTask.binding.branch, implementedHead, trunkSha);
+  const landingOptions = { env: fx.env, workExecutor: gh.workExecutor };
 
-  const gated = await fx.run(['task', 'check-merge', readyTask.id, '--risk-auto', '--json'], { env: ghEnv });
+  const gated = await fx.run(['task', 'check-merge', readyTask.id, '--risk-auto', '--json'], landingOptions);
   assert.equal(gated.code, 1, `${gated.stdout}\n${gated.stderr}`);
   const gatedReport = JSON.parse(gated.stdout) as { readonly risk: { readonly tier: string; readonly decision: string } };
   assert.equal(gatedReport.risk.tier, 'medium');
   assert.equal(gatedReport.risk.decision, 'human-review');
-  assert.deepEqual(ghMergeWrites(), []);
+  assert.deepEqual(gh.calls(), gh.heldCalls);
 
-  const blocked = await fx.run(['task', 'merge', readyTask.id, '--risk-auto', '--json'], { env: ghEnv });
+  const blocked = await fx.run(['task', 'merge', readyTask.id, '--risk-auto', '--json'], landingOptions);
   assert.equal(blocked.code, 1, `${blocked.stdout}\n${blocked.stderr}`);
   const blockedReport = JSON.parse(blocked.stdout) as {
     readonly result: { readonly status: string; readonly reason: string };
@@ -119,7 +116,7 @@ test('recovered dispatch task completes reproduction, checks, review, and holds 
   assert.match(blockedReport.result.reason, /Risk policy \(medium\/human-review\)/);
   assert.equal(blockedReport.risk.tier, 'medium');
   assert.equal(blockedReport.risk.decision, 'human-review');
-  assert.deepEqual(ghMergeWrites(), []);
+  assert.deepEqual(gh.calls(), gh.heldCalls);
 
   const heldRead = parseSuccess<DispatchRead>(await invokeTask(fx, ['task', 'dispatch', '--json']));
   assert.equal(heldRead.state?.generation, 2);
@@ -162,9 +159,9 @@ test('recovered dispatch task completes reproduction, checks, review, and holds 
   assert.deepEqual(readHostEntries(hostLog).map((entry) => entry.action), ['start', 'receipt']);
   assert.equal(hostStartCount(hostLog), 1);
   assert.deepEqual(await storedTask(readyTask.id), heldItem);
-  assert.deepEqual(ghMergeWrites(), []);
+  assert.deepEqual(gh.calls(), gh.heldCalls);
 
-  const merged = await fx.run(['task', 'merge', readyTask.id, '--json'], { env: ghEnv });
+  const merged = await fx.run(['task', 'merge', readyTask.id, '--json'], landingOptions);
   assert.equal(merged.code, 0, `${merged.stdout}\n${merged.stderr}`);
   const mergedOutput = JSON.parse(merged.stdout) as { readonly item: WorkItem; readonly result: { readonly status: string } };
   assert.equal(mergedOutput.result.status, 'merged');
@@ -175,13 +172,13 @@ test('recovered dispatch task completes reproduction, checks, review, and holds 
   assert.equal(mergedItem.landing.prNumber, 41);
   assert.equal(mergedItem.landing.mergeCommitSha, '9'.repeat(40));
   assert.deepEqual(mergedItem.binding, readyTask.binding);
-  const ghMergeAttempts = () => readFileSync(ghLog, 'utf8').split('\n').filter((call) => call.includes('merge') && call.includes('pr'));
-  assert.deepEqual(ghMergeAttempts(), ['pr merge']);
+  const completedCalls = [...gh.heldCalls, ...gh.mergeCalls];
+  assert.deepEqual(gh.calls(), completedCalls);
 
-  const retry = await fx.run(['task', 'merge', readyTask.id, '--json'], { env: ghEnv });
+  const retry = await fx.run(['task', 'merge', readyTask.id, '--json'], landingOptions);
   assert.equal(retry.code, 1, `${retry.stdout}\n${retry.stderr}`);
   assert.match(`${retry.stdout}\n${retry.stderr}`, /in stage merged/);
-  assert.deepEqual(ghMergeAttempts(), ['pr merge']);
+  assert.deepEqual(gh.calls(), completedCalls);
 
   const finalRead = parseSuccess<DispatchRead>(await invokeTask(fx, ['task', 'dispatch', '--json']));
   assert.deepEqual(finalRead.state, handedOff.state);
