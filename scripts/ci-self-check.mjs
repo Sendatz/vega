@@ -136,7 +136,28 @@ function prepareHome(root, env, input) {
   const dir = outside(resolve(root, input ?? cache));
   mkdirSync(dir, { recursive: true });
   const canonical = outside(realpathSync(dir));
-  return input === undefined ? mkdtempSync(join(canonical, 'svega-ci-home-')) : canonical;
+  if (input !== undefined) return { home: canonical };
+  const home = mkdtempSync(join(canonical, 'svega-ci-home-'));
+  return { home, created: lstatSync(home, { bigint: true }) };
+}
+
+function errorText(error) {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function removeCreatedHome(home, created) {
+  try {
+    const current = lstatSync(home, { bigint: true, throwIfNoEntry: false });
+    if (!current) throw new Error('the created directory is no longer at this path');
+    if (current.dev !== created.dev || current.ino !== created.ino) {
+      throw new Error('another entry replaced the created directory and was left intact');
+    }
+    rmSync(home, { recursive: true });
+    if (lstatSync(home, { throwIfNoEntry: false })) throw new Error('an entry remains after removal');
+    return undefined;
+  } catch (error) {
+    return `CI home cleanup failed for ${home}: ${errorText(error)}`;
+  }
 }
 
 async function approveExactHash(root, home, configHash) {
@@ -235,28 +256,37 @@ export async function runCiSelfCheck(argv, deps = {}) {
       throw new Error(independentApprovalError(approval));
     }
     const { baseSha, full, files, ids } = changedScope(root, env, values, command);
-    const home = prepareHome(root, env, values.home);
-    if (approval.decision === 'approved') {
-      await approveExactHash(root, home, approval.configHash);
-      stdout(`ci-self-check trust: executable inputs match independently approved digest ${approval.configHash}\n`);
-    }
-    const solverEnv = { ...env, QUINT_HOME: join(home, 'quint-home') };
-    if (ids.length) {
-      mkdirSync(solverEnv.QUINT_HOME, { recursive: true });
-      await prepareApalache(home, solverEnv, { command, download: deps.download, hashFile: deps.hashFile });
-      stdout(`ci-self-check formal: prepared pinned Apalache ${apalacheVersion}\n`);
-    }
-    const result = command(process.execPath, [
-      join(root, 'bin', 'svega'), 'check', '--json', '--home', home, '--base', baseSha,
-      ...files.map(file => `--files=${file}`),
-    ], { cwd: root, encoding: 'utf8', env: solverEnv, maxBuffer: 32 * 1024 * 1024 });
+    const { home, created } = prepareHome(root, env, values.home);
+    const failures = [];
     let models;
     try {
-      models = validateReport(result, ids);
+      if (approval.decision === 'approved') {
+        await approveExactHash(root, home, approval.configHash);
+        stdout(`ci-self-check trust: executable inputs match independently approved digest ${approval.configHash}\n`);
+      }
+      const solverEnv = { ...env, QUINT_HOME: join(home, 'quint-home') };
+      if (ids.length) {
+        mkdirSync(solverEnv.QUINT_HOME, { recursive: true });
+        await prepareApalache(home, solverEnv, { command, download: deps.download, hashFile: deps.hashFile });
+        stdout(`ci-self-check formal: prepared pinned Apalache ${apalacheVersion}\n`);
+      }
+      const result = command(process.execPath, [
+        join(root, 'bin', 'svega'), 'check', '--json', '--home', home, '--base', baseSha,
+        ...files.map(file => `--files=${file}`),
+      ], { cwd: root, encoding: 'utf8', env: solverEnv, maxBuffer: 32 * 1024 * 1024 });
+      try {
+        models = validateReport(result, ids);
+      } catch (error) {
+        if (result.stderr) stderr(`svega stderr:\n${tail(result.stderr)}\n`);
+        if (result.stdout) stderr(`svega report tail:\n${tail(result.stdout)}\n`);
+        throw error;
+      }
     } catch (error) {
-      if (result.stderr) stderr(`svega stderr:\n${tail(result.stderr)}\n`);
-      if (result.stdout) stderr(`svega report tail:\n${tail(result.stdout)}\n`);
+      failures.push(errorText(error));
       throw error;
+    } finally {
+      const cleanupFailure = created && removeCreatedHome(home, created);
+      if (cleanupFailure) throw new Error([...failures, cleanupFailure].join('\n'));
     }
     stdout(`ci-self-check pass (mode=${full ? 'full' : 'mapped'}, base=${baseSha}, models=${ids.join(',') || 'none'})\n`);
     for (const model of models) {
@@ -264,7 +294,7 @@ export async function runCiSelfCheck(argv, deps = {}) {
     }
     return 0;
   } catch (error) {
-    stderr(`ci-self-check fail: ${error instanceof Error ? error.message : String(error)}\n`);
+    stderr(`ci-self-check fail: ${errorText(error)}\n`);
     return 1;
   }
 }
