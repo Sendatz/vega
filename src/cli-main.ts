@@ -6130,7 +6130,7 @@ async function releaseTaskWorktree(
   if (!claimed && headSha === expectedHeadSha && dirty.trim().length === 0) {
     await removeIsolatedWorktree({
       repoRoot, worktreeRoot, jobId: basename(worktreeRoot), branch, baseSha,
-    }, { deleteBranch: false }).catch(() => undefined);
+    }, { deleteBranch: false, expectedHeadSha }).catch(() => undefined);
   }
   try {
     return lstatSync(worktreeRoot, { throwIfNoEntry: false }) === undefined ? {} : { keptWorktree: worktreeRoot };
