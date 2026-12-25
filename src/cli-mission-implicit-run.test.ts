@@ -16,6 +16,13 @@ test('mission accepts both run options when the action is implicit', posixOnly, 
   assert.equal(result.status, 0, result.stderr);
   assert.deepEqual(events(), ['start a', 'end a']);
 
+  const rejected = await run('mission', '--jobs', manifest, '--builder', 'cheap', '--verifier', 'strong',
+    '--parallel', '0', '--max-diff-lines=5', '--test-mode', 'unit', '--svega-bin', proof);
+  assert.match(rejected.stderr, /--parallel must be an integer of at least 1/,
+    'implicit run must reject --parallel 0 as not an integer of at least 1');
+  assert.equal(rejected.status, 1, rejected.stderr);
+  assert.deepEqual(events(), ['start a', 'end a'], 'rejected --parallel 0 must add no events');
+
   writeFileSync(manifest, JSON.stringify([
     job('b', 'write=b.txt:2 PAIR', ['b.txt']),
     job('c', 'write=c.txt:7 PAIR', ['c.txt']),
