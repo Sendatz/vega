@@ -77,7 +77,7 @@ export async function commitPatchId(
   return computeGitPatchId(cwd, gitFn('rev-parse', `${head}~1`), head);
 }
 
-export async function reviewedTask(t: test.TestContext, overlap = false) {
+export async function reviewedTask(t: test.TestContext, overlap = false, linkPrBeforeReview = false) {
   const cacheRoot = resolveCacheRoot();
   await ensureDir(cacheRoot);
   const root = realpathSync(mkdtempSync(join(cacheRoot, 'svega-landing-carry-')));
@@ -161,6 +161,7 @@ fi`;
   }
   git(worktree, 'push', 'origin', branch);
   await succeed('task', 'run-checks', 'task-1');
+  if (linkPrBeforeReview) await succeed('task', 'status');
   await succeed('task', 'record-review', 'task-1', '--pass', '--by', 'reviewer', '--evidence', 'verified value() returns 2');
 
   const trunkCommit = (files: Readonly<Record<string, string>>): string => {
@@ -199,6 +200,7 @@ fi`;
     (JSON.parse(readFileSync(defaultWorkStorePath(stateDir), 'utf8')) as { items: Array<{ stage: string; rebases: number; gate?: { headSha: string } }> }).items;
   return {
     b0,
+    stateDir,
     items,
     repo,
     worktree,
