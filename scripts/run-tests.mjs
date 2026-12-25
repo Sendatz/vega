@@ -1,7 +1,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { glob, stat } from 'node:fs/promises';
-import { homedir, availableParallelism, loadavg, setPriority } from 'node:os';
+import { constants, homedir, availableParallelism, loadavg, setPriority } from 'node:os';
 import { dirname, join, normalize, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
@@ -11,6 +11,7 @@ import { computeTestModuleFootprints } from '../dist/core/test-module-footprint.
 import { buildSharedObserverRuntimeSource } from '../dist/runners/test-budget-preload-source.js';
 import { createGlobalStateGuard } from '../dist/runners/test-global-state.js';
 import { gitPaths, inexactTests, missingTests, phase5File } from './test-inventory.mjs';
+import { runWithCache } from './test-run-cache.mjs';
 
 const unsplitFiles = new Set([
   phase5File,
@@ -481,7 +482,7 @@ function completedSummary(output) {
   }
 }
 
-function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir) {
+function runWorkerShard(shard, reporterPath, shardFilterPath, cacheDir, track) {
   return new Promise((resolveShard) => {
     const shardStart = performance.now();
     const hasSubShards = Object.keys(shard.shardSpec).length > 0;
@@ -504,7 +505,9 @@ function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir) {
           ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !name.startsWith('GIT_'))),
           GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1',
           NODE_TEST_CONTEXT: undefined,
-          SVEGA_WORKER_COMPILE_CACHE: compileCacheDir,
+          NODE_COMPILE_CACHE: undefined,
+          SVEGA_CACHE_DIR: cacheDir,
+          SVEGA_WORKER_COMPILE_CACHE: join(cacheDir, 'v8-compile-cache'),
           SVEGA_WORKER_ROOT: process.cwd(),
           SVEGA_WORKER_TARGETS: JSON.stringify(shard.files),
           ...(hasSubShards ? { SVEGA_SHARD_SPEC: JSON.stringify(shard.shardSpec) } : {}),
@@ -516,7 +519,23 @@ function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir) {
     const errChunks = [];
     let cleanup;
     let cleanedUpCode;
-    child.stdout.on('data', (chunk) => {
+    const settle = (code, signal) => {
+      clearTimeout(cleanup);
+      resolveShard({
+        code: cleanedUpCode ?? code ?? 1,
+        signal: cleanedUpCode === undefined ? signal : null,
+        wallMs: Math.round(performance.now() - shardStart),
+        shard,
+        stdout: Buffer.concat(chunks).toString('utf8'),
+        stderr: Buffer.concat(errChunks).toString('utf8'),
+      });
+    };
+    track(child);
+    child.on('error', (error) => {
+      errChunks.push(Buffer.from(`${error.message}\n`));
+      if (child.pid === undefined) settle(1, null);
+    });
+    child.stdout?.on('data', (chunk) => {
       chunks.push(chunk);
       if (cleanup !== undefined || !chunk.includes('\n')) return;
       const summary = completedSummary(Buffer.concat(chunks).toString('utf8'));
@@ -530,18 +549,8 @@ function runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir) {
         child.stderr.destroy();
       }, SUMMARY_GRACE_MS).unref();
     });
-    child.stderr.on('data', (chunk) => errChunks.push(chunk));
-    child.on('close', (code, signal) => {
-      clearTimeout(cleanup);
-      resolveShard({
-        code: cleanedUpCode ?? code ?? 1,
-        signal: cleanedUpCode === undefined ? signal : null,
-        wallMs: Math.round(performance.now() - shardStart),
-        shard,
-        stdout: Buffer.concat(chunks).toString('utf8'),
-        stderr: Buffer.concat(errChunks).toString('utf8'),
-      });
-    });
+    child.stderr?.on('data', (chunk) => errChunks.push(chunk));
+    child.on('close', settle);
   });
 }
 
@@ -1073,26 +1082,21 @@ const maxConcurrent = Math.min(cpuBudget, shards.length);
 const concurrency = maxConcurrent;
 const reporterPath = ensureWorkerReporterFile();
 const shardFilterPath = ensureShardFilterFile();
-const compileCacheDir = join(dirname(resolveTimingsCachePath()), 'v8-compile-cache');
 
-async function executeShardsWithPool(allShards, limit) {
-  if (allShards.length === 0) return [];
-  const launch = (shard) => runWorkerShard(shard, reporterPath, shardFilterPath, compileCacheDir);
-  if (allShards.length <= limit) {
-    return Promise.all(allShards.map(launch));
-  }
-  const out = new Array(allShards.length);
-  let cursor = 0;
-  await Promise.all(Array.from({ length: limit }, async () => {
-    while (cursor < allShards.length) {
-      const idx = cursor++;
-      out[idx] = await launch(allShards[idx]);
-    }
-  }));
-  return out;
+const { results, interrupted, failures: runFailures } = await runWithCache({
+  cacheRoot: dirname(resolveTimingsCachePath()),
+  projectRoot: process.cwd(),
+  items: shards,
+  limit: maxConcurrent,
+  start: (shard, cacheDir, track) => runWorkerShard(shard, reporterPath, shardFilterPath, cacheDir, track),
+});
+for (const failure of runFailures) process.stderr.write(`${failure.message}\n`);
+if (interrupted !== undefined) {
+  process.stderr.write(`Interrupted by ${interrupted}\n`);
+  process.exit(128 + constants.signals[interrupted]);
 }
-
-const results = await executeShardsWithPool(shards, maxConcurrent);
+if (results.includes(undefined)) process.exit(1);
+if (runFailures.length > 0) process.exitCode = 1;
 
 if (isFullRun) {
   const afterInventory = await discoverInventory();
