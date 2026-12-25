@@ -1,20 +1,23 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { join } from 'node:path';
 import test from 'node:test';
-import { installFakeGh } from './cli-landing-install.test.fixture.js';
+import { isDeepStrictEqual } from 'node:util';
 import { landingEnvironment } from './cli-landing.test.fixture.js';
+import { answer, recordedGh, requiredCiReply } from './cli-required-ci-reader.test.fixture.js';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
 import { envWithoutGh } from './work-cli.test.fixture.js';
 
 const testBudget = { version: 1, modes: { unit: { adapter: 'generic', unit: { sourceBytes: 65_536 }, suite: { units: 64 } } } };
+const queueQuery = 'query=query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name)'
+  + '{pullRequest(number:$number){state baseRefName headRefOid mergeQueueEntry{state headCommit{oid}}}}}';
 
 test('a budget-only candidate sampled for review is refused until it is issued at 0 percent', async (t) => {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-budget-only-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const [repo, home, bin, writes] = [join(root, 'repo'), join(root, 'home'), join(root, 'bin'), join(root, 'writes')];
+  const [repo, home] = [join(root, 'repo'), join(root, 'home')];
   mkdirSync(home);
   initCommittedGitRepo(repo, { '.svega.json': JSON.stringify({ testBudget }), 'app.js': 'export const app = 1;\n' }, 'init');
   const trunk = tryResolveLooseHeadSync(repo);
@@ -23,7 +26,25 @@ test('a budget-only candidate sampled for review is refused until it is issued a
   writeFileSync(join(repo, 'app.test.js'), "require('node:test')('app', () => {});\n");
   const head = tryCommitAllLooseSync(repo, { message: 'cover app' });
   assert.ok(head !== undefined && trunk !== undefined);
-  installFakeGh(bin, join(root, 'calls'), head, trunk);
+  const submission = ['pr', 'merge', '42', '--squash', '--auto', '--match-head-commit', head];
+  const confirmation = ['pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,mergeCommit,autoMergeRequest'];
+  const queueRead = ['api', 'graphql', '-f', queueQuery, '-f', 'owner=org', '-f', 'name=repo', '-F', 'number=42',
+    '--hostname', 'github.com'];
+  const open = { state: 'OPEN', baseRefName: 'main', headRefOid: head };
+  let submitted = false;
+  const gh = recordedGh((args) => {
+    if (isDeepStrictEqual(args, submission)) {
+      submitted = true;
+      return answer({});
+    }
+    if (submitted && isDeepStrictEqual(args, confirmation)) return answer(open);
+    if (submitted && isDeepStrictEqual(args, queueRead)) {
+      const mergeQueueEntry = { state: 'QUEUED', headCommit: { oid: head } };
+      return answer({ data: { repository: { pullRequest: { ...open, mergeQueueEntry } } } });
+    }
+    return requiredCiReply(args, { trunk, head, unreadable: {} });
+  });
+  const submissions = () => gh.readCalls().filter(args => args[0] === 'pr' && args[1] === 'merge');
   const offline = envWithoutGh({
     HOME: home, TMPDIR: root, XDG_CONFIG_HOME: join(home, '.config'), SVEGA_CACHE_DIR: join(root, 'cache'),
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1',
@@ -31,11 +52,11 @@ test('a budget-only candidate sampled for review is refused until it is issued a
   const run = async (percent: string, ...args: string[]) => {
     const env = {
       ...offline, ...landingEnvironment(), SVEGA_UNATTENDED_FEATURES: undefined, SVEGA_AUDIT_PERCENT: percent,
-      PATH: `${bin}${delimiter}${offline.PATH}`, ADMISSION_LOG: writes, SVEGA_PR_HEAD_SHA: head,
-      SVEGA_MERGE_GROUP_SHA: head, SVEGA_MERGE_GROUP_BASE_SHA: trunk,
+      SVEGA_PR_HEAD_SHA: head, SVEGA_MERGE_GROUP_SHA: head, SVEGA_MERGE_GROUP_BASE_SHA: trunk,
     };
-    const { code, stdout } = await runCliInProcess(['--cwd', repo, '--home', home, ...args, '--json'], { cwd: repo, env });
-    return { code, report: JSON.parse(stdout) as { valid?: boolean; reasons?: string[] } };
+    const { code, stdout } = await runCliInProcess(['--cwd', repo, '--home', home, ...args, '--json'],
+      { cwd: repo, env, workExecutor: gh.workExecutor });
+    return { code, report: JSON.parse(stdout) as { valid?: boolean; reasons?: string[]; result?: { status: string } } };
   };
   assert.equal((await run('0', 'trust', 'approve')).code, 0);
   assert.equal((await run('0', 'pr', 'record-review', '--pr', '42', '--owner', 'builder', '--verifier', 'reviewer', '--decision', 'pass',
@@ -47,9 +68,11 @@ test('a budget-only candidate sampled for review is refused until it is issued a
       assert.deepEqual({ valid: report.valid, reasons: report.reasons }, { valid: true, reasons });
     }
     for (const alias of percent === '0' ? [['pr', 'merge']] : [['pr', 'merge'], ['land', 'merge', '--mode', 'full']]) {
-      assert.equal((await run(percent, ...alias, '--pr', '42', '--merge-queue')).code, reasons.length, alias.join(' '));
-      assert.equal(existsSync(writes), percent === '0', alias.join(' '));
+      const { code, report } = await run(percent, ...alias, '--pr', '42', '--merge-queue');
+      assert.equal(code, reasons.length, alias.join(' '));
+      assert.equal(report.result?.status, percent === '0' ? 'queued' : 'blocked', alias.join(' '));
+      assert.deepEqual(submissions(), percent === '0' ? [submission] : [], alias.join(' '));
     }
   }
-  assert.equal(readFileSync(writes, 'utf8'), `pr merge 42 --squash --auto --match-head-commit ${head}\n`);
+  assert.deepEqual(submissions(), [submission]);
 });
