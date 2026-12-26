@@ -133,6 +133,59 @@ test('mixed-case configuration variables leave Windows null device staging to na
   );
 });
 
+test('inline core sections in global config leave staging to native Git', (t) => {
+  const root = makeRoot(t);
+  const repo = makeRepo(root);
+  const home = join(root, 'home');
+  const ignore = join(root, 'ignored');
+  const adjacent = join(root, 'adjacent');
+  const plain = join(root, 'plain');
+  const setting = `[core] excludesFile = ${JSON.stringify(ignore)}\n`;
+  mkdirSync(home);
+  writeFileSync(ignore, 'value\n');
+  writeFileSync(join(home, '.gitconfig'), setting);
+  writeFileSync(adjacent, `[user]${setting}`);
+  writeFileSync(plain, '[user] name = Test User\n');
+  const before = objects(repo);
+  const cases: readonly (readonly [string, NodeJS.ProcessEnv])[] = [
+    ['home config', { ...base, HOME: home }],
+    ['adjacent section headers', { ...base, HOME: home, GIT_CONFIG_GLOBAL: adjacent }],
+  ];
+  for (const [label, env] of cases) {
+    for (const command of stagingCommands) assert.equal(git(repo, env, ...command), undefined, label);
+  }
+  assert.equal(existsSync(join(repo, '.git', 'index')), false);
+  assert.deepEqual(objects(repo), before);
+  assert.equal(git(repo, { ...base, HOME: home, GIT_CONFIG_GLOBAL: plain }, 'add', '--all'), '', 'unrelated inline section');
+});
+
+test('ambiguous Windows user locations leave slash null device staging to native Git', (t) => {
+  const root = makeRoot(t);
+  const repo = makeRepo(root);
+  const profile = join(root, 'profile');
+  const xdg = join(profile, '.config');
+  const clean = join(root, 'clean');
+  mkdirSync(join(xdg, 'git'), { recursive: true });
+  writeFileSync(join(xdg, 'git', 'ignore'), 'value\n');
+  const before = objects(repo);
+  const cases: readonly (readonly [string, NodeJS.ProcessEnv])[] = [
+    ['XDG alias without HOME', { Xdg_Config_Home: xdg }],
+    ['XDG alias with a clean HOME', { HOME: clean, Xdg_Config_Home: xdg }],
+    ['HOME alias', { Home: profile }],
+    ['USERPROFILE', { USERPROFILE: profile }],
+    ['USERPROFILE alias', { UserProfile: profile }],
+    ['HOMEDRIVE and HOMEPATH', { HOMEDRIVE: profile.slice(0, 2), HOMEPATH: profile.slice(2) }],
+  ];
+  for (const [label, settings] of cases) {
+    assert.equal(git(repo, { ...disabled, ...settings }, 'add', '--all'), onWindows ? undefined : '', label);
+  }
+  if (onWindows) {
+    assert.equal(existsSync(join(repo, '.git', 'index')), false);
+    assert.deepEqual(objects(repo), before);
+  }
+  assert.equal(git(repo, { ...disabled, HOME: clean, USERPROFILE: profile }, 'add', '--all'), '', 'clean HOME over USERPROFILE');
+});
+
 test('the native null device still honors explicit user ignore files', async (t) => {
   const root = makeRoot(t);
   const home = join(root, 'home');
