@@ -1898,6 +1898,23 @@ export function isUnsafeWindowsEntry(name: string, mode = ''): boolean {
   return process.platform === 'win32' && (mode === '120000' || isUnsafeWindowsFilename(name));
 }
 
+function isSpelledDifferentlyOnDisk(worktreeRoot: string, relPath: string): boolean {
+  let parent = worktreeRoot;
+  try {
+    for (const part of relPath.split('/')) {
+      const full = join(parent, part);
+      if (
+        nonAscii.test(part) && lstatSync(full, { throwIfNoEntry: false }) !== undefined
+        && !readdirSync(parent).includes(part)
+      ) return true;
+      parent = full;
+    }
+    return false;
+  } catch {
+    return true;
+  }
+}
+
 function hasAttributesAbove(worktreeRoot: string, relPath: string): boolean {
   return relPath.split('/').some((_, depth, parts) => existsSync(join(worktreeRoot, ...parts.slice(0, depth), '.gitattributes')));
 }
@@ -4859,6 +4876,7 @@ function stageRegularFiles(
 ): boolean {
   const payloads: Buffer[] = [];
   for (const relPath of relPaths) {
+    if (isSpelledDifferentlyOnDisk(worktreeRoot, relPath)) return false;
     const parts = relPath.split('/');
     let parentCur = worktreeRoot;
     for (let i = 0; i < parts.length - 1; i++) {
@@ -9523,6 +9541,7 @@ function tryExtendedAddSync(
     if (cleaned !== '.' && (cleaned.startsWith('/') || cleaned.split('/').some((s) => s === '' || s === '.' || s === '..' || s === '.git'))) {
       return undefined;
     }
+    if (isSpelledDifferentlyOnDisk(worktreeRoot, cleaned)) return undefined;
     if (hasAttributesAbove(worktreeRoot, cleaned) || needsWindowsAttributes(dirs, worktreeRoot, [], existing.map((e) => e.path))) return undefined;
     stageTarget(cleaned);
     if (aborted) return undefined;
