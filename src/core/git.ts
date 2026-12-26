@@ -8752,14 +8752,42 @@ function parseSimpleIgnoreText(text: string): ((relPath: string, isDir: boolean)
   };
 }
 
-function parseSimpleRootGitignoreRules(worktreeRoot: string): ((relPath: string, isDir: boolean) => boolean) | undefined {
+type RootIgnoreMatcher = (relPath: string, isDir: boolean, exactCase?: boolean) => boolean;
+
+function isExplicitlyCaseSensitive(localCfg: string): boolean {
+  return !/worktreeConfig/i.test(localCfg)
+    && localCfg.match(/ignorecase/gi)?.length === 1
+    && /^\s*\[core\][^[]*^\s*ignorecase\s*=\s*false\s*$/im.test(localCfg);
+}
+
+function parseAncestorIgnoreText(text: string, caseSensitive: boolean): RootIgnoreMatcher | undefined {
+  if (parseSimpleIgnoreText(text) === undefined) return undefined;
+  const lines = text.split(/\r?\n/).filter((line) => !line.startsWith('#')).map((line) => line.replace(/ +$/, ''));
+  if (lines.some((line) => line !== line.trim())) return undefined;
+  const exactRules = new Set(lines);
+  const foldedRules = new Set(lines.map((line) => line.toLowerCase()));
+  return (relPath: string, isDir: boolean, exactCase = caseSensitive): boolean => {
+    const rules = exactCase ? exactRules : foldedRules;
+    const parts = (exactCase ? relPath : relPath.toLowerCase()).split('/');
+    return parts.some((name, i) => {
+      const path = parts.slice(0, i + 1).join('/');
+      const isDirectory = isDir || i < parts.length - 1;
+      return [name, path, `/${path}`].some((rule) => rules.has(rule) || (isDirectory && rules.has(`${rule}/`)));
+    });
+  };
+}
+
+function parseSimpleRootGitignoreRules(
+  worktreeRoot: string,
+  parseText: (text: string) => RootIgnoreMatcher | undefined = parseSimpleIgnoreText,
+): RootIgnoreMatcher | undefined {
   const ignorePath = join(worktreeRoot, '.gitignore');
   const st = lstatSync(ignorePath, { throwIfNoEntry: false });
   if (st === undefined) return () => false;
   if (!st.isFile()) return undefined;
   let text: string;
   try { text = readFileSync(ignorePath, 'utf8'); } catch { return undefined; }
-  return parseSimpleIgnoreText(text);
+  return parseText(text);
 }
 
 function tryComputeSimpleFilteredDirtyScopeSync(
@@ -9366,8 +9394,12 @@ function tryExtendedAddSync(
   if (stageAll && specs.length === 0) specs.push('.');
   if (specs.length === 0) return undefined;
 
-  const ignoreMatcher = force ? (() => false) : parseSimpleRootGitignoreRules(worktreeRoot);
+  const ignoreMatcher: RootIgnoreMatcher | undefined = force
+    ? () => false
+    : parseSimpleRootGitignoreRules(worktreeRoot, (text) => parseAncestorIgnoreText(text, isExplicitlyCaseSensitive(localCfg)));
   if (ignoreMatcher === undefined) return undefined;
+  const trackedDirs = new Set(force ? [] : existing.map((e) => dirname(e.path)));
+  const ignoredTrackedDirs = new Set([...trackedDirs].filter((dir) => dir !== '.' && ignoreMatcher(dir, true)));
 
   const payloads: Buffer[] = [];
   let aborted = false;
@@ -9375,9 +9407,15 @@ function tryExtendedAddSync(
     if (aborted) return;
     const full = relPath === '.' ? worktreeRoot : join(worktreeRoot, relPath);
     const st = lstatSync(full, { throwIfNoEntry: false });
+    const matches = (k: string): boolean => relPath === '.' || k === relPath || k.startsWith(`${relPath}/`);
+    if (
+      !force && (
+        (relPath !== '.' && st?.isDirectory() === true && ignoreMatcher(relPath, true))
+        || (ignoredTrackedDirs.size > 0 && existing.some((e) => matches(e.path) && ignoredTrackedDirs.has(dirname(e.path))))
+      )
+    ) { aborted = true; return; }
     if (st === undefined) {
       if (relPath !== '.') {
-        const matches = (k: string): boolean => k === relPath || k.startsWith(`${relPath}/`);
         if (!existing.some((e) => matches(e.path))) { aborted = true; return; }
         for (const k of [...byPath.keys()]) {
           if (matches(k)) byPath.delete(k);
@@ -9408,11 +9446,19 @@ function tryExtendedAddSync(
       const prefix = relPath === '.' ? '' : relPath;
       if (prefix !== '') byPath.delete(prefix);
       const seenDisk = new Set<string>();
+      const skippedFolded = new Set<string>();
+      const skipsIgnored = (rel: string, isDir: boolean): boolean => {
+        if (byPath.has(rel) || !ignoreMatcher(rel, isDir)) return false;
+        if (!ignoreMatcher(rel, isDir, true)) aborted = true;
+        skippedFolded.add(rel.toLowerCase());
+        return true;
+      };
       const walkDir = (dirFull: string, curRel: string, atRoot: boolean): void => {
         if (aborted) return;
         let names: string[];
         try { names = readdirSync(dirFull); } catch { aborted = true; return; }
         for (const name of names) {
+          if (aborted) return;
           if (atRoot && name === '.git') continue;
           if (name === '.git') { aborted = true; return; }
           if (!atRoot && (name === '.gitignore' || name === '.gitattributes')) { aborted = true; return; }
@@ -9421,15 +9467,15 @@ function tryExtendedAddSync(
           const cst = lstatSync(childFull, { throwIfNoEntry: false });
           if (cst === undefined) { aborted = true; return; }
           if (cst.isDirectory()) {
+            if (skipsIgnored(childRel, true)) continue;
             if (lstatSync(join(childFull, '.git'), { throwIfNoEntry: false }) !== undefined) {
               stageTarget(childRel);
               if (byPath.has(childRel)) seenDisk.add(childRel);
               continue;
             }
-            if (!byPath.has(childRel) && ignoreMatcher(childRel, true)) continue;
             walkDir(childFull, childRel, false);
           } else if (cst.isFile() || cst.isSymbolicLink()) {
-            if (!byPath.has(childRel) && ignoreMatcher(childRel, false)) continue;
+            if (skipsIgnored(childRel, false)) continue;
             const hashed = hashDiskItemSync(childFull, repoFmt, byPath.get(childRel)?.mode);
             if (hashed === undefined) { aborted = true; return; }
             payloads.push(hashed.payload);
@@ -9451,6 +9497,7 @@ function tryExtendedAddSync(
       if (!aborted) {
         for (const k of [...byPath.keys()]) {
           if ((prefix === '' || k.startsWith(`${prefix}/`)) && !seenDisk.has(k)) {
+            if (skippedFolded.has(k.toLowerCase())) { aborted = true; return; }
             byPath.delete(k);
           }
         }
