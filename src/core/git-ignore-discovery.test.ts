@@ -89,3 +89,17 @@ test('case-sensitive discovery keeps other spellings visible and anchors rules i
   write(repo, '.git/info/exclude', '/skip\n');
   await assertScope(repo, visibleBeside(['skip']), 'info/exclude');
 });
+
+test('staging delegates nested directory rules containing line separators before writing the index', (t) => {
+  const repo = makeRepo(t);
+  const indexPath = join(repo, '.git', 'index');
+  const initialIndex = readFileSync(indexPath);
+  for (const code of [0x0d, 0x2028, 0x2029]) {
+    write(repo, '.gitignore', `a/x${String.fromCharCode(code)}y/\n`);
+    for (const path of ['visible.md', 'b']) {
+      const label = `U+${code.toString(16)}: ${path}`;
+      assert.equal(tryExecGitSyncInProcess(repo, ['add', '--', path], env), undefined, label);
+      assert.deepEqual(readFileSync(indexPath), initialIndex, label);
+    }
+  }
+});

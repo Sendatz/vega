@@ -8687,7 +8687,9 @@ function tryWriteExtendedSnapshotTreeAndIndexSync(
   }
 }
 
-const unsupportedIgnoreRule = /[!*?[\]\\]|^\/\/$|.\/.*\/$/;
+function isUnsupportedIgnoreRule(line: string): boolean {
+  return /[!*?[\]\\]|^\/\/$/.test(line) || (line.endsWith('/') && line.slice(1, -1).includes('/'));
+}
 
 type RootIgnoreMatcher = (relPath: string, isDir: boolean, exactCase?: boolean) => boolean;
 
@@ -8699,7 +8701,7 @@ function isExplicitlyCaseSensitive(localCfg: string): boolean {
 
 function parseLiteralIgnoreText(text: string, caseSensitive: boolean): RootIgnoreMatcher | undefined {
   const lines = text.split(/\r?\n/).filter((line) => !line.startsWith('#')).map((line) => line.replace(/ +$/, ''));
-  if (lines.some((line) => line !== line.trim() || unsupportedIgnoreRule.test(line))) return undefined;
+  if (lines.some((line) => line !== line.trim() || isUnsupportedIgnoreRule(line))) return undefined;
   const exactRules = new Set(lines);
   const foldedRules = new Set(lines.map((line) => line.toLowerCase()));
   return (relPath: string, isDir: boolean, exactCase = caseSensitive): boolean => {
