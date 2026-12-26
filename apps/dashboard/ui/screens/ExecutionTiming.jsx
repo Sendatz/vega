@@ -187,7 +187,7 @@ export function ExecutionTiming({ query, repo, overviewHref }) {
   };
   const visible = useSyncExternalStore(watchVisibility, pageVisible);
   const dueAt = useRef(null);
-  const token = jobs && (!collection.baseline || (visible && !collection.paused)) ? collection.batch : null;
+  const token = jobs && visible && !collection.paused && !collection.stopped ? collection.batch : null;
   const timing = useApi("/api/v2/timings", distribution || jobs ? {
     ...Object.fromEntries(params),
     ...(distribution ? { distribution: "1" } : {}),
@@ -208,6 +208,9 @@ export function ExecutionTiming({ query, repo, overviewHref }) {
       stopped: failed || Boolean(token && batchFailed(coverage, collection.baseline)),
     });
   }, [collection, coverage, jobs, token, timing.loading, timing.status]);
+  useEffect(() => {
+    if (!token && collection.batch && !collection.baseline) setCollection({ ...collection, batch: null });
+  }, [collection, token]);
   const automatic = visible && !collection.baseline && !collection.paused && !collection.stopped && coverage?.pending > 0;
   useEffect(() => {
     if (!automatic) {

@@ -2201,7 +2201,7 @@ test("CI job details collect automatically in paced batches and resume for new r
 
 test("CI job collection stays paused across views and stops while hidden or outside the OS scope", async (t) => {
   const f = await startDashboard(t);
-  const { page, tokens, scope, load, pause, fetched, advance, setHidden } = await openCollection(f, [{ fetched: 4 }, { fetched: 8 }, { fetched: 12 }], 20);
+  const { page, tokens, sent, scope, load, pause, fetched, advance, setHidden } = await openCollection(f, [{ fetched: 4 }, { fetched: 8 }, { fetched: 12 }], 20);
   await scope.selectOption("os");
   await fetched(4);
   await pause.click();
@@ -2213,6 +2213,7 @@ test("CI job collection stays paused across views and stops while hidden or outs
   await page.getByRole("combobox", { name: "CI ジョブの時間指標" }).selectOption("Wait");
   await advance(50_000);
   assert.equal(tokens.size, 1);
+  assert.equal(sent.length, 1);
   assert.equal(await pause.count(), 0);
   await load.click();
   await fetched(8);
@@ -2224,6 +2225,7 @@ test("CI job collection stays paused across views and stops while hidden or outs
   await advance(5000);
   await fetched(12);
   assert.equal(tokens.size, 3);
+  assert.equal(sent.length, 3);
   await scope.selectOption("overall");
   await advance(50_000);
   assert.equal(tokens.size, 3);
@@ -2297,6 +2299,15 @@ test("CI job collection never replays a deferred token while paused or hidden", 
   await advance(5000);
   await fetched(4);
   assert.equal(sent.length, 1);
+  const settled = await openCollection(f, [{ fetched: 4 }], 12, 15);
+  await settled.scope.selectOption("os");
+  await settled.fetched(4);
+  await settled.setHidden(true);
+  await passiveRead(settled.page, () => settled.advance(15_000));
+  assert.equal(settled.sent.length, 1);
+  await settled.setHidden(false);
+  await settled.advance(1);
+  assert.equal(settled.sent.length, 1);
 });
 
 for (const [engine, width] of [["chromium", 1440], ["webkit", 320]]) {
