@@ -5997,6 +5997,8 @@ function mayBeHeldByAnotherWorktree(
   }
 }
 
+const branchChangeBlocker = /^(?:index\.lock|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|rebase-merge|rebase-apply|sequencer)$/iu;
+
 function tryFastCheckoutOrSwitchSync(
   cwd: string,
   rest: readonly string[],
@@ -6093,7 +6095,13 @@ function tryFastCheckoutOrSwitchSync(
   let canonicalCwd: string;
   try {
     canonicalCwd = realpathSync(cwd);
-    if (!lstatSync(join(dirs.gitDir, 'HEAD')).isFile()) return undefined;
+    const entries = readdirSync(dirs.gitDir, { withFileTypes: true });
+    const head = entries.find((entry) => entry.name === 'HEAD') ?? lstatSync(join(dirs.gitDir, 'HEAD'));
+    if (
+      !head.isFile()
+      || entries.some((entry) => branchChangeBlocker.test(entry.name))
+      || statSync(join(dirs.gitDir, 'index.lock'), { throwIfNoEntry: false }) !== undefined
+    ) return undefined;
   } catch {
     return undefined;
   }
@@ -6102,7 +6110,6 @@ function tryFastCheckoutOrSwitchSync(
     : lstatSync(join(canonicalCwd, '.git'), { throwIfNoEntry: false })?.isFile() === true;
   if (!isRoot) return undefined;
   if (hasPackedRefsTurnSync(dirs.commonDir)) return undefined;
-  if (statSync(join(dirs.gitDir, 'index.lock'), { throwIfNoEntry: false }) !== undefined) return undefined;
   let localCfg = '';
   try { localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8'); } catch { return undefined; }
   const repoFmt = detectRepoObjectFormatSync(dirs.commonDir);
