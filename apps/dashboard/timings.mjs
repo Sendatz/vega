@@ -237,6 +237,7 @@ export function createJobTimingReader(fetchJobs, store) {
   let hydration;
   let inFlight;
   let cacheUnavailable = false;
+  let unsaved = new Map();
 
   async function hydrate() {
     try {
@@ -246,30 +247,34 @@ export function createJobTimingReader(fetchJobs, store) {
     }
   }
 
-  async function persist(completed) {
-    if (!store || completed.size === 0) return;
+  async function persist() {
+    if (unsaved.size === 0) return;
     try {
-      cacheUnavailable = !await store.save(completed);
+      cacheUnavailable = !await store.save(unsaved);
+      if (!cacheUnavailable) unsaved = new Map();
     } catch {
       cacheUnavailable = true;
     }
   }
 
   async function collect(attempts) {
-    const completed = new Map();
     await Promise.all(attempts.map(async ({ id, attempt, key }) => {
       let entry;
       try {
         entry = jobMeasurements(await fetchJobs(id, attempt), id);
-        completed.set(key, entry);
+        if (store) unsaved.set(key, entry);
       } catch {
         entry = { retryAt: Date.now() + 30_000 };
       }
       cache.delete(key);
       cache.set(key, entry);
-      if (cache.size > 5000) cache.delete(cache.keys().next().value);
+      if (cache.size > 5000) {
+        const oldest = cache.keys().next().value;
+        cache.delete(oldest);
+        unsaved.delete(oldest);
+      }
     }));
-    await persist(completed);
+    await persist();
   }
 
   return async (fetched, { from, to }, batch) => {

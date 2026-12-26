@@ -138,6 +138,44 @@ test("an unavailable store keeps fetched measurements in memory", async () => {
   }
 });
 
+test("a recovered store receives every measurement kept during the outage", async () => {
+  const refusals = [async () => false, async () => { throw new Error("unavailable"); }];
+  for (const refuse of refusals) {
+    const saved = new Map();
+    const saves = [];
+    let offline = true;
+    const store = {
+      load: async () => new Map(saved),
+      save: async (entries) => {
+        saves.push([...entries.keys()].sort());
+        if (offline) return refuse();
+        for (const [key, entry] of entries) saved.set(key, entry);
+        return true;
+      },
+    };
+    const { calls, fetchJobs } = github();
+    const read = createJobTimingReader(fetchJobs, store);
+    const outage = await read(history(5), range, "one");
+    assert.equal(outage.coverage.fetched, 4);
+    assert.equal(outage.coverage.cacheUnavailable, true);
+
+    offline = false;
+    assert.deepEqual(await read(history(5), range), outage);
+    assert.equal(saves.length, 1);
+
+    const recovered = await read(history(5), range, "two");
+    assert.equal(recovered.coverage.fetched, 5);
+    assert.equal("cacheUnavailable" in recovered.coverage, false);
+    assert.deepEqual(saves.slice(1), [["1/1", "2/1", "3/1", "4/1", "5/1"]]);
+    assert.deepEqual(await createJobTimingReader(fetchJobs, store)(history(5), range), recovered);
+    assert.equal(calls.length, 5);
+
+    await read(history(6), range, "three");
+    assert.deepEqual(saves.slice(2), [["6/1"]]);
+    assert.equal(calls.length, 6);
+  }
+});
+
 test("overlapping ranges share one batch and a deferred token can be retried", async () => {
   const saved = new Map();
   let loads = 0;
