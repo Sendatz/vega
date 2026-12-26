@@ -182,6 +182,24 @@ test('an attributes file named in repository settings hands content writes to na
   }
 });
 
+test('an attributes file named in worktree settings hands content writes to native Git', async (t) => {
+  const { root, repo } = createRepo(t);
+  const config = join(repo, '.git', 'config');
+  put(join(root, 'rules'), rule);
+  put(join(repo, '.git', 'config.worktree'), `[core]\n\tattributesFile = ${JSON.stringify(join(root, 'rules'))}\n`);
+  writeFileSync(config, `${readFileSync(config, 'utf8')}[extensions]\n\tworktreeConfig = true\n`);
+  writeFileSync(join(repo, 'tracked.txt'), 'second\r\n');
+  const before = stored(repo);
+  for (const [name, write] of Object.entries(writes)) {
+    assert.equal(await withAmbientEnv(isolated, () => write(repo)), undefined, name);
+  }
+  assert.deepEqual(stored(repo), before);
+  const disabled = {
+    ...isolated, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.attributesFile', GIT_CONFIG_VALUE_0: '/dev/null',
+  };
+  assert.equal(withAmbientEnv(disabled, () => addAll(repo)), '', 'disabled attributes');
+});
+
 test('relative attribute folders start from the real worktree behind a directory link', (t) => {
   const { root, repo } = createRepo(t);
   const link = join(root, 'elsewhere', 'deep', 'link');

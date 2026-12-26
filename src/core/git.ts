@@ -1897,7 +1897,8 @@ function userAttributesMayApply(worktreeRoot: string, commonDir: string, env: No
   for (let i = 0; i < Number(env.GIT_CONFIG_COUNT ?? 0); i++) {
     if ((env[`GIT_CONFIG_KEY_${i}`] ?? '').toLowerCase() === 'core.attributesfile') return false;
   }
-  if (textMaySetAttributesFile(getSyncTurnCommonDirState(commonDir).rawConfig)) return true;
+  const localCfg = getSyncTurnCommonDirState(commonDir).rawConfig;
+  if (/worktreeConfig/i.test(localCfg) || textMaySetAttributesFile(localCfg)) return true;
   const systemDisabled = /^(?:1|true|yes|on)$/i.test(env.GIT_CONFIG_NOSYSTEM ?? '');
   const home = attributesHome(env, systemDisabled);
   const userDir = env.XDG_CONFIG_HOME || (home === undefined ? undefined : `${home}/.config`);
