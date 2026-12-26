@@ -10393,6 +10393,12 @@ function tryExecExtendedWave8GitSubcommandSync(
     if (!isRoot) return undefined;
     const safety = inspectWorktreeConfigSafetySync(dirs, env);
     if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return undefined;
+    try {
+      const localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8');
+      if (/\[include|excludesfile|worktreeConfig|\bworktree\s*=/i.test(localCfg)) return undefined;
+    } catch {
+      return undefined;
+    }
     if (statSync(join(canonicalCwd, '.gitignore'), { throwIfNoEntry: false }) !== undefined) return undefined;
     const repoFmt = detectRepoObjectFormatSync(dirs.commonDir);
     if (repoFmt === undefined) return undefined;
@@ -10423,6 +10429,7 @@ function tryExecExtendedWave8GitSubcommandSync(
       }
       return false;
     };
+    const removals: string[] = [];
     const removedLines: string[] = [];
     const walkClean = (dirPath: string, prefix: string, rootLevel: boolean): boolean => {
       for (const name of readdirSync(dirPath)) {
@@ -10437,11 +10444,11 @@ function tryExecExtendedWave8GitSubcommandSync(
             if (!walkClean(full, rel, false)) return false;
           } else {
             if (containsNestedGit(full)) return false;
-            rmSync(full, { recursive: true, force: true });
+            removals.push(full);
             removedLines.push(`Removing ${rel}/\n`);
           }
         } else if (!trackedFiles.has(rel)) {
-          unlinkSync(full);
+          removals.push(full);
           removedLines.push(`Removing ${rel}\n`);
         }
       }
@@ -10449,6 +10456,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     };
     try {
       if (!walkClean(canonicalCwd, '', true)) return undefined;
+      for (const path of removals) rmSync(path, { recursive: true, force: true });
       return quiet ? '' : removedLines.join('');
     } catch {
       return undefined;
