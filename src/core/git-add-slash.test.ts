@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -44,7 +44,10 @@ test('a trailing slash on anything but a directory declines the whole add before
   writeFileSync(join(repo, 'valid.txt'), 'changed after staging\n');
   writeFileSync(join(repo, 'new.txt'), 'new\n');
   symlinkSync(join(repo, 'tracked'), join(repo, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
-  symlinkSync(join(repo, 'valid.txt'), join(repo, 'file-link'), process.platform === 'win32' ? 'junction' : 'file');
+  if (process.platform === 'win32') linkSync(join(repo, 'valid.txt'), join(repo, 'file-link'));
+  else symlinkSync(join(repo, 'valid.txt'), join(repo, 'file-link'), 'file');
+  assert.equal(readFileSync(join(repo, 'link', 'one.txt'), 'utf8'), 'tracked/one.txt\n');
+  assert.equal(readFileSync(join(repo, 'file-link'), 'utf8'), 'changed after staging\n');
 
   refuse(repo, index, '--', 'valid.txt/');
   refuse(repo, index, '-f', '--', 'valid.txt//');
