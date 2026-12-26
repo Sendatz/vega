@@ -5,6 +5,7 @@ import { taskAskContext, validTaskAsk } from "./task-ask.mjs";
 import { createAI, routeForOperation, validReviewTranslation } from "./ai.mjs";
 import { statusSeries } from "./status.mjs";
 import { createPullRequestReader } from "./pr.mjs";
+import { createJobTimingStore } from "./job-timing-store.mjs";
 import { ciTimings, createJobTimingReader, createTimingReader } from "./timings.mjs";
 import { createRunRecovery } from "./timing-runs.mjs";
 import { parseRange } from "./time-range.mjs";
@@ -292,7 +293,7 @@ export async function collector(cwd, env = process.env) {
   const structuralFixesPath = join(repoRoot, "evidence", "structural-fixes.json");
   const readJobTimings = createJobTimingReader(async (id, attempt) => JSON.parse(await command("gh", [
     "api", `repos/${repo}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`,
-  ], 5000)));
+  ], 5000)), createJobTimingStore(repoRoot, repo));
   const readTimings = createTimingReader(root, checkout, workPath, join(repoRoot, "evidence", "test-timings.jsonl"));
   const dispatchPath = join(repoRoot, "evidence", "dispatch.json");
   const holdsPath = join(repoRoot, "evidence", "holds.json");

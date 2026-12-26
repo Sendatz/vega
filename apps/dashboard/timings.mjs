@@ -183,6 +183,8 @@ const jobMetrics = runners.flatMap((os) => Object.entries(jobFields).map(([suffi
 })));
 const positiveId = (value) => Number.isSafeInteger(value) && value > 0;
 const batchSize = 4;
+const automaticPaceMs = 4000;
+let lastAutomaticStart = -Infinity;
 const jobTime = (value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}T/.test(value) ? time(value) : NaN;
 
 function jobMeasurements(payload, runId) {
@@ -229,10 +231,51 @@ function jobMeasurements(payload, runId) {
   return { samples, partial };
 }
 
-export function createJobTimingReader(fetchJobs) {
+export function createJobTimingReader(fetchJobs, store) {
   const cache = new Map();
   const tokens = new Set();
+  let hydration;
   let inFlight;
+  let cacheUnavailable = false;
+  let unsaved = new Map();
+
+  async function hydrate() {
+    try {
+      for (const [key, entry] of await store?.load() ?? []) cache.set(key, entry);
+    } catch {
+      cacheUnavailable = true;
+    }
+  }
+
+  async function persist() {
+    if (unsaved.size === 0) return;
+    try {
+      cacheUnavailable = !await store.save(unsaved);
+      if (!cacheUnavailable) unsaved = new Map();
+    } catch {
+      cacheUnavailable = true;
+    }
+  }
+
+  async function collect(attempts) {
+    await Promise.all(attempts.map(async ({ id, attempt, key }) => {
+      let entry;
+      try {
+        entry = jobMeasurements(await fetchJobs(id, attempt), id);
+        if (store) unsaved.set(key, entry);
+      } catch {
+        entry = { retryAt: Date.now() + 30_000 };
+      }
+      cache.delete(key);
+      cache.set(key, entry);
+      if (cache.size > 5000) {
+        const oldest = cache.keys().next().value;
+        cache.delete(oldest);
+        unsaved.delete(oldest);
+      }
+    }));
+    await persist();
+  }
 
   return async (fetched, { from, to }, batch) => {
     const cohort = [...latestAttempts(fetched.runs).values()]
@@ -240,23 +283,20 @@ export function createJobTimingReader(fetchJobs) {
       .sort((a, b) => time(b.updatedAt) - time(a.updatedAt));
     const attempts = cohort.filter((run) => positiveId(run.databaseId) && positiveId(run.attempt))
       .map(({ databaseId: id, attempt, updatedAt }) => ({ id, attempt, at: time(updatedAt), key: id + "/" + attempt }));
+    const eligible = () => attempts.filter(({ key }) => !cache.has(key) || cache.get(key).retryAt <= Date.now());
+    await (hydration ??= hydrate());
+    let deferred = false;
     if (batch && !tokens.has(batch)) {
-      tokens.add(batch);
-      if (tokens.size > 512) tokens.delete(tokens.values().next().value);
-      if (!inFlight) {
-        const eligible = attempts.filter(({ key }) => !cache.has(key) || cache.get(key).retryAt <= Date.now());
-        eligible.sort((a, b) => Number(cache.has(a.key)) - Number(cache.has(b.key)));
-        inFlight = Promise.all(eligible.slice(0, batchSize).map(async ({ id, attempt, key }) => {
-          let entry;
-          try {
-            entry = jobMeasurements(await fetchJobs(id, attempt), id);
-          } catch {
-            entry = { retryAt: Date.now() + 30_000 };
-          }
-          cache.delete(key);
-          cache.set(key, entry);
-          if (cache.size > 5000) cache.delete(cache.keys().next().value);
-        })).finally(() => { inFlight = undefined; });
+      const work = eligible().sort((a, b) => Number(cache.has(a.key)) - Number(cache.has(b.key)));
+      const automatic = batch.startsWith("auto-") && work.length > 0;
+      const elapsed = Date.now() - lastAutomaticStart;
+      deferred = Boolean(inFlight) || (automatic && elapsed >= 0 && elapsed < automaticPaceMs);
+      if (!deferred) {
+        tokens.add(batch);
+        if (tokens.size > 512) tokens.delete(tokens.values().next().value);
+        if (automatic) lastAutomaticStart = Date.now();
+        if (work.length > 0)
+          inFlight = collect(work.slice(0, batchSize)).finally(() => { inFlight = undefined; });
       }
     }
     if (inFlight) await inFlight;
@@ -266,6 +306,8 @@ export function createJobTimingReader(fetchJobs) {
       source: !Array.isArray(fetched.runs) ? "unavailable" : fetched.truncatedFeeds?.runs ? "limited" : "available",
       missingByMetric: Object.fromEntries(jobMetrics.filter(({ key, os }) => key !== os).map(({ key }) => [key, 0])),
       preStartCancelled: perRunner(), batchSize,
+      ...(deferred && eligible().length > 0 ? { deferred: true } : {}),
+      ...(cacheUnavailable ? { cacheUnavailable: true } : {}),
     };
     const samples = [];
     for (const { key, at } of attempts) {
