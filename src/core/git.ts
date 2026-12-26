@@ -3618,13 +3618,7 @@ function writeLinkedCheckout({ commonDir, worktreePath, branchRef, createBranch,
       const st = claimPath(owned, join(worktreePath, file.relPath), file.mode, file.bytes);
       return encodeStattedIndexEntry(st, file.mode, file.oidBuf, file.pathBuf, 20);
     });
-    const header = Buffer.alloc(12);
-    header.write('DIRC', 0, 'latin1');
-    header.writeUInt32BE(2, 4);
-    header.writeUInt32BE(pendingFiles.length, 8);
-    const body = Buffer.concat([header, ...entryBuffers]);
-    const trailer = createHash('sha1').update(body).digest();
-    claimPath(owned, join(wtAdmin, 'index'), 0o100666, Buffer.concat([body, trailer]));
+    claimPath(owned, join(wtAdmin, 'index'), 0o100666, Buffer.concat(serializeIndexV2(entryBuffers, 'sha1')));
     if (!layout.every((entry) => holdsOwned(entry))) throw new Error(`Another writer changed ${worktreePath}`);
     return true;
   } catch {
@@ -4228,13 +4222,7 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
       writeLooseSha1ObjectSync(dirs.commonDir, payload, repoFmt);
     }
     writeLooseSha1ObjectSync(dirs.commonDir, commitPayload, repoFmt);
-    const header = Buffer.alloc(12);
-    header.write('DIRC', 0, 'latin1');
-    header.writeUInt32BE(2, 4);
-    header.writeUInt32BE(state.indexFiles.length, 8);
-    const indexBody = Buffer.concat([header, ...entryBuffers]);
-    const indexTrailer = createHash(repoFmt).update(indexBody).digest();
-    writeFileSync(indexPath, Buffer.concat([indexBody, indexTrailer]));
+    writeFileSync(indexPath, Buffer.concat(serializeIndexV2(entryBuffers, repoFmt)));
     mkdirSync(dirname(targetRefFile), { recursive: true });
     writeFileSync(targetRefFile, `${commitSha}\n`);
     invalidateMutableSyncTurnGitState();
@@ -4820,6 +4808,15 @@ function encodeStattedIndexEntry(
   return entry;
 }
 
+function serializeIndexV2(entries: readonly Buffer[], repoFmt: 'sha1' | 'sha256'): [body: Buffer, trailer: Buffer] {
+  const header = Buffer.alloc(12);
+  header.write('DIRC', 0, 'latin1');
+  header.writeUInt32BE(2, 4);
+  header.writeUInt32BE(entries.length, 8);
+  const body = Buffer.concat([header, ...entries]);
+  return [body, createHash(repoFmt).update(body).digest()];
+}
+
 function parseDircV2RawEntrySlices(source: Buffer): Map<string, Buffer> | undefined {
   if (source.length < 32 || source.subarray(0, 4).toString('latin1') !== 'DIRC') return undefined;
   if (source.readUInt32BE(4) !== 2) return undefined;
@@ -4914,13 +4911,7 @@ function stageRegularFiles(
     for (const payload of payloads) {
       writeLooseSha1ObjectSync(dirs.commonDir, payload);
     }
-    const header = Buffer.alloc(12);
-    header.write('DIRC', 0, 'latin1');
-    header.writeUInt32BE(2, 4);
-    header.writeUInt32BE(sorted.length, 8);
-    const body = Buffer.concat([header, ...sorted.map((s) => s.buf)]);
-    const trailer = createHash('sha1').update(body).digest();
-    writeFileSync(indexPath, Buffer.concat([body, trailer]));
+    writeFileSync(indexPath, Buffer.concat(serializeIndexV2(sorted.map((s) => s.buf), 'sha1')));
     return true;
   } catch {
     return false;
@@ -5721,13 +5712,7 @@ function tryStageAllSync(worktreeRoot: string, dirs: { readonly gitDir: string; 
     for (const payload of state.payloads) {
       writeLooseSha1ObjectSync(dirs.commonDir, payload);
     }
-    const header = Buffer.alloc(12);
-    header.write('DIRC', 0, 'latin1');
-    header.writeUInt32BE(2, 4);
-    header.writeUInt32BE(state.indexFiles.length, 8);
-    const indexBody = Buffer.concat([header, ...entryBuffers]);
-    const indexTrailer = createHash('sha1').update(indexBody).digest();
-    writeFileSync(indexPath, Buffer.concat([indexBody, indexTrailer]));
+    writeFileSync(indexPath, Buffer.concat(serializeIndexV2(entryBuffers, 'sha1')));
     return true;
   } catch {
     return false;
@@ -6176,13 +6161,7 @@ function tryFastCheckoutOrSwitchSync(
       const st = lstatSync(fullPath, { bigint: true });
       entryBuffers.push(encodeStattedIndexEntry(st, targetMode, file.oidBuf, file.pathBuf, 20));
     }
-    const header = Buffer.alloc(12);
-    header.write('DIRC', 0, 'latin1');
-    header.writeUInt32BE(2, 4);
-    header.writeUInt32BE(nextFiles.length, 8);
-    const body = Buffer.concat([header, ...entryBuffers]);
-    const trailer = createHash('sha1').update(body).digest();
-    writeFileSync(join(dirs.gitDir, 'index'), Buffer.concat([body, trailer]));
+    writeFileSync(join(dirs.gitDir, 'index'), Buffer.concat(serializeIndexV2(entryBuffers, 'sha1')));
     writeFileSync(join(dirs.gitDir, 'HEAD'), nextHeadContent);
     return '';
   } catch {
@@ -7436,13 +7415,7 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
           const st = lstatSync(fullPath, { bigint: true });
           entryBuffers.push(encodeStattedIndexEntry(st, targetMode, file.oidBuf, file.pathBuf, 20));
         }
-        const header = Buffer.alloc(12);
-        header.write('DIRC', 0, 'latin1');
-        header.writeUInt32BE(2, 4);
-        header.writeUInt32BE(nextFiles.length, 8);
-        const body = Buffer.concat([header, ...entryBuffers]);
-        const trailer = createHash('sha1').update(body).digest();
-        writeFileSync(join(dirs.gitDir, 'index'), Buffer.concat([body, trailer]));
+        writeFileSync(join(dirs.gitDir, 'index'), Buffer.concat(serializeIndexV2(entryBuffers, 'sha1')));
         mkdirSync(dirname(refUpdatePath), { recursive: true });
         writeFileSync(refUpdatePath, `${targetSha}\n`);
         return quiet ? '' : 'Fast-forward\n';
@@ -8208,14 +8181,9 @@ function writeGeneralDircV2Index(
     item.pathBuf.copy(buf, nameOffset);
     entryBuffers.push(buf);
   }
-  const header = Buffer.alloc(12);
-  header.write('DIRC', 0, 'latin1');
-  header.writeUInt32BE(2, 4);
-  header.writeUInt32BE(sorted.length, 8);
-  const body = Buffer.concat([header, ...entryBuffers]);
-  const trailer = createHash(repoFmt).update(body).digest();
+  const serialized = serializeIndexV2(entryBuffers, repoFmt);
   try {
-    writeFileSync(indexPath, Buffer.concat([body, trailer]));
+    writeFileSync(indexPath, Buffer.concat(serialized));
     return true;
   } catch {
     return false;
