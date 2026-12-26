@@ -2290,7 +2290,8 @@ test("CI job batches are sent once across view changes and stay stopped after a 
     assert.equal(response.status(), status);
     await page.locator("button:enabled", { hasText: "残りを取得" }).waitFor();
   };
-  const show = (name) => read(() => page.getByRole("radiogroup", { name: "所要時間の表示形式" }).getByRole("radio", { name }).click());
+  const mode = (options) => page.getByRole("radiogroup", { name: "所要時間の表示形式" }).getByRole("radio", options);
+  const show = (name) => read(() => mode({ name }).click());
   const refresh = (status) => read(() => page.getByRole("button", { name: "今すぐ更新" }).click(), status);
   const batchUrl = /\/api\/v2\/timings\?.*batch=/;
   await page.route(batchUrl, () => {}, { times: 1 });
@@ -2300,7 +2301,9 @@ test("CI job batches are sent once across view changes and stay stopped after a 
   assert.equal(sent.length, 0);
   await advance(5000);
   await fetched(4);
-  for (const name of ["ヒートマップ", "推移", "散布図"]) await show(name);
+  await mode({ name: "ヒートマップ" }).click();
+  await mode({ name: "ヒートマップ", checked: true }).waitFor();
+  for (const name of ["推移", "散布図"]) await show(name);
   await refresh();
   assert.equal(sent.length, 1);
   await advance(5000);
