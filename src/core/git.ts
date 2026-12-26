@@ -1898,15 +1898,23 @@ export function isUnsafeWindowsEntry(name: string, mode = ''): boolean {
   return process.platform === 'win32' && (mode === '120000' || isUnsafeWindowsFilename(name));
 }
 
-function isSpelledDifferentlyOnDisk(worktreeRoot: string, relPath: string): boolean {
+function needsNativePathLookup(worktreeRoot: string, relPath: string, unsupportedParentFiles: readonly string[] = []): boolean {
   let parent = worktreeRoot;
   try {
-    for (const part of relPath.split('/')) {
+    const parts = relPath.split('/');
+    for (const [depth, part] of parts.entries()) {
       const full = join(parent, part);
-      if (
-        nonAscii.test(part) && lstatSync(full, { throwIfNoEntry: false }) !== undefined
-        && !readdirSync(parent).includes(part)
-      ) return true;
+      const isParent = depth < parts.length - 1;
+      const checkSpelling = nonAscii.test(part);
+      if (isParent || checkSpelling) {
+        const st = lstatSync(full, { throwIfNoEntry: false });
+        if (st === undefined) return false;
+        if (checkSpelling && !readdirSync(parent).includes(part)) return true;
+        if (isParent && (
+          !st.isDirectory() || lstatSync(join(full, '.git'), { throwIfNoEntry: false }) !== undefined
+          || unsupportedParentFiles.some((name) => statSync(join(full, name), { throwIfNoEntry: false }) !== undefined)
+        )) return true;
+      }
       parent = full;
     }
     return false;
@@ -4876,18 +4884,7 @@ function stageRegularFiles(
 ): boolean {
   const payloads: Buffer[] = [];
   for (const relPath of relPaths) {
-    if (isSpelledDifferentlyOnDisk(worktreeRoot, relPath)) return false;
-    const parts = relPath.split('/');
-    let parentCur = worktreeRoot;
-    for (let i = 0; i < parts.length - 1; i++) {
-      const part = parts[i];
-      if (!part) return false;
-      parentCur = join(parentCur, part);
-      const pst = lstatSync(parentCur, { throwIfNoEntry: false });
-      if (pst === undefined || !pst.isDirectory() || pst.isSymbolicLink()) return false;
-      if (statSync(join(parentCur, '.gitignore'), { throwIfNoEntry: false }) !== undefined) return false;
-      if (statSync(join(parentCur, '.gitattributes'), { throwIfNoEntry: false }) !== undefined) return false;
-    }
+    if (needsNativePathLookup(worktreeRoot, relPath, ['.gitignore', '.gitattributes'])) return false;
     const fullPath = join(worktreeRoot, relPath);
     const st = lstatSync(fullPath, { bigint: true, throwIfNoEntry: false });
     if (st === undefined || !st.isFile() || st.isSymbolicLink() || st.size > 1_100_000n) return false;
@@ -9541,7 +9538,7 @@ function tryExtendedAddSync(
     if (cleaned !== '.' && (cleaned.startsWith('/') || cleaned.split('/').some((s) => s === '' || s === '.' || s === '..' || s === '.git'))) {
       return undefined;
     }
-    if (isSpelledDifferentlyOnDisk(worktreeRoot, cleaned)) return undefined;
+    if (needsNativePathLookup(worktreeRoot, cleaned)) return undefined;
     if (hasAttributesAbove(worktreeRoot, cleaned) || needsWindowsAttributes(dirs, worktreeRoot, [], existing.map((e) => e.path))) return undefined;
     stageTarget(cleaned);
     if (aborted) return undefined;
