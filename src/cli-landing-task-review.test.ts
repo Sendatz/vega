@@ -37,7 +37,8 @@ test('the repeated task check keeps its mode, a safe trunk and a home reminder',
   assert.ok(kept?.endsWith('then run svega task check-merge task-1 --merge-commit --trunk release'));
 
   const pinned = taskReviewBudgetNext(request([], 'a$(id)', HOME), taskOnly);
-  assert.ok(pinned?.endsWith(`then run svega task check-merge task-1 --trunk ${TRUNK}`
+  assert.ok(pinned !== undefined);
+  assert.ok(pinned.endsWith(`then run svega task check-merge task-1 --trunk ${TRUNK}`
     + ', adding --home with this run\'s absolute home directory to every svega command'));
   assert.equal(pinned.includes(HOME), false);
   assert.doesNotMatch(pinned, /\$\(/u);
@@ -50,7 +51,8 @@ test('the stored task ID must match exactly and an unsafe ID never reaches a com
 
   const id = 'a;$(id)';
   const unsafe = taskReviewBudgetNext(request(), { ...taskOnly, taskId: id, displayId: id, reviewRef: `work:${id}` });
-  assert.ok(unsafe?.endsWith('then repeat this task merge check'));
+  assert.ok(unsafe !== undefined);
+  assert.ok(unsafe.endsWith('then repeat this task merge check'));
   assert.equal(unsafe.includes(id), false);
 });
 
