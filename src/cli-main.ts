@@ -59,7 +59,7 @@ import { runCliLanding, type CliLandingInput } from './cli-landing-admission.js'
 import { assessLandingBudget, type LandingBudget } from './cli-landing-budget.js';
 import {
   isCommandSafeRef, landingBudgetRecovery, landingCheckCommand, landingMergeCommand, landingRecovery, landingResultForDisplay,
-  stackedPreviewAdvice, unresolvedCheckCommand,
+  stackedPreviewAdvice, taskReviewBudgetNext, unresolvedCheckCommand,
 } from './cli-landing-guidance.js';
 import { candidateVerdict, findVerdict } from './core/candidate-verdict.js';
 import { rejectedLinkedWorkChangeReason } from './core/review-history.js';
@@ -5856,7 +5856,7 @@ async function assessWorkLanding(
     protectedPaths: wtResolved.policy.protectedPaths,
   });
   const excepted = item.gate.exception !== undefined || previous?.exception !== undefined;
-  return { patch, impact, trunk, budget, riskVerdict: excepted ? manualExceptionRisk(riskVerdict) : riskVerdict };
+  return { patch, impact, trunk, budget, excepted, riskVerdict: excepted ? manualExceptionRisk(riskVerdict) : riskVerdict };
 }
 
 function manualExceptionRisk(riskVerdict: LandingRiskVerdict): LandingRiskVerdict {
@@ -5967,7 +5967,7 @@ async function workLand(
     return 1;
   }
 
-  const { patch, impact: assessed, riskVerdict, trunk, budget } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode,
+  const { patch, impact: assessed, riskVerdict, trunk, budget, excepted } = await assessWorkLanding(args, state, item, worktreeRoot, sharedLedger, mode,
     unattended ? { items: reconciledStore.items, prNumber } : undefined);
   const { impact, result, attemptHold } = await runLanding(args, { ...state, root: worktreeRoot }, {
     prNumber, mode, impact: assessed, action: doMerge ? 'merge' : 'check', riskVerdict,
@@ -5979,6 +5979,10 @@ async function workLand(
   const recovery = baseMismatch !== undefined ? undefined : landingBudgetRecovery(args, {
     budget, result, mode, prNumber, reviewRef: item.verdict.prRef, target: ['task', 'check-merge', displayId],
     cwd: worktreeRoot, patch, trunkSha: trunk,
+  });
+  const taskReviewNext = doMerge ? undefined : taskReviewBudgetNext(args, {
+    budget, mode, otherBlocker: excepted || baseMismatch !== undefined || attemptHold !== undefined,
+    prNumber, taskId: storedId, displayId, reviewRef: item.verdict.prRef, patch, trunkSha: trunk,
   });
   const baseMismatchText = baseMismatch === undefined ? ''
     : `\nPinned review base mismatch:\n- Checked base: ${baseMismatch.checkedBaseSha}\n- Landing base: ${baseMismatch.landingBaseSha}\n- Recovery: ${baseMismatch.recovery}`;
@@ -6008,6 +6012,8 @@ async function workLand(
       ? baseMismatch.recovery
       : recovery !== undefined
       ? recovery.next
+      : taskReviewNext !== undefined
+      ? taskReviewNext
       : unattended && impact.action !== 'merge'
       ? landingRecovery(args, { prNumber, target: checkTarget, trunkSha: trunk, mode, risk: riskVerdict })
       : mode === 'stack' && impact.action === 'merge'

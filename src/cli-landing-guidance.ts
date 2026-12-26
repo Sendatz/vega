@@ -28,6 +28,18 @@ interface BudgetRecoveryInput {
   readonly trunkSha: string;
 }
 
+interface TaskReviewBudgetInput {
+  readonly budget: LandingBudget | undefined;
+  readonly mode: 'full' | 'stack';
+  readonly otherBlocker: boolean;
+  readonly prNumber: number;
+  readonly taskId: string;
+  readonly displayId: string;
+  readonly reviewRef: string;
+  readonly patch: { readonly baseSha: string; readonly headSha: string };
+  readonly trunkSha: string;
+}
+
 export interface BudgetRecovery {
   readonly budgetRecovery: { readonly cwd: string; readonly verify: readonly string[]; readonly check: readonly string[] };
   readonly next: string;
@@ -98,6 +110,26 @@ export function landingBudgetRecovery(request: LandingRequest, {
     budgetRecovery: { cwd, verify: [...verify, ...home], check: [...check, ...home] },
     next: `From the reviewed worktree, run svega ${verify.join(' ')}, then run svega ${check.join(' ')}${homeAdvice}`,
   };
+}
+
+export function taskReviewBudgetNext(request: LandingRequest, {
+  budget, mode, otherBlocker, prNumber, taskId, displayId, reviewRef, patch, trunkSha,
+}: TaskReviewBudgetInput): string | undefined {
+  if (budget?.kind !== 'blocked' || !budget.receiptOnly || otherBlocker) return undefined;
+  if (mode !== 'full' || unattendedModes.some((name) => request.flag(name))) return undefined;
+  if (!Number.isSafeInteger(prNumber) || prNumber <= 0 || reviewRef !== `work:${taskId}`) return undefined;
+  const fullSha = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+  if (!fullSha.test(patch.baseSha) || !fullSha.test(patch.headSha)) return undefined;
+  const repeat = isCommandSafeRef(displayId)
+    ? `run ${landingCheckCommand(request, `task check-merge ${displayId}`, trunkSha)}` : 'repeat this task merge check';
+  const homeAdvice = request.homeOverride === undefined ? ''
+    : ', adding --home with this run\'s absolute home directory to every svega command';
+  return `From the reviewed checkout, run svega pr check-review --pr ${prNumber} --base ${patch.baseSha} --head ${patch.headSha}, `
+    + 'and confirm that the PR review covers this exact change with the same owner and the same verifier as the task review '
+    + '(svega pr list-reviews --json shows both). '
+    + `If PR #${prNumber} has no review, ask that same verifier to record the verified result for the PR. `
+    + 'If anything differs, resolve the difference before continuing. '
+    + `Next, obtain a current test-budget check for PR #${prNumber}, then ${repeat}${homeAdvice}`;
 }
 
 export function landingResultForDisplay(
