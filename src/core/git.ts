@@ -1818,7 +1818,7 @@ function inspectGlobalConfigChainSync(
   homeDir: string,
   depth = 0,
 ): { readonly safeNoExcludes: boolean; readonly hasExcludesFile: boolean } {
-  if (depth > 3) return { safeNoExcludes: false, hasExcludesFile: true };
+  if (depth > 3 || !isAbsolute(filePath)) return { safeNoExcludes: false, hasExcludesFile: true };
   const st = statSync(filePath, { throwIfNoEntry: false });
   if (st === undefined) return { safeNoExcludes: true, hasExcludesFile: false };
   if (!st.isFile()) return { safeNoExcludes: false, hasExcludesFile: true };
@@ -1847,6 +1847,7 @@ function inspectGlobalConfigChainSync(
       inInclude = /^include(?:If\b|$)/i.test(sec[1].trim());
       continue;
     }
+    if (/^\[(?:.*\[)?(?:core|include)/i.test(trimmed)) return { safeNoExcludes: false, hasExcludesFile: true };
     if (inInclude && /^path\s*=/i.test(trimmed)) {
       const m = /^path\s*=\s*(.+)$/i.exec(trimmed);
       let rawTarget = m?.[1]?.trim() ?? '';
@@ -5648,7 +5649,7 @@ function inspectUserIgnoreSync(env: NodeJS.ProcessEnv): 'absent' | 'present' | '
   }
   const globalPaths = env.GIT_CONFIG_GLOBAL !== undefined
     ? (env.GIT_CONFIG_GLOBAL === '/dev/null' || env.GIT_CONFIG_GLOBAL === '' ? [] : [env.GIT_CONFIG_GLOBAL])
-    : [join(home, '.gitconfig'), join(userConfigDir, 'git', 'config')];
+    : [`${home}/.gitconfig`, join(userConfigDir, 'git', 'config')];
   for (const gp of globalPaths) {
     const g = inspectGlobalConfigChainSync(gp, home);
     if (!g.safeNoExcludes) return 'unsafe';
@@ -5656,6 +5657,7 @@ function inspectUserIgnoreSync(env: NodeJS.ProcessEnv): 'absent' | 'present' | '
   }
   if (hasExcludesFile) return 'present';
   const hasUserConfigDir = env.GIT_CONFIG_GLOBAL !== '/dev/null' || Boolean(env.XDG_CONFIG_HOME) || env.HOME !== undefined;
+  if (hasUserConfigDir && !isAbsolute(userConfigDir)) return 'unsafe';
   return hasUserConfigDir && existsSync(join(userConfigDir, 'git', 'ignore')) ? 'present' : 'absent';
 }
 

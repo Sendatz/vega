@@ -163,3 +163,53 @@ test('user ignore files leave status and whole-tree commits to native Git withou
   assert.match(commit(absent, false) ?? '', /^[0-9a-f]{40}$/);
   assert.equal(git(repo, present, ...statusV1), '');
 });
+
+test('relative settings and one-line sections leave listing and commits to native Git without writes', async (t) => {
+  const { repo, clean, configured } = makeFixture(t);
+  const relativeHome = '.git/user';
+  const relativeConfig = `${relativeHome}/.gitconfig`;
+  write(repo, relativeConfig, '[core]\n\texcludesFile = ~/rules\n');
+  write(repo, `${relativeHome}/.config/git/ignore`, '**/ignored.txt\n');
+  write(repo, `${relativeHome}/git/ignore`, '**/ignored.txt\n');
+  const config = (name: string, text: string): NodeJS.ProcessEnv => {
+    write(configured, name, text);
+    return { ...enabled, HOME: clean, GIT_CONFIG_GLOBAL: join(configured, name) };
+  };
+  const commit = (env: NodeJS.ProcessEnv) =>
+    withAmbientEnv(env, () => tryCommitAllLooseSync(repo, { message: 'change' }));
+
+  const before = snapshot(repo);
+  const deferred: ReadonlyArray<readonly [string, NodeJS.ProcessEnv]> = [
+    ['relative XDG', { ...disabled, HOME: clean, XDG_CONFIG_HOME: relativeHome }],
+    ['relative HOME ignore file', { ...disabled, HOME: relativeHome }],
+    ['relative HOME config', { ...enabled, HOME: relativeHome, XDG_CONFIG_HOME: clean }],
+    ['relative HOME include', {
+      ...config('include', '[include]\n\tpath = ~/.gitconfig\n'), HOME: relativeHome, XDG_CONFIG_HOME: clean,
+    }],
+    ['relative global config', { ...enabled, HOME: clean, GIT_CONFIG_GLOBAL: relativeConfig }],
+    ['relative system config', {
+      ...disabled, HOME: clean, GIT_CONFIG_NOSYSTEM: '0', GIT_CONFIG_SYSTEM: relativeConfig,
+    }],
+    ['one-line core', config('core', '[core] excludesFile = ~/rules\n')],
+    ['one-line core after another header', config('headers', '[user] [core]excludesFile=~/rules\n')],
+    ['one-line include', config('one-line-include', '[include] path = core\n')],
+  ];
+  for (const [label, env] of deferred) {
+    assert.equal(await list(repo, env, 'untracked'), undefined, label);
+    assert.equal(commit(env), undefined, label);
+  }
+  assert.deepEqual(snapshot(repo), before);
+
+  const inProcess: ReadonlyArray<readonly [string, NodeJS.ProcessEnv]> = [
+    ['unused relative HOME', { ...disabled, HOME: relativeHome, XDG_CONFIG_HOME: clean }],
+    ['disabled relative system config', { ...disabled, HOME: clean, GIT_CONFIG_SYSTEM: relativeConfig }],
+    ['empty config paths', {
+      ...enabled, HOME: clean, GIT_CONFIG_NOSYSTEM: '0', GIT_CONFIG_SYSTEM: '', GIT_CONFIG_GLOBAL: '',
+    }],
+    ['unrelated one-line section', config('user', '[user] name = test\n')],
+  ];
+  for (const [label, env] of inProcess) {
+    assert.deepEqual(await list(repo, env, 'untracked'), [ignored, visible], label);
+  }
+  assert.match(commit({ ...disabled, HOME: relativeHome, XDG_CONFIG_HOME: clean }) ?? '', /^[0-9a-f]{40}$/);
+});
