@@ -168,8 +168,8 @@ function watchVisibility(notify) {
   document.addEventListener("visibilitychange", notify);
   return () => document.removeEventListener("visibilitychange", notify);
 }
-const batchFailed = ({ pending, fetched, failed, deferred }, baseline) =>
-  !deferred && (failed > baseline.failed || (pending > 0 && fetched <= baseline.fetched));
+const batchFailed = ({ pending, fetched, failed, deferred }, baseline, answered) =>
+  !deferred && (failed > baseline.failed || (answered && pending > 0 && fetched <= baseline.fetched));
 
 export function ExecutionTiming({ query, repo, overviewHref }) {
   const [view, setView] = useChartPref("executionTimingView", "trend", (value) => views.some(([id]) => id === value));
@@ -180,37 +180,34 @@ export function ExecutionTiming({ query, repo, overviewHref }) {
   const distribution = !overviewHref && view !== "trend";
   const params = new URLSearchParams(query);
   const rangeKey = JSON.stringify(["from", "to", "minutes"].map((key) => params.get(key)));
-  const initialBatch = useMemo(() => jobs ? jobBatchId() : null, [jobs, rangeKey]);
+  const initial = useMemo(() => jobs ? { batch: pageVisible() ? jobBatchId() : null } : null, [jobs, rangeKey]);
   const [storedCollection, setCollection] = useState(null);
-  const collection = storedCollection?.initialBatch === initialBatch ? storedCollection : {
-    initialBatch, batch: initialBatch, baseline: { fetched: 0, failed: 0 }, paused: false, stopped: false,
+  const collection = storedCollection?.initial === initial ? storedCollection : {
+    initial, batch: initial?.batch, baseline: { fetched: 0, failed: 0 }, paused: false, stopped: false,
   };
   const visible = useSyncExternalStore(watchVisibility, pageVisible);
   const dueAt = useRef(null);
-  const token = jobs && visible && !collection.paused && !collection.stopped ? collection.batch : null;
   const timing = useApi("/api/v2/timings", distribution || jobs ? {
     ...Object.fromEntries(params),
     ...(distribution ? { distribution: "1" } : {}),
     ...(jobs ? { jobs: "os" } : {}),
-  } : query, { requestParams: jobs ? token ? { batch: token } : {} : undefined });
+  } : query, { requestParams: jobs ? collection.batch ? { batch: collection.batch } : {} : undefined });
   const coverage = jobs ? timing.current?.coverage : null;
   const collect = (prefix) => setCollection({
-    initialBatch, batch: prefix + jobBatchId(), paused: false, stopped: false,
+    initial, batch: prefix + jobBatchId(), paused: false, stopped: false,
     baseline: { fetched: coverage?.fetched ?? 0, failed: coverage?.failed ?? 0 },
   });
   const collectNow = () => collect("");
   useEffect(() => {
-    if (!jobs || timing.loading || !collection.baseline) return;
+    if (!jobs || timing.loading) return;
     const failed = timing.status !== "ready" || !coverage;
-    const deferred = !failed && Boolean(token && coverage.deferred);
+    const { batch, baseline, stopped } = collection;
+    if (!baseline && (!failed || stopped)) return;
     setCollection({
-      ...collection, baseline: null, deferred, batch: failed || deferred ? null : token,
-      stopped: failed || Boolean(token && batchFailed(coverage, collection.baseline)),
+      ...collection, baseline: null, deferred: !failed && timing.answered && Boolean(coverage.deferred),
+      stopped: failed || Boolean(batch && batchFailed(coverage, baseline, timing.answered)),
     });
-  }, [collection, coverage, jobs, token, timing.loading, timing.status]);
-  useEffect(() => {
-    if (!token && collection.batch && !collection.baseline) setCollection({ ...collection, batch: null });
-  }, [collection, token]);
+  }, [collection, coverage, jobs, timing.answered, timing.loading, timing.status]);
   const automatic = visible && !collection.baseline && !collection.paused && !collection.stopped && coverage?.pending > 0;
   useEffect(() => {
     if (!automatic) {

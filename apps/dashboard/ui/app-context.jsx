@@ -186,11 +186,12 @@ export function useApi(path, params, { enabled = true, post = false, requestPara
   const query = search.toString();
   const key = (post ? "POST " : "") + path + "?" + query;
   const [state, setState] = useState(() => cache.get(key) ?? { key: null, data: null });
-  const extra = requestParams ? "&" + new URLSearchParams(requestParams) : "";
-  const requestKey = key + extra;
+  const extra = new URLSearchParams(requestParams).toString();
+  const requestKey = key + "&" + extra;
+  const consumed = useRef("");
   const lastForcedTick = useRef(null);
   const [request, setRequest] = useState({ key: requestKey, status: "loading" });
-  const setStatus = (status) => setRequest({ key: requestKey, status });
+  const setStatus = (status, answered = false) => setRequest({ key: requestKey, status, answered });
   const status = request.key === requestKey ? request.status : "loading";
   useEffect(() => {
     if (!enabled) {
@@ -201,10 +202,12 @@ export function useApi(path, params, { enabled = true, post = false, requestPara
     const force = clock.manual === clock.tick && clock.tick > 0 &&
       (!requestParams || lastForcedTick.current !== clock.tick);
     if (force) lastForcedTick.current = clock.tick;
+    const sending = extra !== "" && consumed.current !== extra;
+    consumed.current = extra;
     const url =
       path +
       "?" +
-      query + extra +
+      query + (sending ? "&" + extra : "") +
       (path.startsWith("/api/") && !query.includes("refresh=") ? "&refresh=" + refreshSeconds(interval) : "") +
       (force ? "&force=1" : "");
     setStatus(state.key === key ? "refreshing" : "loading");
@@ -224,7 +227,7 @@ export function useApi(path, params, { enabled = true, post = false, requestPara
         cache.set(key, next);
         if (cache.size > 200) cache.delete(cache.keys().next().value);
         setState(next);
-        setStatus("ready");
+        setStatus("ready", sending);
       })
       .catch((error) => {
         if (!controller.signal.aborted) setStatus(error.message === "404" ? "missing" : "error");
@@ -237,6 +240,7 @@ export function useApi(path, params, { enabled = true, post = false, requestPara
     current: enabled && state.key === key ? state.data : null,
     status,
     loading: status === "loading" || status === "refreshing",
+    answered: request.key === requestKey && request.answered === true,
   };
 }
 

@@ -2281,6 +2281,47 @@ test("CI job collection stops on failure until retried but backs off when deferr
   }
 });
 
+test("CI job batches are sent once across view changes and stay stopped after a refresh error", async (t) => {
+  const f = await startDashboard(t);
+  const { page, state, sent, scope, load, fetched, advance } =
+    await openCollection(f, [{ fetched: 4 }, { fetched: 8 }, { fetched: 12 }], 20);
+  const read = async (act, status = 200) => {
+    const [response] = await Promise.all([page.waitForResponse(/\/api\/v2\/timings\?/), act()]);
+    assert.equal(response.status(), status);
+    await page.locator("button:enabled", { hasText: "残りを取得" }).waitFor();
+  };
+  const show = (name) => read(() => page.getByRole("radiogroup", { name: "所要時間の表示形式" }).getByRole("radio", { name }).click());
+  const refresh = (status) => read(() => page.getByRole("button", { name: "今すぐ更新" }).click(), status);
+  const batchUrl = /\/api\/v2\/timings\?.*batch=/;
+  await page.route(batchUrl, () => {}, { times: 1 });
+  await Promise.all([page.waitForRequest(batchUrl), scope.selectOption("os")]);
+  await show("散布図");
+  await fetched(0);
+  assert.equal(sent.length, 0);
+  await advance(5000);
+  await fetched(4);
+  for (const name of ["ヒートマップ", "推移", "散布図"]) await show(name);
+  await refresh();
+  assert.equal(sent.length, 1);
+  await advance(5000);
+  await fetched(8);
+  await refresh();
+  assert.equal(sent.length, 2);
+  const { steps } = state;
+  state.steps = [null];
+  await refresh(500);
+  await page.getByText(/最新の取得に失敗したため、自動取得を停止しました/).waitFor();
+  state.steps = steps;
+  await refresh();
+  await page.getByText("自動取得を停止しました。ボタンから再試行できます。").waitFor();
+  await advance(50_000);
+  assert.equal(sent.length, 2);
+  await load.click();
+  await fetched(12);
+  assert.equal(sent.length, 3);
+  assert.equal(new Set(sent).size, 3);
+});
+
 test("CI job collection never replays a deferred token while paused or hidden", async (t) => {
   const f = await startDashboard(t);
   const passiveRead = async (page, act) => {
