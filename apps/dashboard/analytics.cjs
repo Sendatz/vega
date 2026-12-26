@@ -1788,7 +1788,7 @@ for (const [engine, width] of [["chromium", 1440], ["webkit", 320], ["webkit", 3
       const os = params.get("jobs") === "os";
       if (os) {
         osRequests++;
-        batches.add(params.get("batch"));
+        if (params.has("batch")) batches.add(params.get("batch"));
       }
       const batchNumber = batches.size;
       if (os && batchNumber === 2) await secondBatch;
@@ -2115,7 +2115,7 @@ for (const [engine, width] of [["chromium", 1440], ["webkit", 320], ["webkit", 3
   });
 }
 
-async function openCollection(f, steps, total = 10) {
+async function openCollection(f, steps, total = 10, refresh = 0) {
   const { buildTimings } = await import("./timings.mjs");
   const to = Math.floor(f.now / 3600000) * 3600000;
   const from = to - 18 * 3600000;
@@ -2130,11 +2130,15 @@ async function openCollection(f, steps, total = 10) {
   });
   const state = { steps, total };
   const tokens = new Set();
+  const sent = [];
   await page.route("**/api/v2/timings?*", (route) => {
     const params = new URL(route.request().url()).searchParams;
     const jobs = params.get("jobs") === "os";
-    if (jobs) tokens.add(params.get("batch"));
-    const step = jobs ? state.steps[Math.min(tokens.size, state.steps.length) - 1] : undefined;
+    if (jobs && params.has("batch")) {
+      sent.push(params.get("batch"));
+      tokens.add(params.get("batch"));
+    }
+    const step = !jobs ? undefined : tokens.size ? state.steps[Math.min(tokens.size, state.steps.length) - 1] : { fetched: 0 };
     if (step === null) return route.fulfill({ status: 500 });
     const coverage = jobs ? { total: state.total, failed: 0, partial: 0, source: "available", batchSize: 4,
       missing: { macos: 0, ubuntu: 0 }, preStartCancelled: { macos: 0, ubuntu: 0 }, ...step } : undefined;
@@ -2142,12 +2146,12 @@ async function openCollection(f, steps, total = 10) {
     return route.fulfill({ json: buildTimings({ samples: [], warnings: [], from, to, step: params.get("step"), coverage,
       canLoad: coverage?.pending > 0 || coverage?.failed > 0, includeDistribution: params.get("distribution") === "1" }) });
   });
-  await page.goto(f.base + `?refresh=0#/analytics?section=timing&from=${from}&to=${to}&step=1h`);
+  await page.goto(f.base + `?refresh=${refresh}#/analytics?section=timing&from=${from}&to=${to}&step=1h`);
   const scope = page.getByRole("combobox", { name: "実行時間の集計対象" });
   await scope.waitFor();
   const settle = () => page.evaluate(() => fetch("/api/v2/meta").then(({ status }) => status));
   return {
-    page, state, tokens, scope,
+    page, state, tokens, sent, scope,
     load: page.getByRole("button", { name: "残りを取得" }),
     pause: page.getByRole("button", { name: "取得を一時停止" }),
     fetched: (count) => page.getByText(`${count} / ${state.total} 件取得`).waitFor(),
@@ -2248,6 +2252,51 @@ test("CI job collection stops on failure until retried but backs off when deferr
     assert.equal(tokens.size, 3);
     await page.close();
   }
+});
+
+test("CI job collection never replays a deferred token while paused or hidden", async (t) => {
+  const f = await startDashboard(t);
+  const passiveRead = async (page, act) => {
+    const [request] = await Promise.all([page.waitForRequest(/\/api\/v2\/timings\?/), act()]);
+    assert.equal(new URL(request.url()).searchParams.has("batch"), false);
+  };
+  for (const trigger of ["pause", "hidden"]) {
+    const { page, tokens, sent, scope, load, pause, fetched, advance, setHidden } =
+      await openCollection(f, [{ fetched: 4, deferred: true }, { fetched: 8 }], 12, 15);
+    await scope.selectOption("os");
+    await fetched(4);
+    await page.getByText(/ほかの取得を待っています/).waitFor();
+    assert.equal(sent.length, 1);
+    if (trigger === "pause") {
+      await pause.click();
+      await passiveRead(page, () => page.getByRole("radiogroup", { name: "所要時間の表示形式" }).getByRole("radio", { name: "散布図" }).click());
+      await fetched(4);
+      await advance(20_000);
+      assert.equal(sent.length, 1);
+      await load.click();
+    } else {
+      await setHidden(true);
+      await passiveRead(page, () => advance(15_000));
+      assert.equal(sent.length, 1);
+      await setHidden(false);
+      await advance(4999);
+      assert.equal(sent.length, 1);
+      await advance(1);
+    }
+    await fetched(8);
+    assert.equal(tokens.size, 2);
+    await page.close();
+  }
+  const { page, sent, scope, fetched, advance, setHidden } = await openCollection(f, [{ fetched: 4 }], 12);
+  await setHidden(true);
+  await passiveRead(page, () => scope.selectOption("os"));
+  await fetched(0);
+  await advance(50_000);
+  assert.equal(sent.length, 0);
+  await setHidden(false);
+  await advance(5000);
+  await fetched(4);
+  assert.equal(sent.length, 1);
 });
 
 for (const [engine, width] of [["chromium", 1440], ["webkit", 320]]) {

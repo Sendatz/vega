@@ -30,7 +30,7 @@ function shownOs(data) {
   return declared || measured || data?.coverage?.preStartCancelled?.windows > 0 ? allOs : pairedOs;
 }
 
-function collectionNote({ pending, deferred }, { paused, stopped }, loading, requestFailed) {
+function collectionNote({ pending }, { paused, stopped, deferred }, loading, requestFailed) {
   if (requestFailed) return "最新の取得に失敗したため、自動取得を停止しました。前回の結果を表示しています。";
   if (stopped) return "自動取得を停止しました。ボタンから再試行できます。";
   if (!pending) return null;
@@ -187,11 +187,12 @@ export function ExecutionTiming({ query, repo, overviewHref }) {
   };
   const visible = useSyncExternalStore(watchVisibility, pageVisible);
   const dueAt = useRef(null);
+  const token = jobs && (!collection.baseline || (visible && !collection.paused)) ? collection.batch : null;
   const timing = useApi("/api/v2/timings", distribution || jobs ? {
     ...Object.fromEntries(params),
     ...(distribution ? { distribution: "1" } : {}),
     ...(jobs ? { jobs: "os" } : {}),
-  } : query, { requestParams: jobs ? { batch: collection.batch } : undefined });
+  } : query, { requestParams: jobs ? token ? { batch: token } : {} : undefined });
   const coverage = jobs ? timing.current?.coverage : null;
   const collect = (prefix) => setCollection({
     initialBatch, batch: prefix + jobBatchId(), paused: false, stopped: false,
@@ -200,16 +201,20 @@ export function ExecutionTiming({ query, repo, overviewHref }) {
   const collectNow = () => collect("");
   useEffect(() => {
     if (!jobs || timing.loading || !collection.baseline) return;
-    const stopped = timing.status !== "ready" || !coverage || batchFailed(coverage, collection.baseline);
-    setCollection({ ...collection, baseline: null, stopped });
-  }, [collection, coverage, jobs, timing.loading, timing.status]);
+    const failed = timing.status !== "ready" || !coverage;
+    const deferred = !failed && Boolean(token && coverage.deferred);
+    setCollection({
+      ...collection, baseline: null, deferred, batch: failed || deferred ? null : token,
+      stopped: failed || Boolean(token && batchFailed(coverage, collection.baseline)),
+    });
+  }, [collection, coverage, jobs, token, timing.loading, timing.status]);
   const automatic = visible && !collection.baseline && !collection.paused && !collection.stopped && coverage?.pending > 0;
   useEffect(() => {
     if (!automatic) {
       dueAt.current = null;
       return undefined;
     }
-    if (timing.status !== "ready") return undefined;
+    if (timing.status !== "ready" && !(collection.deferred && timing.loading)) return undefined;
     dueAt.current ??= Date.now() + automaticDelayMs;
     const next = setTimeout(() => collect("auto-"), Math.max(0, dueAt.current - Date.now()));
     return () => clearTimeout(next);
@@ -245,7 +250,7 @@ export function ExecutionTiming({ query, repo, overviewHref }) {
           {Object.entries(jobMeasures).map(([suffix, label]) => <option key={suffix} value={suffix}>{label}</option>)}
         </select>}
       </div>}
-      {data?.coverage && <JobCoverage data={data} osMap={shownOs(data)} measure={measure} loading={timing.loading}
+      {data?.coverage && <JobCoverage data={data} osMap={shownOs(data)} measure={measure} loading={timing.loading && !collection.deferred}
         requestFailed={requestFailed} collection={collection} onLoad={collectNow}
         onPause={() => setCollection({ ...collection, paused: true })}
       />}
