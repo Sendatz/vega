@@ -462,6 +462,10 @@ async function tryExecGitReadOnlyInProcess(initialCwd: string, callerArgs: reado
     return undefined;
   }
   if (
+    sub === 'ls-files' && args.includes('--others')
+    && callerArgs.slice(0, startIdx).some((arg) => /^core\.precomposeunicode=/i.test(arg))
+  ) return undefined;
+  if (
     sub === 'ls-files' && (args.length === 3 || (args.length === 4 && args[3] === '-z'))
     && args[1] === '--others' && args[2] === '--exclude-standard'
   ) {
@@ -8959,6 +8963,32 @@ function tryComputeSimpleFilteredDirtyScopeSync(
   return { baseRef, baseSha, changedFiles, changedLines };
 }
 
+type DecomposedNameMode = 'literal' | 'composed' | 'ambiguous';
+
+const nonAscii = /[^\0-\x7f]/;
+const composableName = /^[\x20-\x7e\u00a0-\u024f\u1e00-\u1eff\u3005\u3041-\u3096\u30a1-\u30fe\u4e00-\u9fff]+$/;
+
+function readDecomposedNameMode(localCfg: string): DecomposedNameMode {
+  if (process.platform !== 'darwin') return 'literal';
+  if (/worktreeConfig|\\$/im.test(localCfg)) return 'ambiguous';
+  let inCore = false;
+  let mode: DecomposedNameMode = 'ambiguous';
+  for (const line of localCfg.split(/\r?\n/)) {
+    if (/^\s*\[/.test(line)) inCore = /^\s*\[core\]\s*$/i.test(line);
+    if (!/precomposeunicode/i.test(line)) continue;
+    const value = /^\s*precomposeunicode\s*=\s*(true|false)\s*$/i.exec(line)?.[1];
+    if (!inCore || value === undefined) return 'ambiguous';
+    mode = value.toLowerCase() === 'true' ? 'composed' : 'literal';
+  }
+  return mode;
+}
+
+function spellDecomposedName(name: string, mode: DecomposedNameMode): string | undefined {
+  if (mode !== 'composed') return mode === 'literal' ? name : undefined;
+  const composed = name.normalize('NFC');
+  return composed.normalize('NFD') === name && composableName.test(composed) ? composed : undefined;
+}
+
 function tryListCachedAndOthersFallbackSync(worktreeRoot: string, untrackedOnly = false): readonly string[] | undefined {
   if (!isSystemGitActive() || hasGitEnvOverride()) return undefined;
   const dirs = resolveLocalGitDirsSync(worktreeRoot);
@@ -8974,7 +9004,11 @@ function tryListCachedAndOthersFallbackSync(worktreeRoot: string, untrackedOnly 
     : lstatSync(join(canonicalRoot, '.git'), { throwIfNoEntry: false })?.isFile() === true;
   if (!isRoot) return undefined;
 
-  const ignoreMatcher = parseSimpleRootGitignoreRules(canonicalRoot);
+  let asciiRules = true;
+  const ignoreMatcher = parseSimpleRootGitignoreRules(canonicalRoot, (text) => {
+    asciiRules = !nonAscii.test(text);
+    return parseSimpleIgnoreText(text);
+  });
   if (ignoreMatcher === undefined) return undefined;
 
   const indexPath = join(dirs.gitDir, 'index');
@@ -8990,6 +9024,7 @@ function tryListCachedAndOthersFallbackSync(worktreeRoot: string, untrackedOnly 
     }
   }
 
+  let nameMode: DecomposedNameMode | undefined;
   const out = untrackedOnly ? new Set<string>() : new Set<string>(cachedPaths);
   let visited = 0;
   let aborted = false;
@@ -9001,10 +9036,19 @@ function tryListCachedAndOthersFallbackSync(worktreeRoot: string, untrackedOnly 
       if (atRoot && name === '.git') continue;
       if (name === '.git') { aborted = true; return; }
       if (!atRoot && (name === '.gitignore' || name === '.gitattributes')) { aborted = true; return; }
+      let gitName = name;
+      if (name !== name.normalize('NFC')) {
+        nameMode ??= asciiRules && ![...cachedPaths].some((path) => nonAscii.test(path))
+          ? readDecomposedNameMode(getSyncTurnCommonDirState(dirs.commonDir).rawConfig)
+          : 'ambiguous';
+        const spelled = spellDecomposedName(name, nameMode);
+        if (spelled === undefined || (spelled !== name && names.includes(spelled))) { aborted = true; return; }
+        gitName = spelled;
+      }
       const full = join(dirPath, name);
       const st = lstatSync(full, { throwIfNoEntry: false });
       if (st === undefined) { aborted = true; return; }
-      const rel = prefix === '' ? name : `${prefix}/${name}`;
+      const rel = prefix === '' ? gitName : `${prefix}/${gitName}`;
       visited += 1;
       if (visited > 256) { aborted = true; return; }
       if (st.isSymbolicLink()) {
@@ -9460,7 +9504,7 @@ function tryExtendedAddSync(
         for (const name of names) {
           if (aborted) return;
           if (atRoot && name === '.git') continue;
-          if (name === '.git') { aborted = true; return; }
+          if (name === '.git' || name !== name.normalize('NFC')) { aborted = true; return; }
           if (!atRoot && (name === '.gitignore' || name === '.gitattributes')) { aborted = true; return; }
           const childFull = join(dirFull, name);
           const childRel = curRel === '' ? name : `${curRel}/${name}`;
@@ -9525,6 +9569,7 @@ function tryExtendedAddSync(
   };
 
   for (const rawSpec of specs) {
+    if (rawSpec !== rawSpec.normalize('NFC')) return undefined;
     const cleaned = rawSpec === '.' ? '.' : rawSpec.replace(/\/+$/, '');
     if (cleaned !== '.' && (cleaned.startsWith('/') || cleaned.split('/').some((s) => s === '' || s === '.' || s === '..' || s === '.git'))) {
       return undefined;
