@@ -10404,6 +10404,7 @@ function tryExecExtendedWave8GitSubcommandSync(
       if (parsed === undefined) return undefined;
       existing = parsed;
     }
+    if (existing.some((e) => e.mode === 0o160000)) return undefined;
     const trackedFiles = new Set(existing.map((e) => e.path));
     const trackedDirs = new Set<string>();
     for (const p of trackedFiles) {
