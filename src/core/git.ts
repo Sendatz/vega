@@ -8752,14 +8752,30 @@ function parseSimpleIgnoreText(text: string): ((relPath: string, isDir: boolean)
   };
 }
 
-function parseSimpleRootGitignoreRules(worktreeRoot: string): ((relPath: string, isDir: boolean) => boolean) | undefined {
+function parseAncestorIgnoreText(text: string): ((relPath: string, isDir: boolean) => boolean) | undefined {
+  if (parseSimpleIgnoreText(text) === undefined) return undefined;
+  const rules = new Set(text.split(/\r?\n/).map((line) => line.trim()).filter((line) => !line.startsWith('#')));
+  return (relPath: string, isDir: boolean): boolean => {
+    const parts = relPath.split('/');
+    return parts.some((name, i) => {
+      const path = parts.slice(0, i + 1).join('/');
+      const isDirectory = isDir || i < parts.length - 1;
+      return [name, path, `/${path}`].some((rule) => rules.has(rule) || (isDirectory && rules.has(`${rule}/`)));
+    });
+  };
+}
+
+function parseSimpleRootGitignoreRules(
+  worktreeRoot: string,
+  parseText = parseSimpleIgnoreText,
+): ((relPath: string, isDir: boolean) => boolean) | undefined {
   const ignorePath = join(worktreeRoot, '.gitignore');
   const st = lstatSync(ignorePath, { throwIfNoEntry: false });
   if (st === undefined) return () => false;
   if (!st.isFile()) return undefined;
   let text: string;
   try { text = readFileSync(ignorePath, 'utf8'); } catch { return undefined; }
-  return parseSimpleIgnoreText(text);
+  return parseText(text);
 }
 
 function tryComputeSimpleFilteredDirtyScopeSync(
@@ -9366,7 +9382,7 @@ function tryExtendedAddSync(
   if (stageAll && specs.length === 0) specs.push('.');
   if (specs.length === 0) return undefined;
 
-  const ignoreMatcher = force ? (() => false) : parseSimpleRootGitignoreRules(worktreeRoot);
+  const ignoreMatcher = force ? (() => false) : parseSimpleRootGitignoreRules(worktreeRoot, parseAncestorIgnoreText);
   if (ignoreMatcher === undefined) return undefined;
 
   const payloads: Buffer[] = [];
@@ -9375,9 +9391,15 @@ function tryExtendedAddSync(
     if (aborted) return;
     const full = relPath === '.' ? worktreeRoot : join(worktreeRoot, relPath);
     const st = lstatSync(full, { throwIfNoEntry: false });
+    const matches = (k: string): boolean => relPath === '.' || k === relPath || k.startsWith(`${relPath}/`);
+    if (
+      !force && (
+        (relPath !== '.' && st?.isDirectory() === true && ignoreMatcher(relPath, true))
+        || existing.some((e) => e.path.includes('/') && matches(e.path) && ignoreMatcher(dirname(e.path), true))
+      )
+    ) { aborted = true; return; }
     if (st === undefined) {
       if (relPath !== '.') {
-        const matches = (k: string): boolean => k === relPath || k.startsWith(`${relPath}/`);
         if (!existing.some((e) => matches(e.path))) { aborted = true; return; }
         for (const k of [...byPath.keys()]) {
           if (matches(k)) byPath.delete(k);
@@ -9421,12 +9443,12 @@ function tryExtendedAddSync(
           const cst = lstatSync(childFull, { throwIfNoEntry: false });
           if (cst === undefined) { aborted = true; return; }
           if (cst.isDirectory()) {
+            if (!byPath.has(childRel) && ignoreMatcher(childRel, true)) continue;
             if (lstatSync(join(childFull, '.git'), { throwIfNoEntry: false }) !== undefined) {
               stageTarget(childRel);
               if (byPath.has(childRel)) seenDisk.add(childRel);
               continue;
             }
-            if (!byPath.has(childRel) && ignoreMatcher(childRel, true)) continue;
             walkDir(childFull, childRel, false);
           } else if (cst.isFile() || cst.isSymbolicLink()) {
             if (!byPath.has(childRel) && ignoreMatcher(childRel, false)) continue;
