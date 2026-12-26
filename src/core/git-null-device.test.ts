@@ -103,6 +103,36 @@ test('Windows profile variables without HOME leave null device staging to native
   await assertStaged(root, { ...nativeNull, USERPROFILE: undefined }, 'undefined profile variable');
 });
 
+test('mixed-case configuration variables leave Windows null device staging to native Git', async (t) => {
+  const root = makeRoot(t);
+  const home = join(root, 'home');
+  const xdg = join(home, '.config');
+  const ignore = join(xdg, 'git', 'ignore');
+  const clean = join(root, 'clean');
+  mkdirSync(join(xdg, 'git'), { recursive: true });
+  writeFileSync(ignore, 'value\n');
+  mkdirSync(clean);
+  const cleanHome = { ...nativeNull, HOME: clean };
+  const cases: readonly (readonly [string, NodeJS.ProcessEnv])[] = [
+    ['XDG alias without HOME', { ...nativeNull, Xdg_Config_Home: xdg }],
+    ['XDG alias with a clean HOME', { ...cleanHome, Xdg_Config_Home: xdg }],
+    ['HOME alias beside a clean HOME', { ...cleanHome, Home: home }],
+    ['command configuration aliases', {
+      ...cleanHome, Git_Config_Count: '1', Git_Config_Key_0: 'core.excludesFile', Git_Config_Value_0: ignore,
+    }],
+    ['global configuration alias', { ...base, HOME: clean, Git_Config_Global: 'NUL' }],
+  ];
+  for (const [label, env] of cases) {
+    if (onWindows) assertDeferred(root, env, label);
+    else await assertStaged(root, env, label);
+  }
+  await assertStaged(
+    root,
+    { ...cleanHome, XDG_CONFIG_HOME: clean, Xdg_Config_Home: undefined, Path: base.PATH },
+    'ordinary Path and undefined alias',
+  );
+});
+
 test('the native null device still honors explicit user ignore files', async (t) => {
   const root = makeRoot(t);
   const home = join(root, 'home');
