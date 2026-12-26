@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import {
+import fs, {
   existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync,
 } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -163,4 +164,28 @@ test('ordinary settings and tracked edits stay in process', async (t) => {
   const commit = withAmbientEnv(env, () => tryCommitAllLooseSync(repo, { message: 'change', onlyTracked: true }));
   assert.match(commit ?? '', /^[0-9a-f]{40}$/);
   assert.deepEqual(await list(repo), []);
+});
+
+test('directory settings defer listing and snapshots without opening them as files', async (t) => {
+  const { repo, common, configure, env } = makeFixture(t);
+  configure(worktreeSettings);
+  const reads = t.mock.method(fs, 'readFileSync');
+  syncBuiltinESMExports();
+  try {
+    const opened: string[] = [];
+    for (const name of ['config.worktree', 'config']) {
+      const path = join(common, name);
+      rmSync(path, { force: true });
+      mkdirSync(path);
+      const start = reads.mock.callCount();
+      assert.equal(await withAmbientEnv(env, () => tryListWorkingChangedFilesFast(repo)), undefined);
+      assert.equal(await withAmbientEnv(env, () => tryWriteSnapshotTreeInProcess(repo)), undefined);
+      if (reads.mock.calls.slice(start).some((call) => call.arguments[0] === path)) opened.push(name);
+      rmSync(path, { recursive: true });
+    }
+    assert.deepEqual(opened, []);
+  } finally {
+    reads.mock.restore();
+    syncBuiltinESMExports();
+  }
 });
