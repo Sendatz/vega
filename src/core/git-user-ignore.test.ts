@@ -3,7 +3,9 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { clearSyncTurnGitCache, computeChangedScope, tryExecGitSyncInProcess, tryListWorktreeFilesFast } from './git.js';
+import {
+  clearSyncTurnGitCache, computeChangedScope, tryCommitAllLooseSync, tryExecGitSyncInProcess, tryListWorktreeFilesFast,
+} from './git.js';
 import { withAmbientEnv } from './signing-env.js';
 
 const enabled: NodeJS.ProcessEnv = {
@@ -124,4 +126,40 @@ test('a repository exclude alone still filters changed scope in process', async 
       [visible, [{ start: 1, end: 1 }]],
     ]);
   }
+});
+
+test('user ignore files leave status and whole-tree commits to native Git without writes', (t) => {
+  const { repo, home, xdg, clean, configured } = makeFixture(t);
+  write(configured, '.gitconfig', '[core]\n\texcludesFile = ~/rules\n');
+  const statusV1 = ['status', '--porcelain', '--untracked-files=all'];
+  const statusV1Nul = ['status', '--porcelain', '-z', '--untracked-files=all'];
+  const statusV2 = ['status', '--porcelain=v2', '-z', '--branch', '--no-renames', '--untracked-files=all'];
+  const absent = { ...disabled, HOME: clean };
+  const present = { ...disabled, HOME: home };
+  const commit = (env: NodeJS.ProcessEnv, onlyTracked: boolean) =>
+    withAmbientEnv(env, () => tryCommitAllLooseSync(repo, { message: 'change', onlyTracked }));
+
+  assert.equal(git(repo, absent, ...statusV1), ` M ${tracked}\n?? ${ignored}\n?? ${visible}\n`);
+  assert.equal(git(repo, absent, ...statusV1Nul), ` M ${tracked}\0?? ${ignored}\0?? ${visible}\0`);
+  const v2Records = git(repo, absent, ...statusV2)?.split('\0').filter((record) => record.startsWith('? '));
+  assert.deepEqual(v2Records, [`? ${ignored}`, `? ${visible}`]);
+
+  const before = snapshot(repo);
+  const cases: ReadonlyArray<readonly [string, NodeJS.ProcessEnv]> = [
+    ['HOME ignore file', present],
+    ['XDG ignore file', { ...disabled, XDG_CONFIG_HOME: xdg }],
+    ['excludesFile in HOME/.gitconfig', { ...enabled, HOME: configured, XDG_CONFIG_HOME: clean }],
+  ];
+  for (const [label, env] of cases) {
+    for (const args of [statusV1, statusV1Nul, statusV2]) assert.equal(git(repo, env, ...args), undefined, label);
+    assert.equal(commit(env, false), undefined, label);
+  }
+  assert.deepEqual(snapshot(repo), before);
+
+  for (const path of [ignored, visible]) rmSync(join(repo, path));
+  assert.equal(git(repo, present, ...statusV1), ` M ${tracked}\n`);
+  assert.match(commit(present, true) ?? '', /^[0-9a-f]{40}$/);
+  for (const path of [ignored, visible]) write(repo, path, 'one\n');
+  assert.match(commit(absent, false) ?? '', /^[0-9a-f]{40}$/);
+  assert.equal(git(repo, present, ...statusV1), '');
 });
