@@ -5626,10 +5626,11 @@ function inspectWorktreeConfigSafetySync(
   env: NodeJS.ProcessEnv,
   allowSha256 = false,
   ignoreContentFilters = false,
-): { readonly safeForCleanCheck: boolean; readonly safeForUntrackedList: boolean } {
-  const unsafe = { safeForCleanCheck: false, safeForUntrackedList: false };
+): { readonly safeForCleanCheck: boolean; readonly safeForUntrackedList: boolean; readonly hasGlobalIgnore: boolean } {
+  const unsafe = { safeForCleanCheck: false, safeForUntrackedList: false, hasGlobalIgnore: true };
   if (env.GIT_INDEX_FILE === '' || !hasBenignGitConfigEnv(env)) return unsafe;
   const home = env.HOME ?? homedir();
+  const userConfigDir = env.XDG_CONFIG_HOME || `${home}/.config`;
   let hasGlobalIgnore = false;
   if (!env.GIT_CONFIG_NOSYSTEM || env.GIT_CONFIG_NOSYSTEM === '0' || env.GIT_CONFIG_NOSYSTEM === 'false') {
     if (env.GIT_CONFIG_SYSTEM !== undefined) {
@@ -5656,7 +5657,7 @@ function inspectWorktreeConfigSafetySync(
   if (localCfg === '' || unsafeCfgPattern.test(localCfg)) return unsafe;
   const globalPaths = env.GIT_CONFIG_GLOBAL !== undefined
     ? (env.GIT_CONFIG_GLOBAL === '/dev/null' || env.GIT_CONFIG_GLOBAL === '' ? [] : [env.GIT_CONFIG_GLOBAL])
-    : [join(home, '.gitconfig'), join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'git', 'config')];
+    : [join(home, '.gitconfig'), join(userConfigDir, 'git', 'config')];
   for (const gp of globalPaths) {
     const g = inspectGlobalConfigChainSync(gp, home);
     if (!g.safeNoExcludes) return unsafe;
@@ -5671,13 +5672,11 @@ function inspectWorktreeConfigSafetySync(
     if (cachedSysGitattributesExists) return unsafe;
   }
   if (!ignoreContentFilters && env.GIT_CONFIG_GLOBAL !== '/dev/null' && env.GIT_ATTR_NOSYSTEM !== '1') {
-    const xdgAttr = join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'git', 'attributes');
+    const xdgAttr = join(userConfigDir, 'git', 'attributes');
     if (statSync(xdgAttr, { throwIfNoEntry: false }) !== undefined) return unsafe;
   }
-  if (env.GIT_CONFIG_GLOBAL !== '/dev/null' && !hasGlobalIgnore) {
-    const xdgIgnore = join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'git', 'ignore');
-    if (statSync(xdgIgnore, { throwIfNoEntry: false }) !== undefined) hasGlobalIgnore = true;
-  }
+  const hasUserConfigDir = env.GIT_CONFIG_GLOBAL !== '/dev/null' || Boolean(env.XDG_CONFIG_HOME) || env.HOME !== undefined;
+  if (hasUserConfigDir && !hasGlobalIgnore) hasGlobalIgnore = existsSync(join(userConfigDir, 'git', 'ignore'));
   const checkSparse = !(env.GIT_CONFIG_GLOBAL === '/dev/null' && env.GIT_CONFIG_NOSYSTEM === '1' && !/sparsecheckout/i.test(localCfg));
   let hasLocalExclude = false;
   if (commonState.hasInfoDir) {
@@ -5696,6 +5695,7 @@ function inspectWorktreeConfigSafetySync(
   return {
     safeForCleanCheck: true,
     safeForUntrackedList: !hasGlobalIgnore && !hasLocalExclude,
+    hasGlobalIgnore,
   };
 }
 
@@ -8734,7 +8734,7 @@ function tryComputeSimpleFilteredDirtyScopeSync(
   if (dirs === undefined) return undefined;
   const env = ambientEnv();
   const safety = inspectWorktreeConfigSafetySync(dirs, env, false, true);
-  if (!safety.safeForCleanCheck) return undefined;
+  if (!safety.safeForCleanCheck || safety.hasGlobalIgnore) return undefined;
   const noGlobalIgnore = safety.safeForUntrackedList || (
     env.GIT_CONFIG_GLOBAL === '/dev/null'
     && (env.GIT_CONFIG_NOSYSTEM === '1' || env.GIT_CONFIG_NOSYSTEM === 'true' || cachedSysCfgUnsafeForTree === false)
