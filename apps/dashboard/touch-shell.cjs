@@ -21,7 +21,7 @@ function shellState() {
     const overflow = getComputedStyle(el).overflowY;
     return { ...box(el), scrollTop: el.scrollTop, scrollsVertically: overflow !== "visible" && overflow !== "hidden" && el.scrollHeight > el.clientHeight };
   };
-  const controls = [...document.querySelectorAll(".top-bar a, .top-bar button, .context-bar button, .context-bar select, .analytics-nav a")]
+  const controls = [...document.querySelectorAll(".top-bar a, .top-bar button, .context-bar button, .context-bar select, .analytics-nav a, .analytics-nav .layout-trigger")]
     .filter((el) => el.getClientRects().length)
     .map((el) => {
       const rect = box(el);

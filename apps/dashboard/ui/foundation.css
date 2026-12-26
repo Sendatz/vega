@@ -823,3 +823,16 @@ main {
     background-image: none;
   }
 }
+
+@media (min-width: 320px) and (max-width: 359px) {
+  .context-bar > .time-controls:first-child {
+    flex: 1 0 calc(100% - var(--control-h) - 6px);
+  }
+  .context-bar > :not(.data-status, .time-controls:first-child) {
+    order: 1;
+  }
+  .context-bar .time-trigger {
+    gap: 2px;
+    padding-inline: 2px;
+  }
+}
