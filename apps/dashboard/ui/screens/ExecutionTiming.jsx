@@ -16,17 +16,24 @@ const metrics = {
   ci: { label: "CI 実行", color: "var(--status-positive)", hint: "push ワークフローの最終試行。開始から最終更新までの推定値" },
   wait: { label: "CI 開始待ち", color: "var(--status-warning)", hint: "ワークフロー作成から開始までの遅延。再実行は集計外" },
 };
-const jobOs = {
+const pairedOs = {
   macos: { label: "macOS", color: "var(--chart-primary)" },
   ubuntu: { label: "Ubuntu", color: "var(--chart-previous)" },
 };
+const allOs = { ...pairedOs, windows: { label: "Windows", color: "var(--status-positive)" } };
 
 const jobMeasures = { "": "実行時間", Wait: "開始待ち", Check: "npm run check" };
 
-function JobCoverage({ data, measure, loading, collecting, onLoad, onPause }) {
+function shownOs(data) {
+  const measured = Object.keys(jobMeasures).some((suffix) => data?.metrics["windows" + suffix]?.n > 0);
+  return measured || data?.coverage?.preStartCancelled?.windows > 0 ? allOs : pairedOs;
+}
+
+function JobCoverage({ data, osMap, measure, loading, collecting, onLoad, onPause }) {
   const { coverage, canLoad } = data;
   const { source, total, fetched, pending, failed, partial, missing, missingByMetric, preStartCancelled, batchSize } = coverage;
-  const missingFor = (os) => measure ? missingByMetric?.[os + measure] ?? 0 : missing[os];
+  const missingFor = (os) => (measure ? missingByMetric?.[os + measure] : missing[os]) ?? 0;
+  const systems = Object.entries(osMap);
   return (
     <div className="timing-definitions">
       <p role="status">
@@ -36,10 +43,9 @@ function JobCoverage({ data, measure, loading, collecting, onLoad, onPause }) {
           {failed > 0 && <> · 取得不可 {failed} 件</>}
           {partial > 0 && <> · 一部取得 {partial} 件（ジョブは先頭100件まで。欠損・無効な計測を除外）</>}
           {source === "limited" && <> · 実行一覧は取得上限の1,000件まで</>}
-          {(missingFor("macos") > 0 || missingFor("ubuntu") > 0) && <> · 対象ジョブの計測なし macOS {missingFor("macos")} 件 / Ubuntu {missingFor("ubuntu")} 件</>}
-          {(preStartCancelled?.macos > 0 || preStartCancelled?.ubuntu > 0) && <> · 開始前キャンセル
-            {preStartCancelled.macos > 0 && <> macOS {preStartCancelled.macos} 件</>}
-            {preStartCancelled.ubuntu > 0 && <> Ubuntu {preStartCancelled.ubuntu} 件</>}
+          {systems.some(([os]) => missingFor(os) > 0) && <> · 対象ジョブの計測なし {systems.map(([os, { label }]) => label + " " + missingFor(os) + " 件").join(" / ")}</>}
+          {systems.some(([os]) => preStartCancelled?.[os] > 0) && <> · 開始前キャンセル
+            {systems.filter(([os]) => preStartCancelled[os] > 0).map(([os, { label }]) => " " + label + " " + preStartCancelled[os] + " 件").join("")}
           </>}
         </>}
       </p>
@@ -147,8 +153,6 @@ export function ExecutionTiming({ query, repo, overviewHref }) {
   const [measure, setMeasure] = useChartPref("executionTimingJobMeasure", "", (value) => Object.hasOwn(jobMeasures, value));
   const jobs = !overviewHref && scope === "os";
   const distribution = !overviewHref && view !== "trend";
-  const displayedMetrics = jobs ? Object.fromEntries(Object.entries(jobOs).map(([id, { color, label }]) =>
-    [id + measure, { os: id, color, label: label + " " + jobMeasures[measure] }])) : metrics;
   const params = new URLSearchParams(query);
   const rangeKey = JSON.stringify(["from", "to", "minutes"].map((key) => params.get(key)));
   const initialBatch = useMemo(() => jobs ? jobBatchId() : null, [jobs, rangeKey]);
@@ -177,6 +181,9 @@ export function ExecutionTiming({ query, repo, overviewHref }) {
   const heading = useId();
   const unavailable = timing.status === "missing" || timing.status === "error" || (jobs && timing.status === "ready" && !coverage);
   const data = timing.fresh && !unavailable && (!jobs || coverage) ? timing.data : null;
+  const jobOs = jobs ? shownOs(data) : undefined;
+  const displayedMetrics = jobs ? Object.fromEntries(Object.entries(jobOs).map(([id, { color, label }]) =>
+    [id + measure, { os: id, color, label: label + " " + jobMeasures[measure] }])) : metrics;
   const size = useLoadingHeight(!timing.fresh && timing.loading);
   const metric = jobs ? measure : selected ?? metricOrder.find((id) => data?.metrics[id].n > 0) ?? "ci";
   const measured = data && Object.keys(displayedMetrics).some((id) => data.metrics[id].n > 0);
@@ -200,7 +207,7 @@ export function ExecutionTiming({ query, repo, overviewHref }) {
           {Object.entries(jobMeasures).map(([suffix, label]) => <option key={suffix} value={suffix}>{label}</option>)}
         </select>}
       </div>}
-      {data?.coverage && <JobCoverage data={data} measure={measure} loading={timing.loading} collecting={Boolean(sweep)}
+      {data?.coverage && <JobCoverage data={data} osMap={shownOs(data)} measure={measure} loading={timing.loading} collecting={Boolean(sweep)}
         onLoad={() => setJobRequest({ initialBatch, batch: jobBatchId(), sweep: coverage.pending ? coverage : null })}
         onPause={() => setJobRequest({ ...activeRequest, sweep: null })}
       />}
@@ -229,7 +236,7 @@ export function ExecutionTiming({ query, repo, overviewHref }) {
               {metricOrder.map((id) => <option key={id} value={id}>{metrics[id].label}</option>)}
             </select>}
           </div>
-          {distribution ? <TimingDistribution repo={repo} key={view + metric} data={data} mode={view} metric={metric} label={jobs ? jobMeasures[measure] : displayedMetrics[metric].label} jobOs={jobs ? jobOs : undefined} stepOutcome={jobs && measure === "Check"}
+          {distribution ? <TimingDistribution repo={repo} key={view + metric} data={data} mode={view} metric={metric} label={jobs ? jobMeasures[measure] : displayedMetrics[metric].label} jobOs={jobOs} stepOutcome={jobs && measure === "Check"}
             empty={!data ? unavailable ? "実行時間を取得できませんでした。" : "実行時間を読み込み中…" : null}
           /> : <TimeChart
             id={jobs ? "execution-timing-jobs" : "execution-timing"} title={jobs ? "CI ジョブの" + jobMeasures[measure] + "の推移" : "所要時間の推移"} show={Boolean(measured)}
