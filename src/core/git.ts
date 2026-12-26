@@ -1812,6 +1812,7 @@ const unsafeDirectTreeConfig = new RegExp(String.raw`\[submodule\b|^\s*(?:autocr
 const unsafeLocalTreeConfig = new RegExp(String.raw`${unsafeSharedConfig}|^\s*objectformat\s*=(?!\s*sha1[ \t]*$)`, 'im');
 const unsafeCommitCfg = process.platform === 'win32' ? new RegExp(unsafeSharedConfig, 'im') : new RegExp(String.raw`${unsafeSharedConfig}|^\s*symlinks\s*=\s*false\b`, 'im');
 const configChainSafetyCache = new Map<string, { readonly mtimeMs: number; readonly safeNoExcludes: boolean; readonly hasExcludesFile: boolean }>();
+const leadingConfigSections = /^(?:\s*(\[(?:"(?:\\.|[^"\\\n])*"|[^\]"\n])*\]))+/gm;
 
 function inspectGlobalConfigChainSync(
   filePath: string,
@@ -1828,7 +1829,7 @@ function inspectGlobalConfigChainSync(
   }
   let text: string;
   try {
-    text = readFileSync(filePath, 'utf8');
+    text = readFileSync(filePath, 'utf8').replace(leadingConfigSections, '$&\n$1\n');
   } catch {
     return { safeNoExcludes: false, hasExcludesFile: true };
   }
@@ -1847,7 +1848,6 @@ function inspectGlobalConfigChainSync(
       inInclude = /^include(?:If\b|$)/i.test(sec[1].trim());
       continue;
     }
-    if (/^\[(?:.*\[)?(?:core|include)/i.test(trimmed)) return { safeNoExcludes: false, hasExcludesFile: true };
     if (inInclude && /^path\s*=/i.test(trimmed)) {
       const m = /^path\s*=\s*(.+)$/i.exec(trimmed);
       let rawTarget = m?.[1]?.trim() ?? '';
@@ -1868,6 +1868,59 @@ function inspectGlobalConfigChainSync(
   const res = { mtimeMs: st.mtimeMs, safeNoExcludes: true, hasExcludesFile };
   configChainSafetyCache.set(filePath, res);
   return res;
+}
+
+const disabledAttributesFile = /^[ \t]*(?:\[core\][ \t]*)?attributesfile[ \t]*=[ \t]*(?:\/dev\/null)?[ \t]*$/gim;
+
+function textMaySetAttributesFile(text: string): boolean {
+  return /\battributesfile\b|\[include/i.test(text.replace(disabledAttributesFile, ''));
+}
+
+function configMaySetAttributesFile(filePath: string): boolean {
+  const st = statSync(filePath, { throwIfNoEntry: false });
+  if (st === undefined) return false;
+  return !st.isFile() || textMaySetAttributesFile(readFileSync(filePath, 'utf8'));
+}
+
+function isDisabledConfigPath(path: string): boolean {
+  return path === '' || path === '/dev/null' || (process.platform === 'win32' && /^nul$/i.test(path));
+}
+
+function attributesHome(env: NodeJS.ProcessEnv, systemDisabled: boolean): string | undefined {
+  if (env.HOME !== undefined || process.platform !== 'win32') return env.HOME;
+  if (env.USERPROFILE !== undefined) return env.USERPROFILE;
+  const isolated = systemDisabled && env.GIT_CONFIG_GLOBAL !== undefined && isDisabledConfigPath(env.GIT_CONFIG_GLOBAL);
+  return isolated ? undefined : homedir();
+}
+
+function userAttributesMayApply(worktreeRoot: string, commonDir: string, env: NodeJS.ProcessEnv = ambientEnv()): boolean {
+  if (!hasBenignGitConfigEnv(env)) return true;
+  for (let i = 0; i < Number(env.GIT_CONFIG_COUNT ?? 0); i++) {
+    if ((env[`GIT_CONFIG_KEY_${i}`] ?? '').toLowerCase() === 'core.attributesfile') return false;
+  }
+  const localCfg = getSyncTurnCommonDirState(commonDir).rawConfig;
+  if (/worktreeConfig/i.test(localCfg) || textMaySetAttributesFile(localCfg)) return true;
+  const systemDisabled = /^(?:1|true|yes|on)$/i.test(env.GIT_CONFIG_NOSYSTEM ?? '');
+  const home = attributesHome(env, systemDisabled);
+  const userDir = env.XDG_CONFIG_HOME || (home === undefined ? undefined : `${home}/.config`);
+  const configs: string[] = [];
+  if (!systemDisabled) {
+    configs.push(...(env.GIT_CONFIG_SYSTEM !== undefined
+      ? [env.GIT_CONFIG_SYSTEM]
+      : [systemGitConfigPath(), '/usr/local/etc/gitconfig', '/opt/homebrew/etc/gitconfig']));
+  }
+  if (env.GIT_CONFIG_GLOBAL !== undefined) configs.push(env.GIT_CONFIG_GLOBAL);
+  else {
+    if (home !== undefined) configs.push(`${home}/.gitconfig`);
+    if (userDir !== undefined) configs.push(`${userDir}/git/config`);
+  }
+  const locate = (path: string): string => isAbsolute(path) ? path : `${realpathSync(worktreeRoot)}/${path}`;
+  try {
+    if (userDir !== undefined && statSync(locate(`${userDir}/git/attributes`), { throwIfNoEntry: false }) !== undefined) return true;
+    return configs.some((path) => !isDisabledConfigPath(path) && configMaySetAttributesFile(locate(path)));
+  } catch {
+    return true;
+  }
 }
 
 interface DiskFileEntry {
@@ -3608,6 +3661,7 @@ function writeLinkedCheckout({ commonDir, worktreePath, branchRef, createBranch,
   readonly commitSha: string;
   readonly plan: LinkedTreePlan;
 }): boolean {
+  if (userAttributesMayApply(worktreePath, commonDir)) return false;
   const owned: OwnedPath[] = [];
   const claimText = (path: string, text: string): BigIntStats => claimPath(owned, path, 0o100666, Buffer.from(text));
   const claimMissingDirectories = (path: string): void => {
@@ -4132,6 +4186,7 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
   const repoFmt = commonState.objectFormat;
   if (repoFmt === undefined || localCfg === '') return undefined;
   if (commonState.hasInfoDir && statSync(join(dirs.commonDir, 'info', 'attributes'), { throwIfNoEntry: false }) !== undefined) return undefined;
+  if (userAttributesMayApply(worktreeRoot, dirs.commonDir, env)) return undefined;
   const noGlobalCfg = env.GIT_CONFIG_GLOBAL === '/dev/null' && env.GIT_CONFIG_NOSYSTEM === '1';
   if (
     (!noGlobalCfg || /sparsecheckout/i.test(localCfg))
@@ -4883,6 +4938,7 @@ async function tryStageRegularFilesInProcess(
   if (localCfg === '' || !/^\s*bare\s*=\s*false\s*$/im.test(localCfg) || unsafeLocalTreeConfig.test(localCfg)) {
     return false;
   }
+  if (userAttributesMayApply(worktreeRoot, dirs.commonDir, ambientEnv())) return false;
   const safety = await inspectWorktreeConfigSafety(dirs, ambientEnv());
   if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return false;
   if (statSync(join(worktreeRoot, '.gitignore'), { throwIfNoEntry: false }) !== undefined) return false;
@@ -5164,6 +5220,51 @@ function tryExecLocalGitConfig(cwd: string, rest: readonly string[]): string | u
   }
 }
 
+function parseCommitArgs(rest: readonly string[], allowAmend: boolean) {
+  let quiet = false;
+  let allTracked = false;
+  let allowEmpty = false;
+  let noVerify = false;
+  let amend = false;
+  let message: string | undefined;
+  for (let i = 1; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === undefined) return undefined;
+    if (arg === '-q' || arg === '--quiet') quiet = true;
+    else if (arg === '-a' || arg === '--all') allTracked = true;
+    else if (arg === '--allow-empty') allowEmpty = true;
+    else if (allowAmend && arg === '--amend') amend = true;
+    else if (arg === '-n' || arg === '--no-verify') noVerify = true;
+    else if (arg === '-m' || arg === '--message') {
+      if (message !== undefined) return undefined;
+      message = rest[++i];
+    } else if (arg.startsWith('--message=')) {
+      if (message !== undefined) return undefined;
+      message = arg.slice('--message='.length);
+    } else if (/^-[qamn]+$/.test(arg)) {
+      const flags = arg.slice(1);
+      const mPos = flags.indexOf('m');
+      if (mPos !== -1 && mPos !== flags.length - 1) return undefined;
+      if (flags.includes('q')) quiet = true;
+      if (flags.includes('a')) allTracked = true;
+      if (flags.includes('n')) noVerify = true;
+      if (mPos !== -1) {
+        if (message !== undefined) return undefined;
+        message = rest[++i];
+      }
+    } else {
+      return undefined;
+    }
+  }
+  if (message === undefined) return undefined;
+  const cleanMsg = message.endsWith('\n') ? message.slice(0, -1) : message;
+  if (
+    cleanMsg === '' || /[\0\r]/.test(cleanMsg) || cleanMsg.startsWith('\n')
+    || cleanMsg.endsWith('\n') || /[ \t]$/m.test(cleanMsg) || cleanMsg.includes('\n\n\n')
+  ) return undefined;
+  return { quiet, allTracked, allowEmpty, noVerify, amend, cleanMsg };
+}
+
 async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly string[]): Promise<string | undefined> {
   if (!isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv()) {
     return undefined;
@@ -5292,47 +5393,9 @@ async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly
   }
 
   if (sub === 'commit' && !env.GIT_AUTHOR_DATE && !env.GIT_COMMITTER_DATE) {
-    let quiet = false;
-    let allTracked = false;
-    let allowEmpty = false;
-    let noVerify = false;
-    let message: string | undefined;
-    for (let i = 1; i < rest.length; i++) {
-      const arg = rest[i];
-      if (arg === undefined) return undefined;
-      if (arg === '-q' || arg === '--quiet') quiet = true;
-      else if (arg === '-a' || arg === '--all') allTracked = true;
-      else if (arg === '--allow-empty') allowEmpty = true;
-      else if (arg === '-n' || arg === '--no-verify') noVerify = true;
-      else if (arg === '-m' || arg === '--message') {
-        if (message !== undefined) return undefined;
-        message = rest[++i];
-      } else if (arg.startsWith('--message=')) {
-        if (message !== undefined) return undefined;
-        message = arg.slice('--message='.length);
-      } else if (/^-[qamn]+$/.test(arg)) {
-        const flags = arg.slice(1);
-        const mPos = flags.indexOf('m');
-        if (mPos !== -1 && mPos !== flags.length - 1) return undefined;
-        if (flags.includes('q')) quiet = true;
-        if (flags.includes('a')) allTracked = true;
-        if (flags.includes('n')) noVerify = true;
-        if (mPos !== -1) {
-          if (message !== undefined) return undefined;
-          message = rest[++i];
-        }
-      } else {
-        return undefined;
-      }
-    }
-    if (message === undefined) return undefined;
-    const cleanMsg = message.endsWith('\n') ? message.slice(0, -1) : message;
-    if (
-      cleanMsg === '' || /[\0\r]/.test(cleanMsg) || cleanMsg.startsWith('\n')
-      || cleanMsg.endsWith('\n') || /[ \t]$/m.test(cleanMsg) || cleanMsg.includes('\n\n\n')
-    ) {
-      return undefined;
-    }
+    const commit = parseCommitArgs(rest, false);
+    if (commit === undefined) return undefined;
+    const { quiet, allTracked, allowEmpty, noVerify, cleanMsg } = commit;
     const dirs = resolveLocalGitDirsSync(cwd);
     if (dirs === undefined) return undefined;
     let localCfg: string;
@@ -5627,18 +5690,25 @@ function gitUserConfigDir(env: NodeJS.ProcessEnv): string {
   return env.XDG_CONFIG_HOME || `${env.HOME ?? homedir()}/.config`;
 }
 
+function hasMixedCaseConfigEnv(env: NodeJS.ProcessEnv): boolean {
+  return Object.entries(env).some(([key, value]) => value !== undefined
+    && key !== key.toUpperCase() && /^(?:home(?:drive|path)?|userprofile|xdg_config_home|git_config(?:_.*)?)$/i.test(key));
+}
+
+function hasAmbiguousWindowsProfile(env: NodeJS.ProcessEnv): boolean {
+  const profile = env.USERPROFILE;
+  const homeShare = `${env.HOMEDRIVE ?? ''}${env.HOMEPATH ?? ''}`;
+  return (profile !== undefined && profile !== homedir()) || (homeShare !== '' && homeShare !== profile);
+}
+
 function inspectUserIgnoreSync(env: NodeJS.ProcessEnv): 'absent' | 'present' | 'unsafe' {
-  if (!hasBenignGitConfigEnv(env)) return 'unsafe';
+  const onWindows = process.platform === 'win32';
+  if (!hasBenignGitConfigEnv(env) || (onWindows && hasMixedCaseConfigEnv(env))) return 'unsafe';
   const home = env.HOME ?? homedir();
-  const userConfigDir = gitUserConfigDir(env);
-  let hasExcludesFile = false;
+  const configs: string[] = [];
   if (!env.GIT_CONFIG_NOSYSTEM || env.GIT_CONFIG_NOSYSTEM === '0' || env.GIT_CONFIG_NOSYSTEM === 'false') {
     if (env.GIT_CONFIG_SYSTEM !== undefined) {
-      if (env.GIT_CONFIG_SYSTEM !== '/dev/null' && env.GIT_CONFIG_SYSTEM !== '') {
-        const sys = inspectGlobalConfigChainSync(env.GIT_CONFIG_SYSTEM, home);
-        if (!sys.safeNoExcludes) return 'unsafe';
-        if (sys.hasExcludesFile) hasExcludesFile = true;
-      }
+      if (!isDisabledConfigPath(env.GIT_CONFIG_SYSTEM)) configs.push(env.GIT_CONFIG_SYSTEM);
     } else {
       if (cachedSysCfgUnsafeForTree === undefined) {
         const sys = inspectGlobalConfigChainSync(systemGitConfigPath(), home);
@@ -5647,18 +5717,28 @@ function inspectUserIgnoreSync(env: NodeJS.ProcessEnv): 'absent' | 'present' | '
       if (cachedSysCfgUnsafeForTree) return 'unsafe';
     }
   }
-  const globalPaths = env.GIT_CONFIG_GLOBAL !== undefined
-    ? (env.GIT_CONFIG_GLOBAL === '/dev/null' || env.GIT_CONFIG_GLOBAL === '' ? [] : [env.GIT_CONFIG_GLOBAL])
-    : [`${home}/.gitconfig`, join(userConfigDir, 'git', 'config')];
-  for (const gp of globalPaths) {
-    const g = inspectGlobalConfigChainSync(gp, home);
-    if (!g.safeNoExcludes) return 'unsafe';
-    if (g.hasExcludesFile) hasExcludesFile = true;
+  const userDir = gitUserConfigDir(env);
+  const globalDisabled = env.GIT_CONFIG_GLOBAL !== undefined && isDisabledConfigPath(env.GIT_CONFIG_GLOBAL);
+  const ambiguousHome = onWindows && env.HOME === undefined && hasAmbiguousWindowsProfile(env);
+  if (!globalDisabled) {
+    if (ambiguousHome) return 'unsafe';
+    configs.push(...(env.GIT_CONFIG_GLOBAL !== undefined ? [env.GIT_CONFIG_GLOBAL] : [`${home}/.gitconfig`, `${userDir}/git/config`]));
   }
-  if (hasExcludesFile) return 'present';
-  const hasUserConfigDir = env.GIT_CONFIG_GLOBAL !== '/dev/null' || Boolean(env.XDG_CONFIG_HOME) || env.HOME !== undefined;
-  if (hasUserConfigDir && !isAbsolute(userConfigDir)) return 'unsafe';
-  return hasUserConfigDir && existsSync(join(userConfigDir, 'git', 'ignore')) ? 'present' : 'absent';
+  let hasExcludesFile = false;
+  for (const path of configs) {
+    const config = inspectGlobalConfigChainSync(path, home);
+    if (!config.safeNoExcludes) return 'unsafe';
+    if (config.hasExcludesFile) hasExcludesFile = true;
+  }
+  if (hasExcludesFile || (ambiguousHome && !env.XDG_CONFIG_HOME)) return 'present';
+  const hasProfile = !globalDisabled || env.HOME !== undefined || Boolean(env.XDG_CONFIG_HOME)
+    || (onWindows && env.USERPROFILE !== undefined);
+  if (!hasProfile) return 'absent';
+  try {
+    return !isAbsolute(userDir) || statSync(`${userDir}/git/ignore`, { throwIfNoEntry: false }) !== undefined ? 'present' : 'absent';
+  } catch {
+    return 'present';
+  }
 }
 
 function inspectWorktreeConfigSafetySync(
@@ -5680,6 +5760,7 @@ function inspectWorktreeConfigSafetySync(
   const userIgnore = inspectUserIgnoreSync(env);
   if (userIgnore === 'unsafe') return unsafe;
   const hasGlobalIgnore = userIgnore === 'present';
+  const userDir = gitUserConfigDir(env);
   if (!ignoreContentFilters && (!env.GIT_ATTR_NOSYSTEM || env.GIT_ATTR_NOSYSTEM === '0' || env.GIT_ATTR_NOSYSTEM === 'false')) {
     if (cachedSysGitattributesExists === undefined) {
       cachedSysGitattributesExists = ['/etc/gitattributes', '/usr/local/etc/gitattributes', '/opt/homebrew/etc/gitattributes']
@@ -5689,8 +5770,7 @@ function inspectWorktreeConfigSafetySync(
     if (cachedSysGitattributesExists) return unsafe;
   }
   if (!ignoreContentFilters && env.GIT_CONFIG_GLOBAL !== '/dev/null' && env.GIT_ATTR_NOSYSTEM !== '1') {
-    const xdgAttr = join(gitUserConfigDir(env), 'git', 'attributes');
-    if (statSync(xdgAttr, { throwIfNoEntry: false }) !== undefined) return unsafe;
+    if (statSync(`${userDir}/git/attributes`, { throwIfNoEntry: false }) !== undefined) return unsafe;
   }
   const checkSparse = !(env.GIT_CONFIG_GLOBAL === '/dev/null' && env.GIT_CONFIG_NOSYSTEM === '1' && !/sparsecheckout/i.test(localCfg));
   let hasLocalExclude = false;
@@ -5909,6 +5989,41 @@ function isCleanWorktreeAtHeadSync(
   return { headTree, diskFiles: state.files };
 }
 
+function mayBeHeldByAnotherWorktree(
+  dirs: { readonly gitDir: string; readonly commonDir: string },
+  branch: string,
+): boolean {
+  const otherGitDirs = dirs.gitDir === dirs.commonDir ? [] : [dirs.commonDir];
+  const wtBase = join(dirs.commonDir, 'worktrees');
+  try {
+    if (statSync(wtBase, { throwIfNoEntry: false })?.isDirectory()) {
+      for (const name of readdirSync(wtBase)) {
+        const adminDir = realpathSync(join(wtBase, name));
+        if (adminDir !== dirs.gitDir) otherGitDirs.push(adminDir);
+      }
+    }
+    const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+    const readLine = (path: string): string => readFileSync(path, 'utf8').replace(/\r?\n$/, '');
+    return otherGitDirs.some((gitDir) => {
+      const headFile = join(gitDir, 'HEAD');
+      if (!lstatSync(headFile).isFile()) return true;
+      const head = readLine(headFile);
+      const held = /^ref: refs\/heads\/(\S+)$/.exec(head)?.[1];
+      if (held === undefined) {
+        if (!objectId.test(head)) return true;
+      } else {
+        if (held === branch || !isSimpleValidBranchName(held)) return true;
+        const refFile = join(dirs.commonDir, 'refs', 'heads', held);
+        const ref = lstatSync(refFile, { throwIfNoEntry: false });
+        if (ref !== undefined && (!ref.isFile() || !objectId.test(readLine(refFile)))) return true;
+      }
+      return ['rebase-merge', 'rebase-apply', 'BISECT_LOG'].some((name) => existsSync(join(gitDir, name)));
+    });
+  } catch {
+    return true;
+  }
+}
+
 function tryFastCheckoutOrSwitchSync(
   cwd: string,
   rest: readonly string[],
@@ -5958,7 +6073,7 @@ function tryFastCheckoutOrSwitchSync(
     let entries: GeneralIndexEntry[] | undefined;
     try { entries = parseGeneralDircV2Index(readFileSync(join(dirs.gitDir, 'index')), 'sha1'); } catch { return undefined; }
     if (entries === undefined || entries.some((e) => e.stage !== 0)) return undefined;
-    if (needsWindowsAttributes(dirs, canonicalCwd, [relPath], entries.map((e) => e.path))) return undefined;
+    if (userAttributesMayApply(canonicalCwd, dirs.commonDir) || needsWindowsAttributes(dirs, canonicalCwd, [relPath], entries.map((e) => e.path))) return undefined;
     const target = entries.find((e) => e.path === relPath);
     if (target === undefined || (target.mode !== 0o100644 && target.mode !== 0o100755)) return undefined;
     const blobBytes = readLooseBlobBytesInDirs(objectsDirs, target.oid.toString('hex'), 262_144);
@@ -6003,7 +6118,12 @@ function tryFastCheckoutOrSwitchSync(
   const dirs = resolveLocalGitDirsSync(cwd);
   if (dirs === undefined) return undefined;
   let canonicalCwd: string;
-  try { canonicalCwd = realpathSync(cwd); } catch { return undefined; }
+  try {
+    canonicalCwd = realpathSync(cwd);
+    if (!lstatSync(join(dirs.gitDir, 'HEAD')).isFile()) return undefined;
+  } catch {
+    return undefined;
+  }
   const isRoot = dirs.gitDir === dirs.commonDir
     ? basename(dirs.commonDir) === '.git' && dirname(dirs.commonDir) === canonicalCwd
     : lstatSync(join(canonicalCwd, '.git'), { throwIfNoEntry: false })?.isFile() === true;
@@ -6063,7 +6183,7 @@ function tryFastCheckoutOrSwitchSync(
   }
 
   if (createBranch !== undefined || track) return undefined;
-  if (!detach && targetArg === undefined) return undefined;
+  if (!detach && (targetArg === undefined || mayBeHeldByAnotherWorktree(dirs, targetArg))) return undefined;
   const currentHeadSha = tryResolveLooseCommitSync(canonicalCwd, 'HEAD');
   if (currentHeadSha === undefined) return undefined;
   if (repoFmt === 'sha256') {
@@ -6085,19 +6205,6 @@ function tryFastCheckoutOrSwitchSync(
     if (br === undefined || !isSimpleValidBranchName(br)) return undefined;
     const branchFile = join(dirs.commonDir, 'refs', 'heads', br);
     if (!statSync(branchFile, { throwIfNoEntry: false })?.isFile()) return undefined;
-    const wtBase = join(dirs.commonDir, 'worktrees');
-    if (statSync(wtBase, { throwIfNoEntry: false })?.isDirectory()) {
-      try {
-        for (const wtName of readdirSync(wtBase)) {
-          const wtDir = join(wtBase, wtName);
-          if (realpathSync(wtDir) === dirs.gitDir) continue;
-          const h = readFileSync(join(wtDir, 'HEAD'), 'utf8').replace(/\r?\n$/, '');
-          if (h === `ref: refs/heads/${br}`) return undefined;
-        }
-      } catch {
-        return undefined;
-      }
-    }
     try {
       const raw = readFileSync(branchFile, 'utf8').replace(/\r?\n$/, '');
       if (!/^[0-9a-f]{40}$/.test(raw)) return undefined;
@@ -6121,6 +6228,24 @@ function tryFastCheckoutOrSwitchSync(
     }
   }
 
+  if (!applyCleanTreeTransitionSync(canonicalCwd, dirs, objectsDirs, targetTree, cleanInfo, true)) return undefined;
+  try {
+    writeFileSync(join(dirs.gitDir, 'HEAD'), nextHeadContent);
+    return '';
+  } catch {
+    return undefined;
+  }
+}
+
+function applyCleanTreeTransitionSync(
+  canonicalCwd: string,
+  dirs: { readonly gitDir: string; readonly commonDir: string },
+  objectsDirs: readonly string[],
+  targetTree: string,
+  cleanInfo: { readonly diskFiles: ReadonlyMap<string, DiskFileEntry> },
+  allowControlChars: boolean,
+): boolean {
+  if (userAttributesMayApply(canonicalCwd, dirs.commonDir)) return false;
   const nextFiles: {
     readonly relPath: string;
     readonly pathBuf: Buffer;
@@ -6133,7 +6258,7 @@ function tryFastCheckoutOrSwitchSync(
   const walk = (oid: string, prefix: string): boolean => {
     visited += 1;
     if (visited > 128 || nextFiles.length > 64) return false;
-    const map = parseLooseTreeMapInDirs(objectsDirs, oid, true);
+    const map = parseLooseTreeMapInDirs(objectsDirs, oid, allowControlChars);
     if (map === undefined) return false;
     const seenLower = new Set<string>();
     for (const [name, entry] of map) {
@@ -6163,16 +6288,16 @@ function tryFastCheckoutOrSwitchSync(
     }
     return true;
   };
-  if (!walk(targetTree, '')) return undefined;
+  if (!walk(targetTree, '')) return false;
   const nextPathSet = new Set(nextFiles.map((f) => f.relPath));
   const nextDirSet = new Set(dirsToCreate);
   for (const oldPath of cleanInfo.diskFiles.keys()) {
-    if (nextDirSet.has(oldPath)) return undefined;
+    if (nextDirSet.has(oldPath)) return false;
   }
   for (const f of nextFiles) {
     let p = dirname(f.relPath);
     while (p !== '.' && p !== '') {
-      if (cleanInfo.diskFiles.has(p) && nextPathSet.has(p)) return undefined;
+      if (cleanInfo.diskFiles.has(p) && nextPathSet.has(p)) return false;
       p = dirname(p);
     }
   }
@@ -6206,10 +6331,9 @@ function tryFastCheckoutOrSwitchSync(
       entryBuffers.push(encodeStattedIndexEntry(st, targetMode, file.oidBuf, file.pathBuf, 20));
     }
     writeFileSync(join(dirs.gitDir, 'index'), Buffer.concat(serializeIndexV2(entryBuffers, 'sha1')));
-    writeFileSync(join(dirs.gitDir, 'HEAD'), nextHeadContent);
-    return '';
+    return true;
   } catch {
-    return undefined;
+    return false;
   }
 }
 
@@ -6745,6 +6869,7 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
       (rest.length === 2 && (rest[1] === '-A' || rest[1] === '.' || rest[1] === '--all'))
       || (rest.length === 3 && ((rest[1] === '--all' && rest[2] === '--') || (rest[1] === '-A' && rest[2] === '.')))
     );
+    if (userAttributesMayApply(canonicalCwd, dirs.commonDir, env)) return undefined;
     if (isStageAll) {
       return tryStageAllSync(canonicalCwd, dirs, env) ? '' : undefined;
     }
@@ -6764,47 +6889,9 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
   }
 
   if (sub === 'commit' && !env.GIT_AUTHOR_DATE && !env.GIT_COMMITTER_DATE) {
-    let quiet = false;
-    let allTracked = false;
-    let allowEmpty = false;
-    let noVerify = false;
-    let amend = false;
-    let message: string | undefined;
-    for (let i = 1; i < rest.length; i++) {
-      const arg = rest[i];
-      if (arg === undefined) return undefined;
-      if (arg === '-q' || arg === '--quiet') quiet = true;
-      else if (arg === '-a' || arg === '--all') allTracked = true;
-      else if (arg === '--allow-empty') allowEmpty = true;
-      else if (arg === '--amend') amend = true;
-      else if (arg === '-n' || arg === '--no-verify') noVerify = true;
-      else if (arg === '-m' || arg === '--message') {
-        if (message !== undefined) return undefined;
-        message = rest[++i];
-      } else if (arg.startsWith('--message=')) {
-        if (message !== undefined) return undefined;
-        message = arg.slice('--message='.length);
-      } else if (/^-[qamn]+$/.test(arg)) {
-        const flags = arg.slice(1);
-        const mPos = flags.indexOf('m');
-        if (mPos !== -1 && mPos !== flags.length - 1) return undefined;
-        if (flags.includes('q')) quiet = true;
-        if (flags.includes('a')) allTracked = true;
-        if (flags.includes('n')) noVerify = true;
-        if (mPos !== -1) {
-          if (message !== undefined) return undefined;
-          message = rest[++i];
-        }
-      } else {
-        return undefined;
-      }
-    }
-    if (message === undefined) return undefined;
-    const cleanMsg = message.endsWith('\n') ? message.slice(0, -1) : message;
-    if (
-      cleanMsg === '' || /[\0\r]/.test(cleanMsg) || cleanMsg.startsWith('\n')
-      || cleanMsg.endsWith('\n') || /[ \t]$/m.test(cleanMsg) || cleanMsg.includes('\n\n\n')
-    ) return undefined;
+    const commit = parseCommitArgs(rest, true);
+    if (commit === undefined) return undefined;
+    const { quiet, allTracked, allowEmpty, noVerify, amend, cleanMsg } = commit;
     const dirs = resolveLocalGitDirsSync(cwd);
     if (dirs === undefined) return undefined;
     let localCfg: string;
@@ -7378,89 +7465,8 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
           return undefined;
         }
       }
-      const nextFiles: {
-        readonly relPath: string;
-        readonly pathBuf: Buffer;
-        readonly exec: boolean;
-        readonly oidBuf: Buffer;
-        readonly bytes: Buffer;
-      }[] = [];
-      const dirsToCreate: string[] = [];
-      let visited = 0;
-      const walk = (oid: string, prefix: string): boolean => {
-        visited += 1;
-        if (visited > 128 || nextFiles.length > 64) return false;
-        const map = parseLooseTreeMapInDirs(objectsDirs, oid);
-        if (map === undefined) return false;
-        const seenLower = new Set<string>();
-        for (const [name, entry] of map) {
-          if (name === '.' || name === '..' || name === '.git' || name === '.gitignore' || name === '.gitattributes') return false;
-          if (isUnsafeWindowsEntry(name)) return false;
-          const lower = name.toLowerCase();
-          if (seenLower.has(lower)) return false;
-          seenLower.add(lower);
-          const rel = prefix === '' ? name : `${prefix}/${name}`;
-          if (entry.mode === '040000') {
-            dirsToCreate.push(rel);
-            if (!walk(entry.oid, rel)) return false;
-          } else if (entry.mode === '100644' || entry.mode === '100755') {
-            if (nextFiles.length >= 64) return false;
-            const bytes = readLooseBlobBytesInDirs(objectsDirs, entry.oid, 262_144);
-            if (bytes === undefined || bytes.length > 524_288) return false;
-            nextFiles.push({
-              relPath: rel,
-              pathBuf: Buffer.from(rel, 'utf8'),
-              exec: entry.mode === '100755',
-              oidBuf: Buffer.from(entry.oid, 'hex'),
-              bytes,
-            });
-          } else {
-            return false;
-          }
-        }
-        return true;
-      };
-      if (!walk(targetTree, '')) return undefined;
-      const nextPathSet = new Set(nextFiles.map((f) => f.relPath));
-      const nextDirSet = new Set(dirsToCreate);
-      for (const oldPath of cleanInfo.diskFiles.keys()) {
-        if (nextDirSet.has(oldPath)) return undefined;
-      }
-      for (const f of nextFiles) {
-        let p = dirname(f.relPath);
-        while (p !== '.' && p !== '') {
-          if (cleanInfo.diskFiles.has(p) && nextPathSet.has(p)) return undefined;
-          p = dirname(p);
-        }
-      }
-      nextFiles.sort((a, b) => Buffer.compare(a.pathBuf, b.pathBuf));
+      if (!applyCleanTreeTransitionSync(canonicalCwd, dirs, objectsDirs, targetTree, cleanInfo, false)) return undefined;
       try {
-        for (const oldPath of cleanInfo.diskFiles.keys()) {
-          if (!nextPathSet.has(oldPath)) {
-            unlinkSync(join(canonicalCwd, oldPath));
-            let parentRel = dirname(oldPath);
-            while (parentRel !== '.' && parentRel !== '') {
-              const absParent = join(canonicalCwd, parentRel);
-              if (readdirSync(absParent).length > 0) break;
-              rmdirSync(absParent);
-              parentRel = dirname(parentRel);
-            }
-          }
-        }
-        for (const d of dirsToCreate) mkdirSync(join(canonicalCwd, d), { recursive: true });
-        const entryBuffers: Buffer[] = [];
-        for (const file of nextFiles) {
-          const fullPath = join(canonicalCwd, file.relPath);
-          const prev = cleanInfo.diskFiles.get(file.relPath);
-          const targetMode = file.exec ? 0o100755 : 0o100644;
-          if (prev === undefined || prev.mode !== targetMode || !prev.oid.equals(file.oidBuf)) {
-            if (prev !== undefined && prev.mode !== targetMode) unlinkSync(fullPath);
-            writeFileSync(fullPath, file.bytes, { mode: file.exec ? 0o755 : 0o644 });
-          }
-          const st = lstatSync(fullPath, { bigint: true });
-          entryBuffers.push(encodeStattedIndexEntry(st, targetMode, file.oidBuf, file.pathBuf, 20));
-        }
-        writeFileSync(join(dirs.gitDir, 'index'), Buffer.concat(serializeIndexV2(entryBuffers, 'sha1')));
         mkdirSync(dirname(refUpdatePath), { recursive: true });
         writeFileSync(refUpdatePath, `${targetSha}\n`);
         return quiet ? '' : 'Fast-forward\n';
@@ -8443,6 +8449,7 @@ function tryCommitAllTrackedGeneralSync(
   let existing: GeneralIndexEntry[] | undefined;
   try { existing = parseGeneralDircV2Index(readFileSync(indexPath), repoFmt); } catch { return undefined; }
   if (existing === undefined || existing.some((e) => e.stage !== 0)) return undefined;
+  if (userAttributesMayApply(worktreeRoot, dirs.commonDir, ambientEnv())) return undefined;
   if (needsWindowsAttributes(dirs, worktreeRoot, existing.map((e) => e.path), existing.map((e) => e.path))) return undefined;
   const nextEntries: GeneralIndexEntry[] = [];
   const payloads: Buffer[] = [];
@@ -8584,7 +8591,7 @@ function trySwitchCleanLooseTreeGeneralSync(
     try { writeFileSync(join(dirs.gitDir, 'HEAD'), nextHeadContent); return ''; } catch { return undefined; }
   }
   const targetFlat = flattenLooseGeneralTreeSync(objectsDirs, targetTree, repoFmt);
-  if (needsWindowsAttributes(dirs, canonicalCwd, [])) return undefined;
+  if (userAttributesMayApply(canonicalCwd, dirs.commonDir) || needsWindowsAttributes(dirs, canonicalCwd, [])) return undefined;
   if (targetFlat === undefined || [...targetFlat.values()].some((e) => e.mode !== 0o100644 && e.mode !== 0o100755)) {
     return undefined;
   }
@@ -8626,6 +8633,7 @@ function tryWriteExtendedSnapshotTreeAndIndexSync(
   indexOutPath: string | undefined,
 ): string | undefined {
   if (!isSystemGitActive()) return undefined;
+  if (userAttributesMayApply(worktreeRoot, dirs.commonDir, ambientEnv())) return undefined;
   const existing = rawIndex === null ? [] : parseGeneralDircV2Index(rawIndex, 'sha1');
   if (existing === undefined || existing.some((e) => e.stage !== 0 || e.mode === 0o160000)) return undefined;
   const precompose = process.platform === 'darwin' && !/^\s*precomposeunicode\s*=\s*false\s*$/im.test(localCfg);
@@ -10120,7 +10128,7 @@ function tryExecExtendedWave8GitSubcommandSync(
         const headFlat = headTreeSha === undefined ? undefined : flattenLooseGeneralTreeSync(objectsDirs, headTreeSha, repoFmt);
         const otherFlat = otherTreeSha === undefined ? undefined : flattenLooseGeneralTreeSync(objectsDirs, otherTreeSha, repoFmt);
         if (headFlat === undefined || otherFlat === undefined) return undefined;
-        if ([...otherFlat.values()].some((e) => e.mode !== 0o100644 && e.mode !== 0o100755)) return undefined;
+        if (userAttributesMayApply(canonicalCwd, dirs.commonDir) || [...otherFlat.values()].some((e) => e.mode !== 0o100644 && e.mode !== 0o100755)) return undefined;
         try {
           for (const oldPath of headFlat.keys()) {
             if (!otherFlat.has(oldPath)) {
