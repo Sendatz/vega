@@ -1,15 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join, delimiter } from 'node:path';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import type test from 'node:test';
 import { isDeepStrictEqual } from 'node:util';
-import { evalSimpleGhShimInProcess, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
+import { inProcessCliWorkExecutor, initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { linkHostTools } from './host-tools.test.fixture.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync } from './core/git.js';
+import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { defaultWorkStorePath } from './core/work.js';
+import { immediateWorkExecResult, markImmediateWorkExecutor, type WorkExecutor } from './runners/work.js';
 import type { WorkStage, WorkStore } from './types.js';
 
 export interface ModelState {
@@ -35,27 +36,36 @@ export interface Step<State> {
   readonly state: State;
 }
 
-let sharedModelTraceGhShim: string | undefined;
+interface GhRefs {
+  readonly trunk: string;
+  readonly head: string;
+}
 
-function getSharedModelTraceGhShim(): string {
-  if (sharedModelTraceGhShim !== undefined) return sharedModelTraceGhShim;
-  const dir = mkdtempSync(join(tmpdir(), 'svega-model-trace-gh-'));
-  process.once('exit', () => {
-    try { rmSync(dir, { recursive: true, force: true }); } catch {}
-  });
-  const shim = join(dir, 'gh');
-  writeFileSync(shim, `#!/bin/sh
-set -eu
-bin_dir="\${0%/*}"
-{
-  read -r trunk || [ -n "$trunk" ]
-  read -r expected_head || [ -n "$expected_head" ]
-} < "$bin_dir/gh-state"
-echo "example/repo"
-exit 1
-`, { mode: 0o755 });
-  sharedModelTraceGhShim = shim;
-  return shim;
+function ghReply(args: readonly string[], { trunk, head }: GhRefs): unknown {
+  const asks = (...expected: string[]) => isDeepStrictEqual(args, expected);
+  if (asks('repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url')) {
+    return {
+      nameWithOwner: 'example/repo',
+      defaultBranchRef: { name: 'main', target: { oid: trunk } },
+      url: 'https://github.com/example/repo',
+    };
+  }
+  if (asks('pr', 'view', '42', '--json', 'state,mergedAt,baseRefName,headRefOid,baseRefOid')) {
+    return { state: 'OPEN', mergedAt: null, baseRefName: 'main', headRefOid: head, baseRefOid: trunk };
+  }
+  if (asks('pr', 'view', 'svega/task-1', '--json', 'number,state,headRefOid')
+    || asks('pr', 'view', 'svega/task-1', '--json', 'number,state,headRefOid,mergedAt,mergeCommit,statusCheckRollup')) {
+    return {
+      number: 42,
+      state: 'OPEN',
+      baseRefName: 'main',
+      baseRefOid: trunk,
+      headRefName: 'svega/task-1',
+      headRefOid: head,
+      statusCheckRollup: [{ __typename: 'CheckRun', name: 'unit', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+    };
+  }
+  return requiredCiFixture(args, { repo: 'example/repo', branch: 'main', trunk, head });
 }
 
 export const predicted: readonly Step<ModelState>[] = [
@@ -131,8 +141,7 @@ export async function makeTaskFixture(t: test.TestContext, options?: { readonly 
   const home = join(root, 'home');
   const bin = join(root, 'bin');
   const temp = join(root, 'tmp');
-  const ghBin = join(root, 'gh-bin');
-  for (const dir of [home, bin, temp, ghBin]) mkdirSync(dir);
+  for (const dir of [home, bin, temp]) mkdirSync(dir);
 
   const tools = linkHostTools(bin);
   const env: NodeJS.ProcessEnv = {
@@ -159,8 +168,8 @@ export async function makeTaskFixture(t: test.TestContext, options?: { readonly 
     ].join('\n'),
   }, 'init');
 
-  const run = async (args: readonly string[], runEnv: NodeJS.ProcessEnv) => {
-    const res = await runCliInProcess(['--cwd', repo, '--home', home, ...args], { cwd: repo, env: runEnv, timeoutMs: 60_000 });
+  const run = async (args: readonly string[], workExecutor: WorkExecutor) => {
+    const res = await runCliInProcess(['--cwd', repo, '--home', home, ...args], { cwd: repo, env, timeoutMs: 60_000, workExecutor });
     if (res.code !== 0) {
       throw Object.assign(new Error(`svega exited with ${res.code}: ${res.stderr}`), res);
     }
@@ -168,33 +177,48 @@ export async function makeTaskFixture(t: test.TestContext, options?: { readonly 
   };
 
   const svega = async (...args: string[]) => {
-    await run(args, env);
+    await run(args, inProcessCliWorkExecutor);
   };
 
-  const probeEnv: NodeJS.ProcessEnv = { ...env, PATH: `${ghBin}${delimiter}${env.PATH}` };
-  symlinkSync(getSharedModelTraceGhShim(), join(ghBin, 'gh'));
   const checkMergeAction = (stdout: string) => (JSON.parse(stdout) as { readonly impact?: { readonly action: string } }).impact?.action;
   let numericProjectionChecked = options?.checkGhProjection !== true;
   const cachedCommonDir = realpathSync(join(repo, '.git'));
   const cachedStorePath = defaultWorkStorePath(resolveRepoStateDir(cachedCommonDir, env));
 
+  let ghRefs: GhRefs = { trunk: '', head: '' };
+  const runGh = (ghCwd: string, args: readonly string[]) => {
+    const head = tryResolveLooseHeadSync(ghCwd) ?? git(ghCwd, 'rev-parse', 'HEAD');
+    if (head !== ghRefs.head) return { status: 1, stdout: '', stderr: `head mismatch: ${head} != ${ghRefs.head}\n` };
+    const reply = ghReply(args, ghRefs);
+    return reply === undefined
+      ? { status: 1, stdout: '', stderr: `Unexpected gh invocation: ${args.join(' ')}\n` }
+      : { status: 0, stdout: `${JSON.stringify(reply)}\n`, stderr: '' };
+  };
+  const probeExecutor = markImmediateWorkExecutor((command, args, execOptions) => {
+    if (command !== 'gh') return inProcessCliWorkExecutor(command, args, execOptions);
+    const { status, stdout, stderr } = runGh(execOptions.cwd, args);
+    return immediateWorkExecResult({
+      exitCode: status,
+      signal: null,
+      timedOut: false,
+      stdout: Buffer.from(stdout),
+      stderr: Buffer.from(stderr),
+      durationMs: 0,
+    });
+  });
+
   const ghOk = (ghCwd: string, args: readonly string[]): string => {
-    const res = evalSimpleGhShimInProcess(ghBin, args, ghCwd, probeEnv);
+    const res = runGh(ghCwd, args);
     assert.equal(res.status, 0, res.stderr);
     return res.stdout;
   };
   const ghFail = (ghCwd: string, args: readonly string[]): void => {
-    const res = evalSimpleGhShimInProcess(ghBin, args, ghCwd, probeEnv);
+    const res = runGh(ghCwd, args);
     assert.notEqual(res.status, 0);
   };
 
-  let lastWrittenGhState = '';
   const mergeAllowed = async (headSha: string, ghCwd: string, trunkShaForGh: string) => {
-    const nextGhState = `${trunkShaForGh}\n${headSha}\n`;
-    if (nextGhState !== lastWrittenGhState) {
-      writeFileSync(join(ghBin, 'gh-state'), nextGhState);
-      lastWrittenGhState = nextGhState;
-    }
+    ghRefs = { trunk: trunkShaForGh, head: headSha };
     if (!numericProjectionChecked) {
       const trunk = trunkShaForGh;
       assert.deepEqual(JSON.parse(ghOk(ghCwd, ['repo', 'view', '--json', 'defaultBranchRef,nameWithOwner,url'])), {
@@ -253,7 +277,7 @@ export async function makeTaskFixture(t: test.TestContext, options?: { readonly 
       numericProjectionChecked = true;
     }
     try {
-      const { stdout } = await run(['task', 'check-merge', 'task-1', '--json'], probeEnv);
+      const { stdout } = await run(['task', 'check-merge', 'task-1', '--json'], probeExecutor);
       assert.equal(checkMergeAction(stdout), 'merge');
       return true;
     } catch (error) {
@@ -279,13 +303,26 @@ export async function makeTaskFixture(t: test.TestContext, options?: { readonly 
     return index;
   };
 
+  let worktreeGitDir: string | undefined;
+  const readHead = (worktree: string): string => {
+    if (worktreeGitDir === undefined) {
+      const link = readFileSync(join(worktree, '.git'), 'utf8').trim();
+      assert.ok(link.startsWith('gitdir: '), `unexpected worktree link ${link}`);
+      worktreeGitDir = resolve(worktree, link.slice('gitdir: '.length));
+    }
+    const head = readFileSync(join(worktreeGitDir, 'HEAD'), 'utf8').trim();
+    return head.startsWith('ref: ')
+      ? readFileSync(join(cachedCommonDir, head.slice('ref: '.length)), 'utf8').trim()
+      : head;
+  };
+
   let cachedWorktreeRoot: string | undefined;
   const trace: Step<SavedState>[] = [];
   const observe = async (action: string) => {
     const item = savedItem();
     cachedWorktreeRoot = item.binding.worktreeRoot;
     if (heads.length === 0) heads.push(item.binding.baseSha);
-    const headSha = tryResolveLooseHeadSync(item.binding.worktreeRoot) ?? git(item.binding.worktreeRoot, 'rev-parse', 'HEAD');
+    const headSha = readHead(item.binding.worktreeRoot);
     trace.push({
       action,
       state: {
