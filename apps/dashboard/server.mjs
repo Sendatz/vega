@@ -6,6 +6,7 @@ import { createAI, routeForOperation, validReviewTranslation } from "./ai.mjs";
 import { statusSeries } from "./status.mjs";
 import { createPullRequestReader } from "./pr.mjs";
 import { ciTimings, createJobTimingReader, createTimingReader } from "./timings.mjs";
+import { createRunRecovery } from "./timing-runs.mjs";
 import { parseRange } from "./time-range.mjs";
 import { translateTasks, fillTranslations } from "./translate.mjs";
 import { health } from "./health.mjs";
@@ -204,15 +205,22 @@ export async function collector(cwd, env = process.env) {
     return env.VEGA_SWR === "1" || (v2 && windows.length) ? local : pending;
   }
 
+  const listGitHub = async (args) => JSON.parse(
+    await command("gh", [...args, "--repo", repo, "--limit", String(githubLimit)]),
+  );
+  const runListArgs = ({ branch, window }) => [
+    "run", "list", "--branch", branch, "--event", "push", "--created", window,
+    "--json", "workflowName,headSha,conclusion,status,createdAt,updatedAt,startedAt,databaseId,attempt",
+  ];
+  const recoverRuns = createRunRecovery((query) => listGitHub(runListArgs(query)), { limit: githubLimit });
+
   async function sync(window, ci) {
     await nextTurn();
     const warnings = [];
     let truncated = false;
     async function fetchRows(args, label) {
       try {
-        const rows = JSON.parse(
-          await command("gh", [...args, "--repo", repo, "--limit", String(githubLimit)]),
-        );
+        const rows = await listGitHub(args);
         if (!Array.isArray(rows)) throw new Error();
         if (rows.length >= githubLimit) {
           truncated = true;
@@ -244,18 +252,7 @@ export async function collector(cwd, env = process.env) {
         "GitHub PR",
       ),
       fetchRows(
-        [
-          "run",
-          "list",
-          "--branch",
-          ci.branch,
-          "--event",
-          "push",
-          "--created",
-          window,
-          "--json",
-          "workflowName,headSha,conclusion,status,createdAt,updatedAt,startedAt,databaseId,attempt",
-        ],
+        runListArgs({ branch: ci.branch, window }),
         "GitHub CI",
       ),
       fetchRows(
@@ -274,6 +271,7 @@ export async function collector(cwd, env = process.env) {
       closed,
       prs,
       runs: runRows?.filter((r) => r.workflowName === ci.workflowName) ?? null,
+      runQuery: { ...ci, window },
       warnings,
       truncated,
       truncatedFeeds: {
@@ -565,7 +563,7 @@ export async function collector(cwd, env = process.env) {
   collect.v2 = async (range, refreshSeconds = 60, force = false, { relative = false, settings, timings = false, jobs = false, batch } = {}) => {
     if (jobs) {
       settings ??= await repoSettings.get();
-      const fetched = await snapshot({ ...range, now: Date.now(), interval: refreshMs(refreshSeconds), force, settings, v2: true, jobs });
+      const fetched = await recoverRuns(await snapshot({ ...range, now: Date.now(), interval: refreshMs(refreshSeconds), force, settings, v2: true, jobs }));
       const result = await readJobTimings(fetched, range, batch);
       return {
         stamp: createHash("sha256").update(JSON.stringify(result)).digest("hex"),
@@ -575,7 +573,7 @@ export async function collector(cwd, env = process.env) {
     if (timings) {
       settings ??= await repoSettings.get();
       const [fetched, localTimings] = await Promise.all([
-        snapshot({ ...range, now: Date.now(), interval: refreshMs(refreshSeconds), force, settings, v2: true, timings }),
+        snapshot({ ...range, now: Date.now(), interval: refreshMs(refreshSeconds), force, settings, v2: true, timings }).then(recoverRuns),
         readTimings(),
       ]);
       return {
