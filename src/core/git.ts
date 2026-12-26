@@ -5709,9 +5709,10 @@ function inspectWorktreeConfigSafetySync(
       ? new RegExp(String.raw`${unsafeSharedConfig}|^\s*objectformat\s*=(?!\s*(?:sha1|sha256)[ \t]*$)`, 'im')
       : unsafeLocalTreeConfig);
   if (localCfg === '' || unsafeCfgPattern.test(localCfg)) return unsafe;
+  const userDir = env.XDG_CONFIG_HOME || `${home}/.config`;
   const globalPaths = env.GIT_CONFIG_GLOBAL !== undefined
     ? (env.GIT_CONFIG_GLOBAL === '/dev/null' || env.GIT_CONFIG_GLOBAL === '' ? [] : [env.GIT_CONFIG_GLOBAL])
-    : [join(home, '.gitconfig'), join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'git', 'config')];
+    : [`${home}/.gitconfig`, `${userDir}/git/config`];
   for (const gp of globalPaths) {
     const g = inspectGlobalConfigChainSync(gp, home);
     if (!g.safeNoExcludes) return unsafe;
@@ -5726,12 +5727,15 @@ function inspectWorktreeConfigSafetySync(
     if (cachedSysGitattributesExists) return unsafe;
   }
   if (!ignoreContentFilters && env.GIT_CONFIG_GLOBAL !== '/dev/null' && env.GIT_ATTR_NOSYSTEM !== '1') {
-    const xdgAttr = join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'git', 'attributes');
-    if (statSync(xdgAttr, { throwIfNoEntry: false }) !== undefined) return unsafe;
+    if (statSync(`${userDir}/git/attributes`, { throwIfNoEntry: false }) !== undefined) return unsafe;
   }
-  if (env.GIT_CONFIG_GLOBAL !== '/dev/null' && !hasGlobalIgnore) {
-    const xdgIgnore = join(env.XDG_CONFIG_HOME ?? join(home, '.config'), 'git', 'ignore');
-    if (statSync(xdgIgnore, { throwIfNoEntry: false }) !== undefined) hasGlobalIgnore = true;
+  const hasProfile = env.GIT_CONFIG_GLOBAL !== '/dev/null' || env.HOME !== undefined || Boolean(env.XDG_CONFIG_HOME);
+  if (hasProfile && !hasGlobalIgnore) {
+    try {
+      hasGlobalIgnore = !isAbsolute(userDir) || statSync(`${userDir}/git/ignore`, { throwIfNoEntry: false }) !== undefined;
+    } catch {
+      hasGlobalIgnore = true;
+    }
   }
   const checkSparse = !(env.GIT_CONFIG_GLOBAL === '/dev/null' && env.GIT_CONFIG_NOSYSTEM === '1' && !/sparsecheckout/i.test(localCfg));
   let hasLocalExclude = false;
