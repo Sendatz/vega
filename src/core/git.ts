@@ -9410,6 +9410,7 @@ function tryExtendedAddSync(
   const ignoredTrackedDirs = new Set([...trackedDirs].filter((dir) => dir !== '.' && ignoreMatcher(dir, true)));
   const parentsOf = (path: string): string[] => path.split('/').slice(0, -1).map((_, depth, parts) => parts.slice(0, depth + 1).join('/'));
   const gitlinks = new Set(existing.filter((e) => e.mode === 0o160000).map((e) => e.path));
+  const trackedFiles = new Set(existing.filter((e) => e.mode !== 0o160000).map((e) => e.path));
   const trackedParents = new Set(existing.flatMap((e) => parentsOf(e.path)));
 
   const payloads: Buffer[] = [];
@@ -9418,7 +9419,7 @@ function tryExtendedAddSync(
     if (aborted) return;
     const full = relPath === '.' ? worktreeRoot : join(worktreeRoot, relPath);
     const st = lstatSync(full, { throwIfNoEntry: false });
-    if (needsDirectory && !(st?.isDirectory() ?? trackedParents.has(relPath))) { aborted = true; return; }
+    if (needsDirectory && (trackedFiles.has(relPath) || !(st?.isDirectory() ?? trackedParents.has(relPath)))) { aborted = true; return; }
     const isNested = relPath !== '.' && st?.isDirectory() === true && lstatSync(join(full, '.git'), { throwIfNoEntry: false }) !== undefined;
     if (
       parentsOf(relPath).some((parent) => gitlinks.has(parent))

@@ -63,6 +63,24 @@ test('a trailing slash on anything but a directory declines the whole add before
   refuse(repo, index, '--', 'tracked/one.txt//', 'new.txt');
 });
 
+test('a trailing slash on a tracked file replaced by a directory declines the whole add', (t) => {
+  const { repo, index } = makeRepo(t);
+  writeFileSync(join(repo, 'new.txt'), 'new\n');
+  rmSync(join(repo, 'valid.txt'));
+  mkdirSync(join(repo, 'valid.txt'));
+
+  refuse(repo, index, '--', 'valid.txt/');
+  refuse(repo, index, '-f', '--', 'valid.txt//');
+  refuse(repo, index, '--', 'new.txt', 'valid.txt/');
+  refuse(repo, index, '-f', '--', 'new.txt', 'valid.txt/');
+  refuse(repo, index, '--', 'valid.txt/', 'new.txt');
+  refuse(repo, index, '--', 'valid.txt', 'valid.txt/');
+
+  writeFileSync(join(repo, 'valid.txt', 'inner.txt'), 'inner\n');
+  refuse(repo, index, '--', 'valid.txt/');
+  refuse(repo, index, '-f', '--', 'new.txt', 'valid.txt//');
+});
+
 test('a trailing slash on an existing or removed tracked directory stays in process', (t) => {
   const { repo, index } = makeRepo(t);
   writeFileSync(join(repo, 'tracked', 'three.txt'), 'three\n');
