@@ -90,6 +90,8 @@
 
 .timing-controls { margin-block: 8px; }
 .timing-controls select { max-width: 100%; min-height: 36px; }
+.timing-progress { display: block; width: min(100%, 320px); height: 8px; margin-block: 4px 8px; accent-color: var(--accent); }
+.timing-collection { flex-basis: 100%; min-height: 3em; color: var(--ink-secondary); }
 .timing-legend span { display: inline-flex; align-items: center; gap: 6px; }
 .timing-legend i { width: 10px; height: 10px; border-radius: 2px; }
 .timing-legend .timing-gradient { width: 60px; border: 1px solid var(--border-subtle); }

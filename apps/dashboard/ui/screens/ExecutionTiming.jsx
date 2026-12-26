@@ -1,6 +1,6 @@
 import { CardLayoutContent, CardTitle } from "../components/CardLayout.jsx";
 import { useLoadingHeight } from "../use-loading-height.js";
-import { useEffect, useId, useMemo, useState } from "react";
+import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useApi } from "../app-context.jsx";
 import TimingDistribution, { actionsRunUrl } from "./TimingDistribution.jsx";
 import TimeChart from "../charts/TimeChart.jsx";
@@ -30,34 +30,50 @@ function shownOs(data) {
   return declared || measured || data?.coverage?.preStartCancelled?.windows > 0 ? allOs : pairedOs;
 }
 
-function JobCoverage({ data, osMap, measure, loading, collecting, onLoad, onPause }) {
+function collectionNote({ pending, deferred }, { paused, stopped }, loading, requestFailed) {
+  if (requestFailed) return "最新の取得に失敗したため、自動取得を停止しました。前回の結果を表示しています。";
+  if (stopped) return "自動取得を停止しました。ボタンから再試行できます。";
+  if (!pending) return null;
+  if (paused) return "自動取得は一時停止中です。";
+  if (loading) return "取得中…";
+  return deferred ? "ほかの取得を待っています。約5秒後に再試行します。" : "約5秒後に続きを自動取得します。";
+}
+
+function JobCoverage({ data, osMap, measure, loading, requestFailed, collection, onLoad, onPause }) {
   const { coverage, canLoad } = data;
+  const halted = collection.stopped || requestFailed;
+  const note = collectionNote(coverage, collection, loading, requestFailed);
   const { source, total, fetched, pending, failed, partial, missing, missingByMetric, preStartCancelled, batchSize } = coverage;
   const missingFor = (os) => (measure ? missingByMetric?.[os + measure] : missing[os]) ?? 0;
   const systems = Object.entries(osMap);
+  const percent = Math.floor(fetched / total * 100);
   return (
     <div className="timing-definitions">
       <p role="status">
         {source === "unavailable" ? "GitHub Actions の実行一覧を取得できませんでした。" : <>
           ワークフロー {fetched} / {total} 件取得
+          {total > 0 ? <>（{source === "limited" && "把握済みの実行の "}{percent}%）</> : <> · 対象の完了済みワークフローなし</>}
           {pending > 0 && <> · 未取得 {pending} 件</>}
           {failed > 0 && <> · 取得不可 {failed} 件</>}
           {partial > 0 && <> · 一部取得 {partial} 件（ジョブは先頭100件まで。欠損・無効な計測を除外）</>}
-          {source === "limited" && <> · 実行一覧は取得上限の1,000件まで</>}
+          {source === "limited" && <> · 実行一覧は不完全です（期間内のすべての実行を含みません）</>}
           {systems.some(([os]) => missingFor(os) > 0) && <> · 対象ジョブの計測なし {systems.map(([os, { label }]) => label + " " + missingFor(os) + " 件").join(" / ")}</>}
           {systems.some(([os]) => preStartCancelled?.[os] > 0) && <> · 開始前キャンセル
             {systems.filter(([os]) => preStartCancelled[os] > 0).map(([os, { label }]) => " " + label + " " + preStartCancelled[os] + " 件").join("")}
           </>}
         </>}
       </p>
-      {canLoad && <div className="timing-controls">
-        {collecting ? <button type="button" onClick={onPause}>取得を一時停止</button> :
-          <button type="button" disabled={loading} onClick={onLoad}>
-            {pending ? "残りを取得" : "取得できなかった実行を再試行"}
-          </button>}
+      {source !== "unavailable" && total > 0 && <progress className="timing-progress" aria-label="CI ジョブ詳細の取得状況" max={total} value={fetched} />}
+      {(canLoad || requestFailed) && <div className="timing-controls">
+        <button type="button" disabled={loading} onClick={onLoad}>
+          {pending ? "残りを取得" : "取得できなかった実行を再試行"}
+        </button>
+        {pending > 0 && !collection.paused && !halted && <button type="button" onClick={onPause}>取得を一時停止</button>}
         <small>1回につき最大 {batchSize} ワークフロー</small>
         {failed > 0 && <small>取得に失敗した実行は30秒後に再試行できます。</small>}
+        {note && <small className="timing-collection" role={halted ? "status" : undefined}>{note}</small>}
       </div>}
+      {coverage.cacheUnavailable && <p>取得結果を保存できないため、一時的にメモリー上で保持しています。</p>}
       <details>
         <summary>集計の定義</summary>
         <p>各ワークフローの最終試行にある check ジョブを比較します。実行時間はジョブの開始から完了までの経過時間です。開始待ちはジョブ作成から開始までの推定値で、未割り当てのキャンセルは完了までを含めます。npm run check は該当ステップの開始から完了までの実測値です。時間は CPU 時間と異なります。横軸はワークフローの完了時刻（最終更新）です。</p>
@@ -145,7 +161,15 @@ function RecentRuns({ runs, repo }) {
 const views = [["trend", "推移"], ["scatter", "散布図"], ["heatmap", "ヒートマップ"]];
 const metricOrder = ["ci", "test", "gate", "wait"];
 
+const automaticDelayMs = 5000;
 const jobBatchId = () => crypto.getRandomValues(new Uint32Array(4)).join("-");
+const pageVisible = () => document.visibilityState !== "hidden";
+function watchVisibility(notify) {
+  document.addEventListener("visibilitychange", notify);
+  return () => document.removeEventListener("visibilitychange", notify);
+}
+const batchFailed = ({ pending, fetched, failed, deferred }, baseline) =>
+  !deferred && (failed > baseline.failed || (pending > 0 && fetched <= baseline.fetched));
 
 export function ExecutionTiming({ query, repo, overviewHref }) {
   const [view, setView] = useChartPref("executionTimingView", "trend", (value) => views.some(([id]) => id === value));
@@ -157,30 +181,43 @@ export function ExecutionTiming({ query, repo, overviewHref }) {
   const params = new URLSearchParams(query);
   const rangeKey = JSON.stringify(["from", "to", "minutes"].map((key) => params.get(key)));
   const initialBatch = useMemo(() => jobs ? jobBatchId() : null, [jobs, rangeKey]);
-  const [jobRequest, setJobRequest] = useState(null);
-  const activeRequest = initialBatch && jobRequest?.initialBatch === initialBatch ? jobRequest : null;
-  const sweep = activeRequest?.sweep;
+  const [storedCollection, setCollection] = useState(null);
+  const collection = storedCollection?.initialBatch === initialBatch ? storedCollection : {
+    initialBatch, batch: initialBatch, baseline: { fetched: 0, failed: Infinity }, paused: false, stopped: false,
+  };
+  const visible = useSyncExternalStore(watchVisibility, pageVisible);
+  const dueAt = useRef(null);
   const timing = useApi("/api/v2/timings", distribution || jobs ? {
     ...Object.fromEntries(params),
     ...(distribution ? { distribution: "1" } : {}),
     ...(jobs ? { jobs: "os" } : {}),
-  } : query, { requestParams: jobs ? { batch: activeRequest?.batch ?? initialBatch } : undefined });
+  } : query, { requestParams: jobs ? { batch: collection.batch } : undefined });
   const coverage = jobs ? timing.current?.coverage : null;
+  const collect = (prefix) => setCollection({
+    initialBatch, batch: prefix + jobBatchId(), paused: false, stopped: false,
+    baseline: { fetched: coverage?.fetched ?? 0, failed: coverage?.failed ?? Infinity },
+  });
+  const collectNow = () => collect("");
   useEffect(() => {
-    if (!sweep || timing.loading) return undefined;
-    if (timing.status !== "ready" || !coverage?.pending ||
-        coverage.fetched <= sweep.fetched || coverage.failed > sweep.failed) {
-      setJobRequest({ ...activeRequest, sweep: null });
+    if (!jobs || timing.loading || !collection.baseline) return;
+    const stopped = timing.status !== "ready" || !coverage || batchFailed(coverage, collection.baseline);
+    setCollection({ ...collection, baseline: null, stopped });
+  }, [collection, coverage, jobs, timing.loading, timing.status]);
+  const automatic = visible && !collection.baseline && !collection.paused && !collection.stopped && coverage?.pending > 0;
+  useEffect(() => {
+    if (!automatic) {
+      dueAt.current = null;
       return undefined;
     }
-    const next = setTimeout(() => setJobRequest({
-      initialBatch, batch: jobBatchId(), sweep: coverage,
-    }), 250);
+    if (timing.status !== "ready") return undefined;
+    dueAt.current ??= Date.now() + automaticDelayMs;
+    const next = setTimeout(() => collect("auto-"), Math.max(0, dueAt.current - Date.now()));
     return () => clearTimeout(next);
-  }, [activeRequest, coverage, initialBatch, sweep, timing.loading, timing.status]);
+  }, [automatic, collection, coverage, timing.status]);
   const [percentile, setPercentile] = useChartPref("executionTimingPercentile", "p50", (value) => value === "p50" || value === "p95");
   const heading = useId();
-  const unavailable = timing.status === "missing" || timing.status === "error" || (jobs && timing.status === "ready" && !coverage);
+  const requestFailed = timing.status === "missing" || timing.status === "error";
+  const unavailable = !coverage && (requestFailed || (jobs && timing.status === "ready"));
   const data = timing.fresh && !unavailable && (!jobs || coverage) ? timing.data : null;
   const jobOs = jobs ? shownOs(data) : undefined;
   const displayedMetrics = jobs ? Object.fromEntries(Object.entries(jobOs).map(([id, { color, label }]) =>
@@ -208,10 +245,13 @@ export function ExecutionTiming({ query, repo, overviewHref }) {
           {Object.entries(jobMeasures).map(([suffix, label]) => <option key={suffix} value={suffix}>{label}</option>)}
         </select>}
       </div>}
-      {data?.coverage && <JobCoverage data={data} osMap={shownOs(data)} measure={measure} loading={timing.loading} collecting={Boolean(sweep)}
-        onLoad={() => setJobRequest({ initialBatch, batch: jobBatchId(), sweep: coverage.pending ? coverage : null })}
-        onPause={() => setJobRequest({ ...activeRequest, sweep: null })}
+      {data?.coverage && <JobCoverage data={data} osMap={shownOs(data)} measure={measure} loading={timing.loading}
+        requestFailed={requestFailed} collection={collection} onLoad={collectNow}
+        onPause={() => setCollection({ ...collection, paused: true })}
       />}
+      {jobs && unavailable && <div className="timing-controls">
+        <button type="button" onClick={collectNow}>実行時間を再取得</button>
+      </div>}
       {data ? <Summary data={data} displayedMetrics={displayedMetrics} jobMeasure={jobs ? measure : undefined} /> : (
         <p role="status">{unavailable ? "実行時間を取得できませんでした。" : "実行時間を読み込み中…"}</p>
       )}

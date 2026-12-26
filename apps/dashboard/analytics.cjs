@@ -1814,6 +1814,7 @@ for (const [engine, width] of [["chromium", 1440], ["webkit", 320], ["webkit", 3
     await scope.selectOption("os");
     const trendId = "execution-timing-jobs";
     await plot(page, trendId).locator("canvas").waitFor();
+    await page.getByRole("button", { name: "取得を一時停止" }).click();
     assert.deepEqual((await seriesData(page, trendId)).map(({ name }) => name), ["macOS 実行時間", "Ubuntu 実行時間"]);
     const measure = page.getByRole("combobox", { name: "CI ジョブの時間指標" });
     assert.equal(await measure.inputValue(), "");
@@ -2113,6 +2114,141 @@ for (const [engine, width] of [["chromium", 1440], ["webkit", 320], ["webkit", 3
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   });
 }
+
+async function openCollection(f, steps, total = 10) {
+  const { buildTimings } = await import("./timings.mjs");
+  const to = Math.floor(f.now / 3600000) * 3600000;
+  const from = to - 18 * 3600000;
+  const page = await f.browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(7000);
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now() + 1000));
+  await page.addInitScript(() => {
+    window.hiddenForTest = false;
+    Object.defineProperty(document, "hidden", { get: () => window.hiddenForTest });
+    Object.defineProperty(document, "visibilityState", { get: () => window.hiddenForTest ? "hidden" : "visible" });
+  });
+  const state = { steps, total };
+  const tokens = new Set();
+  await page.route("**/api/v2/timings?*", (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    const jobs = params.get("jobs") === "os";
+    if (jobs) tokens.add(params.get("batch"));
+    const step = jobs ? state.steps[Math.min(tokens.size, state.steps.length) - 1] : undefined;
+    if (step === null) return route.fulfill({ status: 500 });
+    const coverage = jobs ? { total: state.total, failed: 0, partial: 0, source: "available", batchSize: 4,
+      missing: { macos: 0, ubuntu: 0 }, preStartCancelled: { macos: 0, ubuntu: 0 }, ...step } : undefined;
+    if (coverage) coverage.pending = coverage.total - coverage.fetched - coverage.failed;
+    return route.fulfill({ json: buildTimings({ samples: [], warnings: [], from, to, step: params.get("step"), coverage,
+      canLoad: coverage?.pending > 0 || coverage?.failed > 0, includeDistribution: params.get("distribution") === "1" }) });
+  });
+  await page.goto(f.base + `?refresh=0#/analytics?section=timing&from=${from}&to=${to}&step=1h`);
+  const scope = page.getByRole("combobox", { name: "実行時間の集計対象" });
+  await scope.waitFor();
+  const settle = () => page.evaluate(() => fetch("/api/v2/meta").then(({ status }) => status));
+  return {
+    page, state, tokens, scope,
+    load: page.getByRole("button", { name: "残りを取得" }),
+    pause: page.getByRole("button", { name: "取得を一時停止" }),
+    fetched: (count) => page.getByText(`${count} / ${state.total} 件取得`).waitFor(),
+    async advance(ms) {
+      await settle();
+      await page.clock.fastForward(ms);
+      await settle();
+    },
+    setHidden: (hidden) => page.evaluate((value) => {
+      window.hiddenForTest = value;
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden),
+  };
+}
+
+test("CI job details collect automatically in paced batches and resume for new runs", async (t) => {
+  const f = await startDashboard(t);
+  const { page, state, tokens, scope, pause, fetched, advance } = await openCollection(f, [{ fetched: 4 }, { fetched: 8 }, { fetched: 10 }]);
+  await advance(50_000);
+  assert.equal(tokens.size, 0);
+  await scope.selectOption("os");
+  await fetched(4);
+  await pause.waitFor();
+  await page.getByText(/4 \/ 10 件取得（40%） · 未取得 6 件/).waitFor();
+  const progress = page.getByRole("progressbar", { name: "CI ジョブ詳細の取得状況" });
+  assert.deepEqual(await progress.evaluate((el) => [el.value, el.max]), [4, 10]);
+  await advance(4999);
+  assert.equal(tokens.size, 1);
+  await advance(1);
+  await fetched(8);
+  await advance(5000);
+  await fetched(10);
+  assert.equal(tokens.size, 3);
+  assert.ok([...tokens].slice(1).every((token) => /^auto-[\w-]{1,59}$/.test(token)));
+  await advance(50_000);
+  assert.equal(tokens.size, 3);
+  assert.equal(await pause.count(), 0);
+  state.total = 12;
+  state.steps.push({ fetched: 12 });
+  await page.getByRole("button", { name: "今すぐ更新" }).click();
+  await fetched(10);
+  assert.equal(tokens.size, 3);
+  await advance(5000);
+  await fetched(12);
+  assert.equal(tokens.size, 4);
+});
+
+test("CI job collection stays paused across views and stops while hidden or outside the OS scope", async (t) => {
+  const f = await startDashboard(t);
+  const { page, tokens, scope, load, pause, fetched, advance, setHidden } = await openCollection(f, [{ fetched: 4 }, { fetched: 8 }, { fetched: 12 }], 20);
+  await scope.selectOption("os");
+  await fetched(4);
+  await pause.click();
+  for (const name of ["散布図", "ヒートマップ", "推移"]) {
+    await page.getByRole("radiogroup", { name: "所要時間の表示形式" }).getByRole("radio", { name }).click();
+    await fetched(4);
+    await advance(50_000);
+  }
+  await page.getByRole("combobox", { name: "CI ジョブの時間指標" }).selectOption("Wait");
+  await advance(50_000);
+  assert.equal(tokens.size, 1);
+  assert.equal(await pause.count(), 0);
+  await load.click();
+  await fetched(8);
+  assert.equal(tokens.size, 2);
+  await setHidden(true);
+  await advance(50_000);
+  assert.equal(tokens.size, 2);
+  await setHidden(false);
+  await advance(5000);
+  await fetched(12);
+  assert.equal(tokens.size, 3);
+  await scope.selectOption("overall");
+  await advance(50_000);
+  assert.equal(tokens.size, 3);
+});
+
+test("CI job collection stops on failure until retried but backs off when deferred", async (t) => {
+  const f = await startDashboard(t);
+  for (const second of [{ fetched: 7, failed: 1 }, { fetched: 4 }, null, { fetched: 4, deferred: true }]) {
+    const { page, tokens, scope, load, pause, fetched, advance } = await openCollection(f, [{ fetched: 4 }, second, { fetched: 10 }]);
+    await scope.selectOption("os");
+    await fetched(4);
+    await advance(5000);
+    if (second?.deferred) {
+      await page.getByText(/ほかの取得を待っています/).waitFor();
+      assert.equal(tokens.size, 2);
+      await advance(5000);
+    } else {
+      await page.getByText(/自動取得を停止しました/).waitFor();
+      await fetched(second?.fetched ?? 4);
+      assert.equal(await pause.count(), 0);
+      await advance(50_000);
+      assert.equal(tokens.size, 2);
+      await load.click();
+    }
+    await fetched(10);
+    assert.equal(tokens.size, 3);
+    await page.close();
+  }
+});
 
 for (const [engine, width] of [["chromium", 1440], ["webkit", 320]]) {
   test(`CI check jobs show Windows in separate OS panels in ${engine} at ${width}px`, async (t) => {
