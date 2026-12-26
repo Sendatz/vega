@@ -4843,6 +4843,16 @@ async function tryStageRegularFilesInProcess(
   if (rawIndex === undefined) return false;
   const entryMap = rawIndex === null ? new Map<string, Buffer>() : parseDircV2RawEntrySlices(rawIndex);
   if (entryMap === undefined) return false;
+  return stageRegularFiles(worktreeRoot, dirs, relPaths, indexPath, entryMap);
+}
+
+function stageRegularFiles(
+  worktreeRoot: string,
+  dirs: { readonly commonDir: string },
+  relPaths: readonly string[],
+  indexPath: string,
+  entryMap: Map<string, Buffer>,
+): boolean {
   const payloads: Buffer[] = [];
   for (const relPath of relPaths) {
     const parts = relPath.split('/');
@@ -5734,59 +5744,7 @@ function tryStageRegularFilesSync(
   } else {
     entryMap = new Map();
   }
-  const payloads: Buffer[] = [];
-  for (const relPath of relPaths) {
-    const parts = relPath.split('/');
-    let parentCur = worktreeRoot;
-    for (let i = 0; i < parts.length - 1; i++) {
-      const part = parts[i];
-      if (!part) return false;
-      parentCur = join(parentCur, part);
-      const pst = lstatSync(parentCur, { throwIfNoEntry: false });
-      if (pst === undefined || !pst.isDirectory() || pst.isSymbolicLink()) return false;
-      if (statSync(join(parentCur, '.gitignore'), { throwIfNoEntry: false }) !== undefined) return false;
-      if (statSync(join(parentCur, '.gitattributes'), { throwIfNoEntry: false }) !== undefined) return false;
-    }
-    const fullPath = join(worktreeRoot, relPath);
-    const st = lstatSync(fullPath, { bigint: true, throwIfNoEntry: false });
-    if (st === undefined || !st.isFile() || st.isSymbolicLink() || st.size > 1_100_000n) return false;
-    let content: Buffer;
-    try {
-      content = readFileSync(fullPath);
-    } catch {
-      return false;
-    }
-    const blobPayload = Buffer.concat([Buffer.from(`blob ${content.length}\0`, 'latin1'), content]);
-    const blobOid = createHash('sha1').update(blobPayload).digest();
-    payloads.push(blobPayload);
-    const pathBuf = Buffer.from(relPath, 'utf8');
-    const exec = isDiskExecutable(Number(st.mode), entryMap.get(relPath)?.readUInt32BE(24));
-    entryMap.set(relPath, encodeStattedIndexEntry(st, exec ? 0o100755 : 0o100644, blobOid, pathBuf, 20));
-  }
-  if (entryMap.size > 64) return false;
-  const sorted = [...entryMap.entries()]
-    .map(([p, buf]) => ({ path: p, key: Buffer.from(p, 'utf8'), buf }))
-    .sort((a, b) => Buffer.compare(a.key, b.key));
-  for (let i = 0; i < sorted.length - 1; i++) {
-    const cur = sorted[i];
-    const next = sorted[i + 1];
-    if (cur !== undefined && next !== undefined && next.path.startsWith(`${cur.path}/`)) return false;
-  }
-  try {
-    for (const payload of payloads) {
-      writeLooseSha1ObjectSync(dirs.commonDir, payload);
-    }
-    const header = Buffer.alloc(12);
-    header.write('DIRC', 0, 'latin1');
-    header.writeUInt32BE(2, 4);
-    header.writeUInt32BE(sorted.length, 8);
-    const body = Buffer.concat([header, ...sorted.map((s) => s.buf)]);
-    const trailer = createHash('sha1').update(body).digest();
-    writeFileSync(indexPath, Buffer.concat([body, trailer]));
-    return true;
-  } catch {
-    return false;
-  }
+  return stageRegularFiles(worktreeRoot, dirs, relPaths, indexPath, entryMap);
 }
 
 const globalInitConfigCache = new Map<string, { readonly mtimeMs: number; readonly unsafe: boolean; readonly defaultBranch?: string }>();
