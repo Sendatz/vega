@@ -462,6 +462,10 @@ async function tryExecGitReadOnlyInProcess(initialCwd: string, callerArgs: reado
     return undefined;
   }
   if (
+    sub === 'ls-files' && args.includes('--others')
+    && callerArgs.slice(0, startIdx).some((arg) => /^core\.precomposeunicode=/i.test(arg))
+  ) return undefined;
+  if (
     sub === 'ls-files' && (args.length === 3 || (args.length === 4 && args[3] === '-z'))
     && args[1] === '--others' && args[2] === '--exclude-standard'
   ) {
