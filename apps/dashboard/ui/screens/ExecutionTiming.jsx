@@ -183,7 +183,7 @@ export function ExecutionTiming({ query, repo, overviewHref }) {
   const initialBatch = useMemo(() => jobs ? jobBatchId() : null, [jobs, rangeKey]);
   const [storedCollection, setCollection] = useState(null);
   const collection = storedCollection?.initialBatch === initialBatch ? storedCollection : {
-    initialBatch, batch: initialBatch, baseline: { fetched: 0, failed: Infinity }, paused: false, stopped: false,
+    initialBatch, batch: initialBatch, baseline: { fetched: 0, failed: 0 }, paused: false, stopped: false,
   };
   const visible = useSyncExternalStore(watchVisibility, pageVisible);
   const dueAt = useRef(null);
@@ -196,7 +196,7 @@ export function ExecutionTiming({ query, repo, overviewHref }) {
   const coverage = jobs ? timing.current?.coverage : null;
   const collect = (prefix) => setCollection({
     initialBatch, batch: prefix + jobBatchId(), paused: false, stopped: false,
-    baseline: { fetched: coverage?.fetched ?? 0, failed: coverage?.failed ?? Infinity },
+    baseline: { fetched: coverage?.fetched ?? 0, failed: coverage?.failed ?? 0 },
   });
   const collectNow = () => collect("");
   useEffect(() => {

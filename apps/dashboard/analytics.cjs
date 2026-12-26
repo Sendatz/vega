@@ -2254,6 +2254,31 @@ test("CI job collection stops on failure until retried but backs off when deferr
     assert.equal(tokens.size, 3);
     await page.close();
   }
+  for (const start of ["visible", "hidden", "error"]) {
+    const steps = [{ fetched: 3, failed: 1 }, { fetched: 7, failed: 1 }, { fetched: 11, failed: 1 }];
+    const { page, tokens, scope, load, pause, fetched, advance, setHidden } =
+      await openCollection(f, start === "error" ? [null, ...steps] : steps, 12);
+    if (start === "hidden") await setHidden(true);
+    await scope.selectOption("os");
+    if (start === "hidden") {
+      await fetched(0);
+      await setHidden(false);
+      await advance(5000);
+    }
+    if (start === "error") await page.getByRole("button", { name: "実行時間を再取得" }).click();
+    await fetched(3);
+    const first = tokens.size;
+    await advance(50_000);
+    assert.equal(tokens.size, first, start);
+    await page.getByText(/自動取得を停止しました/).waitFor();
+    await load.click();
+    await fetched(7);
+    await pause.waitFor();
+    await advance(5000);
+    await fetched(11);
+    assert.equal(tokens.size, first + 2);
+    await page.close();
+  }
 });
 
 test("CI job collection never replays a deferred token while paused or hidden", async (t) => {
