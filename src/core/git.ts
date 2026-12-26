@@ -5219,6 +5219,51 @@ function tryExecLocalGitConfig(cwd: string, rest: readonly string[]): string | u
   }
 }
 
+function parseCommitArgs(rest: readonly string[], allowAmend: boolean) {
+  let quiet = false;
+  let allTracked = false;
+  let allowEmpty = false;
+  let noVerify = false;
+  let amend = false;
+  let message: string | undefined;
+  for (let i = 1; i < rest.length; i++) {
+    const arg = rest[i];
+    if (arg === undefined) return undefined;
+    if (arg === '-q' || arg === '--quiet') quiet = true;
+    else if (arg === '-a' || arg === '--all') allTracked = true;
+    else if (arg === '--allow-empty') allowEmpty = true;
+    else if (allowAmend && arg === '--amend') amend = true;
+    else if (arg === '-n' || arg === '--no-verify') noVerify = true;
+    else if (arg === '-m' || arg === '--message') {
+      if (message !== undefined) return undefined;
+      message = rest[++i];
+    } else if (arg.startsWith('--message=')) {
+      if (message !== undefined) return undefined;
+      message = arg.slice('--message='.length);
+    } else if (/^-[qamn]+$/.test(arg)) {
+      const flags = arg.slice(1);
+      const mPos = flags.indexOf('m');
+      if (mPos !== -1 && mPos !== flags.length - 1) return undefined;
+      if (flags.includes('q')) quiet = true;
+      if (flags.includes('a')) allTracked = true;
+      if (flags.includes('n')) noVerify = true;
+      if (mPos !== -1) {
+        if (message !== undefined) return undefined;
+        message = rest[++i];
+      }
+    } else {
+      return undefined;
+    }
+  }
+  if (message === undefined) return undefined;
+  const cleanMsg = message.endsWith('\n') ? message.slice(0, -1) : message;
+  if (
+    cleanMsg === '' || /[\0\r]/.test(cleanMsg) || cleanMsg.startsWith('\n')
+    || cleanMsg.endsWith('\n') || /[ \t]$/m.test(cleanMsg) || cleanMsg.includes('\n\n\n')
+  ) return undefined;
+  return { quiet, allTracked, allowEmpty, noVerify, amend, cleanMsg };
+}
+
 async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly string[]): Promise<string | undefined> {
   if (!isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv()) {
     return undefined;
@@ -5347,47 +5392,9 @@ async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly
   }
 
   if (sub === 'commit' && !env.GIT_AUTHOR_DATE && !env.GIT_COMMITTER_DATE) {
-    let quiet = false;
-    let allTracked = false;
-    let allowEmpty = false;
-    let noVerify = false;
-    let message: string | undefined;
-    for (let i = 1; i < rest.length; i++) {
-      const arg = rest[i];
-      if (arg === undefined) return undefined;
-      if (arg === '-q' || arg === '--quiet') quiet = true;
-      else if (arg === '-a' || arg === '--all') allTracked = true;
-      else if (arg === '--allow-empty') allowEmpty = true;
-      else if (arg === '-n' || arg === '--no-verify') noVerify = true;
-      else if (arg === '-m' || arg === '--message') {
-        if (message !== undefined) return undefined;
-        message = rest[++i];
-      } else if (arg.startsWith('--message=')) {
-        if (message !== undefined) return undefined;
-        message = arg.slice('--message='.length);
-      } else if (/^-[qamn]+$/.test(arg)) {
-        const flags = arg.slice(1);
-        const mPos = flags.indexOf('m');
-        if (mPos !== -1 && mPos !== flags.length - 1) return undefined;
-        if (flags.includes('q')) quiet = true;
-        if (flags.includes('a')) allTracked = true;
-        if (flags.includes('n')) noVerify = true;
-        if (mPos !== -1) {
-          if (message !== undefined) return undefined;
-          message = rest[++i];
-        }
-      } else {
-        return undefined;
-      }
-    }
-    if (message === undefined) return undefined;
-    const cleanMsg = message.endsWith('\n') ? message.slice(0, -1) : message;
-    if (
-      cleanMsg === '' || /[\0\r]/.test(cleanMsg) || cleanMsg.startsWith('\n')
-      || cleanMsg.endsWith('\n') || /[ \t]$/m.test(cleanMsg) || cleanMsg.includes('\n\n\n')
-    ) {
-      return undefined;
-    }
+    const commit = parseCommitArgs(rest, false);
+    if (commit === undefined) return undefined;
+    const { quiet, allTracked, allowEmpty, noVerify, cleanMsg } = commit;
     const dirs = resolveLocalGitDirsSync(cwd);
     if (dirs === undefined) return undefined;
     let localCfg: string;
@@ -5981,6 +5988,41 @@ function isCleanWorktreeAtHeadSync(
   return { headTree, diskFiles: state.files };
 }
 
+function mayBeHeldByAnotherWorktree(
+  dirs: { readonly gitDir: string; readonly commonDir: string },
+  branch: string,
+): boolean {
+  const otherGitDirs = dirs.gitDir === dirs.commonDir ? [] : [dirs.commonDir];
+  const wtBase = join(dirs.commonDir, 'worktrees');
+  try {
+    if (statSync(wtBase, { throwIfNoEntry: false })?.isDirectory()) {
+      for (const name of readdirSync(wtBase)) {
+        const adminDir = realpathSync(join(wtBase, name));
+        if (adminDir !== dirs.gitDir) otherGitDirs.push(adminDir);
+      }
+    }
+    const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+    const readLine = (path: string): string => readFileSync(path, 'utf8').replace(/\r?\n$/, '');
+    return otherGitDirs.some((gitDir) => {
+      const headFile = join(gitDir, 'HEAD');
+      if (!lstatSync(headFile).isFile()) return true;
+      const head = readLine(headFile);
+      const held = /^ref: refs\/heads\/(\S+)$/.exec(head)?.[1];
+      if (held === undefined) {
+        if (!objectId.test(head)) return true;
+      } else {
+        if (held === branch || !isSimpleValidBranchName(held)) return true;
+        const refFile = join(dirs.commonDir, 'refs', 'heads', held);
+        const ref = lstatSync(refFile, { throwIfNoEntry: false });
+        if (ref !== undefined && (!ref.isFile() || !objectId.test(readLine(refFile)))) return true;
+      }
+      return ['rebase-merge', 'rebase-apply', 'BISECT_LOG'].some((name) => existsSync(join(gitDir, name)));
+    });
+  } catch {
+    return true;
+  }
+}
+
 function tryFastCheckoutOrSwitchSync(
   cwd: string,
   rest: readonly string[],
@@ -6075,7 +6117,12 @@ function tryFastCheckoutOrSwitchSync(
   const dirs = resolveLocalGitDirsSync(cwd);
   if (dirs === undefined) return undefined;
   let canonicalCwd: string;
-  try { canonicalCwd = realpathSync(cwd); } catch { return undefined; }
+  try {
+    canonicalCwd = realpathSync(cwd);
+    if (!lstatSync(join(dirs.gitDir, 'HEAD')).isFile()) return undefined;
+  } catch {
+    return undefined;
+  }
   const isRoot = dirs.gitDir === dirs.commonDir
     ? basename(dirs.commonDir) === '.git' && dirname(dirs.commonDir) === canonicalCwd
     : lstatSync(join(canonicalCwd, '.git'), { throwIfNoEntry: false })?.isFile() === true;
@@ -6135,7 +6182,7 @@ function tryFastCheckoutOrSwitchSync(
   }
 
   if (createBranch !== undefined || track) return undefined;
-  if (!detach && targetArg === undefined) return undefined;
+  if (!detach && (targetArg === undefined || mayBeHeldByAnotherWorktree(dirs, targetArg))) return undefined;
   const currentHeadSha = tryResolveLooseCommitSync(canonicalCwd, 'HEAD');
   if (currentHeadSha === undefined) return undefined;
   if (repoFmt === 'sha256') {
@@ -6157,19 +6204,6 @@ function tryFastCheckoutOrSwitchSync(
     if (br === undefined || !isSimpleValidBranchName(br)) return undefined;
     const branchFile = join(dirs.commonDir, 'refs', 'heads', br);
     if (!statSync(branchFile, { throwIfNoEntry: false })?.isFile()) return undefined;
-    const wtBase = join(dirs.commonDir, 'worktrees');
-    if (statSync(wtBase, { throwIfNoEntry: false })?.isDirectory()) {
-      try {
-        for (const wtName of readdirSync(wtBase)) {
-          const wtDir = join(wtBase, wtName);
-          if (realpathSync(wtDir) === dirs.gitDir) continue;
-          const h = readFileSync(join(wtDir, 'HEAD'), 'utf8').replace(/\r?\n$/, '');
-          if (h === `ref: refs/heads/${br}`) return undefined;
-        }
-      } catch {
-        return undefined;
-      }
-    }
     try {
       const raw = readFileSync(branchFile, 'utf8').replace(/\r?\n$/, '');
       if (!/^[0-9a-f]{40}$/.test(raw)) return undefined;
@@ -6854,47 +6888,9 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
   }
 
   if (sub === 'commit' && !env.GIT_AUTHOR_DATE && !env.GIT_COMMITTER_DATE) {
-    let quiet = false;
-    let allTracked = false;
-    let allowEmpty = false;
-    let noVerify = false;
-    let amend = false;
-    let message: string | undefined;
-    for (let i = 1; i < rest.length; i++) {
-      const arg = rest[i];
-      if (arg === undefined) return undefined;
-      if (arg === '-q' || arg === '--quiet') quiet = true;
-      else if (arg === '-a' || arg === '--all') allTracked = true;
-      else if (arg === '--allow-empty') allowEmpty = true;
-      else if (arg === '--amend') amend = true;
-      else if (arg === '-n' || arg === '--no-verify') noVerify = true;
-      else if (arg === '-m' || arg === '--message') {
-        if (message !== undefined) return undefined;
-        message = rest[++i];
-      } else if (arg.startsWith('--message=')) {
-        if (message !== undefined) return undefined;
-        message = arg.slice('--message='.length);
-      } else if (/^-[qamn]+$/.test(arg)) {
-        const flags = arg.slice(1);
-        const mPos = flags.indexOf('m');
-        if (mPos !== -1 && mPos !== flags.length - 1) return undefined;
-        if (flags.includes('q')) quiet = true;
-        if (flags.includes('a')) allTracked = true;
-        if (flags.includes('n')) noVerify = true;
-        if (mPos !== -1) {
-          if (message !== undefined) return undefined;
-          message = rest[++i];
-        }
-      } else {
-        return undefined;
-      }
-    }
-    if (message === undefined) return undefined;
-    const cleanMsg = message.endsWith('\n') ? message.slice(0, -1) : message;
-    if (
-      cleanMsg === '' || /[\0\r]/.test(cleanMsg) || cleanMsg.startsWith('\n')
-      || cleanMsg.endsWith('\n') || /[ \t]$/m.test(cleanMsg) || cleanMsg.includes('\n\n\n')
-    ) return undefined;
+    const commit = parseCommitArgs(rest, true);
+    if (commit === undefined) return undefined;
+    const { quiet, allTracked, allowEmpty, noVerify, amend, cleanMsg } = commit;
     const dirs = resolveLocalGitDirsSync(cwd);
     if (dirs === undefined) return undefined;
     let localCfg: string;
