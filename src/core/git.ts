@@ -10429,7 +10429,7 @@ function tryExecExtendedWave8GitSubcommandSync(
       }
       return false;
     };
-    const removals: string[] = [];
+    const removals: (() => void)[] = [];
     const removedLines: string[] = [];
     const walkClean = (dirPath: string, prefix: string, rootLevel: boolean): boolean => {
       for (const name of readdirSync(dirPath)) {
@@ -10444,11 +10444,11 @@ function tryExecExtendedWave8GitSubcommandSync(
             if (!walkClean(full, rel, false)) return false;
           } else {
             if (containsNestedGit(full)) return false;
-            removals.push(full);
+            removals.push(() => rmSync(full, { recursive: true, force: true }));
             removedLines.push(`Removing ${rel}/\n`);
           }
         } else if (!trackedFiles.has(rel)) {
-          removals.push(full);
+          removals.push(() => unlinkSync(full));
           removedLines.push(`Removing ${rel}\n`);
         }
       }
@@ -10456,7 +10456,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     };
     try {
       if (!walkClean(canonicalCwd, '', true)) return undefined;
-      for (const path of removals) rmSync(path, { recursive: true, force: true });
+      for (const remove of removals) remove();
       return quiet ? '' : removedLines.join('');
     } catch {
       return undefined;
