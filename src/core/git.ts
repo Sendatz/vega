@@ -1898,29 +1898,52 @@ export function isUnsafeWindowsEntry(name: string, mode = ''): boolean {
   return process.platform === 'win32' && (mode === '120000' || isUnsafeWindowsFilename(name));
 }
 
-function needsNativePathLookup(worktreeRoot: string, relPath: string, unsupportedParentFiles: readonly string[] = []): boolean {
+type DirListings = Map<string, ReadonlyMap<string, boolean>>;
+
+function needsNativePathLookup(
+  worktreeRoot: string,
+  relPath: string,
+  listings: DirListings,
+  unsupportedParentFiles: readonly string[] = [],
+): boolean {
   let parent = worktreeRoot;
   try {
     const parts = relPath.split('/');
     for (const [depth, part] of parts.entries()) {
-      const full = join(parent, part);
-      const isParent = depth < parts.length - 1;
-      const checkSpelling = nonAscii.test(part);
-      if (isParent || checkSpelling) {
-        const st = lstatSync(full, { throwIfNoEntry: false });
-        if (st === undefined) return false;
-        if (checkSpelling && !readdirSync(parent).includes(part)) return true;
-        if (isParent && (
-          !st.isDirectory() || lstatSync(join(full, '.git'), { throwIfNoEntry: false }) !== undefined
-          || unsupportedParentFiles.some((name) => statSync(join(full, name), { throwIfNoEntry: false }) !== undefined)
-        )) return true;
+      let names = listings.get(parent);
+      if (names === undefined) {
+        names = new Map(readdirSync(parent, { withFileTypes: true }).map((entry) => [entry.name, entry.isDirectory()] as const));
+        listings.set(parent, names);
       }
+      const full = join(parent, part);
+      const isDirectory = names.get(part);
+      if (isDirectory === undefined) return lstatSync(full, { throwIfNoEntry: false }) !== undefined;
+      if (depth < parts.length - 1 && (
+        !isDirectory || lstatSync(join(full, '.git'), { throwIfNoEntry: false }) !== undefined
+        || unsupportedParentFiles.some((name) => statSync(join(full, name), { throwIfNoEntry: false }) !== undefined)
+      )) return true;
       parent = full;
     }
     return false;
   } catch {
     return true;
   }
+}
+
+function caseAliasFinder(trackedPaths: Iterable<string>): (relPath: string) => boolean {
+  const fold = (name: string): string => name.toLowerCase().toUpperCase();
+  const spellings = new Map<string, string | null>();
+  for (const path of trackedPaths) {
+    for (const name of [...parentsOf(path), path]) {
+      const key = fold(name);
+      const known = spellings.get(key);
+      spellings.set(key, known === undefined || known === name ? name : null);
+    }
+  }
+  return (relPath) => [...parentsOf(relPath), relPath].some((name) => {
+    const known = spellings.get(fold(name));
+    return known !== undefined && known !== name;
+  });
 }
 
 function hasAttributesAbove(worktreeRoot: string, relPath: string): boolean {
@@ -4884,10 +4907,12 @@ function stageRegularFiles(
   relPaths: readonly string[],
   indexPath: string,
   entryMap: Map<string, Buffer>,
+  listings: DirListings = new Map(),
 ): boolean {
   const payloads: Buffer[] = [];
+  const hasCaseAlias = caseAliasFinder(entryMap.keys());
   for (const relPath of relPaths) {
-    if (needsNativePathLookup(worktreeRoot, relPath, ['.gitignore', '.gitattributes'])) return false;
+    if (hasCaseAlias(relPath) || needsNativePathLookup(worktreeRoot, relPath, listings, ['.gitignore', '.gitattributes'])) return false;
     const fullPath = join(worktreeRoot, relPath);
     const st = lstatSync(fullPath, { bigint: true, throwIfNoEntry: false });
     if (st === undefined || !st.isFile() || st.isSymbolicLink() || st.size > 1_100_000n) return false;
@@ -5726,6 +5751,7 @@ function tryStageRegularFilesSync(
   dirs: { readonly gitDir: string; readonly commonDir: string },
   relPaths: readonly string[],
   env: NodeJS.ProcessEnv,
+  listings: DirListings,
 ): boolean {
   let localCfg = '';
   try {
@@ -5752,7 +5778,7 @@ function tryStageRegularFilesSync(
   } else {
     entryMap = new Map();
   }
-  return stageRegularFiles(worktreeRoot, dirs, relPaths, indexPath, entryMap);
+  return stageRegularFiles(worktreeRoot, dirs, relPaths, indexPath, entryMap, listings);
 }
 
 const globalInitConfigCache = new Map<string, { readonly mtimeMs: number; readonly unsafe: boolean; readonly defaultBranch?: string }>();
@@ -6706,6 +6732,7 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
     if (isStageAll) {
       return tryStageAllSync(canonicalCwd, dirs, env) ? '' : undefined;
     }
+    const listings: DirListings = new Map();
     const rawFiles = rest[1] === '--' ? rest.slice(2) : rest.slice(1);
     if (
       rawFiles.length >= 1 && rawFiles.length <= 8
@@ -6715,9 +6742,9 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
         && f.split('/').every((seg) => seg !== '' && seg !== '.' && seg !== '..' && seg !== '.git' && seg !== '.gitignore' && seg !== '.gitattributes')
       ))
     ) {
-      if (tryStageRegularFilesSync(canonicalCwd, dirs, rawFiles, env)) return '';
+      if (tryStageRegularFilesSync(canonicalCwd, dirs, rawFiles, env, listings)) return '';
     }
-    return tryExtendedAddSync(canonicalCwd, dirs, rest.slice(1), env);
+    return tryExtendedAddSync(canonicalCwd, dirs, rest.slice(1), env, listings);
   }
 
   if (sub === 'commit' && !env.GIT_AUTHOR_DATE && !env.GIT_COMMITTER_DATE) {
@@ -9301,6 +9328,7 @@ function tryExtendedAddSync(
   dirs: { readonly gitDir: string; readonly commonDir: string },
   addArgs: readonly string[],
   env: NodeJS.ProcessEnv,
+  listings: DirListings,
 ): string | undefined {
   const commonState = getSyncTurnCommonDirState(dirs.commonDir);
   const repoFmt = commonState.objectFormat;
@@ -9382,6 +9410,7 @@ function tryExtendedAddSync(
   const gitlinks = new Set(existing.filter((e) => e.mode === 0o160000).map((e) => e.path));
   const trackedFiles = new Set(existing.filter((e) => e.mode !== 0o160000).map((e) => e.path));
   const trackedParents = new Set(existing.flatMap((e) => parentsOf(e.path)));
+  const hasCaseAlias = caseAliasFinder(existing.map((e) => e.path));
 
   const payloads: Buffer[] = [];
   let aborted = false;
@@ -9452,6 +9481,7 @@ function tryExtendedAddSync(
           if (!atRoot && (name === '.gitignore' || name === '.gitattributes')) { aborted = true; return; }
           const childFull = join(dirFull, name);
           const childRel = curRel === '' ? name : `${curRel}/${name}`;
+          if (prefix !== '' && hasCaseAlias(childRel)) { aborted = true; return; }
           const cst = lstatSync(childFull, { throwIfNoEntry: false });
           if (cst === undefined) { aborted = true; return; }
           if (gitlinks.has(childRel) && (!cst.isDirectory() || lstatSync(join(childFull, '.git'), { throwIfNoEntry: false }) === undefined)) {
@@ -9522,7 +9552,8 @@ function tryExtendedAddSync(
     if (cleaned !== '.' && (cleaned.startsWith('/') || cleaned.split('/').some((s) => s === '' || s === '.' || s === '..' || s === '.git'))) {
       return undefined;
     }
-    if (parentsOf(cleaned).some((parent) => byPath.has(parent)) || needsNativePathLookup(worktreeRoot, cleaned)) return undefined;
+    if (parentsOf(cleaned).some((parent) => byPath.has(parent))) return undefined;
+    if (cleaned !== '.' && (hasCaseAlias(cleaned) || needsNativePathLookup(worktreeRoot, cleaned, listings))) return undefined;
     if (hasAttributesAbove(worktreeRoot, cleaned) || needsWindowsAttributes(dirs, worktreeRoot, [], existing.map((e) => e.path))) return undefined;
     stageTarget(cleaned, cleaned !== rawSpec);
     if (aborted) return undefined;
