@@ -38,12 +38,15 @@ test('skills contract: change and bug-fix playbooks check the opened PR before r
 });
 
 const BUDGET_ONLY_STEPS = [
-  /attended/i,
-  /`Candidate test-budget receipt required`/,
+  /\(attended check/,
+  /`Candidate test-budget receipt required` as the only blocker/,
   /`work:<task-id>`/,
   /`gh pr view <n> [^`]*headRefOid[^`]*`/,
+  /reviewed merge base \(`gate\.baseSha`\) for `<base>`/,
+  /`baseRefOid` is the current target/,
   /`svega pr check-review --pr <n>`/,
   /`svega pr list-reviews --json`/,
+  /\(`No verdict for <n>`\)/,
   /same verifier[^.]*`svega pr record-review --pr <n>`/,
   /`svega pr verify-budget --pr <n> --by <verifier>/,
   /repeat step 3/,
