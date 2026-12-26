@@ -105,6 +105,61 @@ test('clean user settings keep every content write in process', async (t) => {
   }
 });
 
+test('included user settings hand content writes to native Git even after the included file changes', async (t) => {
+  const { root, repo } = createRepo(t);
+  const env = { ...isolated, HOME: join(root, 'home'), GIT_CONFIG_GLOBAL: undefined };
+  const config = join(root, 'home', '.gitconfig');
+  const included = join(root, 'home', 'included');
+  const plain = '[user]\n\tname = Test User\n';
+  const custom = `[core]\n\tattributesFile = ${JSON.stringify(join(root, 'rules'))}\n`;
+  put(join(root, 'rules'), 'tracked text eol=lf\n*.txt text eol=lf\n');
+  put(config, plain);
+  assert.equal(withAmbientEnv(env, () => addAll(repo)), '', 'settings without includes');
+
+  writeFileSync(join(repo, 'tracked.txt'), 'second\r\n');
+  const before = stored(repo);
+  const states: readonly (readonly [string, string, string])[] = [
+    ['trailing comment', '[include]\n\tpath = included # local\n', custom],
+    ['plain dependency', '[include]\n\tpath = included\n', plain],
+    ['changed dependency', '[include]\n\tpath = included\n', custom],
+    ['conditional include', '[includeIf "gitdir:**"]\n\tpath = included\n', custom],
+  ];
+  for (const [state, parent, child] of states) {
+    if (readFileSync(config, 'utf8') !== parent) put(config, parent);
+    put(included, child);
+    for (const [name, write] of Object.entries(writes)) {
+      assert.equal(await withAmbientEnv(env, () => write(repo)), undefined, `${state}: ${name}`);
+    }
+    assert.deepEqual(stored(repo), before, state);
+  }
+
+  put(included, plain);
+  const disabled = {
+    ...env, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.attributesFile', GIT_CONFIG_VALUE_0: '/dev/null',
+  };
+  put(config, '[include]\n\tpath = included\n');
+  assert.equal(withAmbientEnv(disabled, () => addAll(repo)), '', 'disabled attributes');
+});
+
+test('active or invalid inline settings hand content writes to native Git', async (t) => {
+  const { root, repo } = createRepo(t);
+  writeFileSync(join(repo, 'tracked.txt'), 'second\r\n');
+  put(join(root, 'rules'), rule);
+  const before = stored(repo);
+  const disabled = { GIT_CONFIG_KEY_0: 'core.attributesFile', GIT_CONFIG_VALUE_0: '/dev/null' };
+  const settings: Readonly<Record<string, NodeJS.ProcessEnv>> = {
+    'active attributes': { ...disabled, GIT_CONFIG_COUNT: '1', GIT_CONFIG_VALUE_0: join(root, 'rules') },
+    'count above the bound': { ...disabled, GIT_CONFIG_COUNT: '17' },
+    'fractional count': { ...disabled, GIT_CONFIG_COUNT: '1.5' },
+  };
+  for (const [setting, inline] of Object.entries(settings)) {
+    for (const write of [addAll, tryWriteSnapshotTreeInProcess]) {
+      assert.equal(await withAmbientEnv({ ...isolated, ...inline }, () => write(repo)), undefined, `${setting}: ${write.name}`);
+    }
+    assert.deepEqual(stored(repo), before, setting);
+  }
+});
+
 test('an attributes file disabled through the environment shadows user attributes', (t) => {
   const { root, repo } = createRepo(t);
   put(join(root, 'home', '.config', 'git', 'attributes'), rule);

@@ -1869,23 +1869,33 @@ function inspectGlobalConfigChainSync(
   return res;
 }
 
-function configMaySetAttributesFile(filePath: string, homeDir: string): boolean {
+function configMaySetAttributesFile(filePath: string): boolean {
   const st = statSync(filePath, { throwIfNoEntry: false });
   if (st === undefined) return false;
-  if (!st.isFile()) return true;
-  const text = readFileSync(filePath, 'utf8');
-  if (/\battributesfile\b|^\s*\[include[^\]]*\][ \t]*path\b/im.test(text)) return true;
-  return /\[include/i.test(text) && !inspectGlobalConfigChainSync(filePath, homeDir).safeNoExcludes;
+  return !st.isFile() || /\battributesfile\b|\[include/i.test(readFileSync(filePath, 'utf8'));
+}
+
+function isDisabledConfigPath(path: string): boolean {
+  return path === '' || path === '/dev/null' || (process.platform === 'win32' && /^nul$/i.test(path));
+}
+
+function attributesHome(env: NodeJS.ProcessEnv, systemDisabled: boolean): string | undefined {
+  if (env.HOME !== undefined || process.platform !== 'win32') return env.HOME;
+  if (env.USERPROFILE !== undefined) return env.USERPROFILE;
+  const isolated = systemDisabled && env.GIT_CONFIG_GLOBAL !== undefined && isDisabledConfigPath(env.GIT_CONFIG_GLOBAL);
+  return isolated ? undefined : homedir();
 }
 
 function userAttributesMayApply(worktreeRoot: string, env: NodeJS.ProcessEnv): boolean {
+  if (!hasBenignGitConfigEnv(env)) return true;
   for (let i = 0; i < Number(env.GIT_CONFIG_COUNT ?? 0); i++) {
     if ((env[`GIT_CONFIG_KEY_${i}`] ?? '').toLowerCase() === 'core.attributesfile') return false;
   }
-  const home = env.HOME ?? (process.platform === 'win32' ? homedir() : undefined);
+  const systemDisabled = /^(?:1|true|yes|on)$/i.test(env.GIT_CONFIG_NOSYSTEM ?? '');
+  const home = attributesHome(env, systemDisabled);
   const userDir = env.XDG_CONFIG_HOME || (home === undefined ? undefined : `${home}/.config`);
   const configs: string[] = [];
-  if (!/^(?:1|true|yes|on)$/i.test(env.GIT_CONFIG_NOSYSTEM ?? '')) {
+  if (!systemDisabled) {
     configs.push(...(env.GIT_CONFIG_SYSTEM !== undefined
       ? [env.GIT_CONFIG_SYSTEM]
       : [systemGitConfigPath(), '/usr/local/etc/gitconfig', '/opt/homebrew/etc/gitconfig']));
@@ -1897,8 +1907,7 @@ function userAttributesMayApply(worktreeRoot: string, env: NodeJS.ProcessEnv): b
   }
   try {
     if (userDir !== undefined && statSync(resolve(worktreeRoot, userDir, 'git', 'attributes'), { throwIfNoEntry: false }) !== undefined) return true;
-    return configs.some((path) => path !== '' && path !== '/dev/null'
-      && configMaySetAttributesFile(resolve(worktreeRoot, path), home ?? homedir()));
+    return configs.some((path) => !isDisabledConfigPath(path) && configMaySetAttributesFile(resolve(worktreeRoot, path)));
   } catch {
     return true;
   }
