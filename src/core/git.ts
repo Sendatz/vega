@@ -9383,6 +9383,10 @@ function tryExtendedAddSync(
       }
       return;
     }
+    if (
+      !force && (st.isDirectory() || !byPath.has(relPath))
+      && relPath.split('/').some((_, depth, parts) => depth > 0 && existsSync(join(worktreeRoot, ...parts.slice(0, depth), '.gitignore')))
+    ) { aborted = true; return; }
     if (relPath !== '.' && st.isDirectory() && lstatSync(join(full, '.git'), { throwIfNoEntry: false }) !== undefined) {
       const subHead = tryResolveLooseCommitSync(full, 'HEAD');
       if (subHead === undefined || subHead.length !== (repoFmt === 'sha256' ? 64 : 40)) { aborted = true; return; }
