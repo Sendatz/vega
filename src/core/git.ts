@@ -6106,6 +6106,23 @@ function tryFastCheckoutOrSwitchSync(
     }
   }
 
+  if (!applyCleanTreeTransitionSync(canonicalCwd, dirs.gitDir, objectsDirs, targetTree, cleanInfo, true)) return undefined;
+  try {
+    writeFileSync(join(dirs.gitDir, 'HEAD'), nextHeadContent);
+    return '';
+  } catch {
+    return undefined;
+  }
+}
+
+function applyCleanTreeTransitionSync(
+  canonicalCwd: string,
+  gitDir: string,
+  objectsDirs: readonly string[],
+  targetTree: string,
+  cleanInfo: { readonly diskFiles: ReadonlyMap<string, DiskFileEntry> },
+  allowControlChars: boolean,
+): boolean {
   const nextFiles: {
     readonly relPath: string;
     readonly pathBuf: Buffer;
@@ -6118,7 +6135,7 @@ function tryFastCheckoutOrSwitchSync(
   const walk = (oid: string, prefix: string): boolean => {
     visited += 1;
     if (visited > 128 || nextFiles.length > 64) return false;
-    const map = parseLooseTreeMapInDirs(objectsDirs, oid, true);
+    const map = parseLooseTreeMapInDirs(objectsDirs, oid, allowControlChars);
     if (map === undefined) return false;
     const seenLower = new Set<string>();
     for (const [name, entry] of map) {
@@ -6148,16 +6165,16 @@ function tryFastCheckoutOrSwitchSync(
     }
     return true;
   };
-  if (!walk(targetTree, '')) return undefined;
+  if (!walk(targetTree, '')) return false;
   const nextPathSet = new Set(nextFiles.map((f) => f.relPath));
   const nextDirSet = new Set(dirsToCreate);
   for (const oldPath of cleanInfo.diskFiles.keys()) {
-    if (nextDirSet.has(oldPath)) return undefined;
+    if (nextDirSet.has(oldPath)) return false;
   }
   for (const f of nextFiles) {
     let p = dirname(f.relPath);
     while (p !== '.' && p !== '') {
-      if (cleanInfo.diskFiles.has(p) && nextPathSet.has(p)) return undefined;
+      if (cleanInfo.diskFiles.has(p) && nextPathSet.has(p)) return false;
       p = dirname(p);
     }
   }
@@ -6190,11 +6207,10 @@ function tryFastCheckoutOrSwitchSync(
       const st = lstatSync(fullPath, { bigint: true });
       entryBuffers.push(encodeStattedIndexEntry(st, targetMode, file.oidBuf, file.pathBuf, 20));
     }
-    writeFileSync(join(dirs.gitDir, 'index'), Buffer.concat(serializeIndexV2(entryBuffers, 'sha1')));
-    writeFileSync(join(dirs.gitDir, 'HEAD'), nextHeadContent);
-    return '';
+    writeFileSync(join(gitDir, 'index'), Buffer.concat(serializeIndexV2(entryBuffers, 'sha1')));
+    return true;
   } catch {
-    return undefined;
+    return false;
   }
 }
 
@@ -7363,89 +7379,8 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
           return undefined;
         }
       }
-      const nextFiles: {
-        readonly relPath: string;
-        readonly pathBuf: Buffer;
-        readonly exec: boolean;
-        readonly oidBuf: Buffer;
-        readonly bytes: Buffer;
-      }[] = [];
-      const dirsToCreate: string[] = [];
-      let visited = 0;
-      const walk = (oid: string, prefix: string): boolean => {
-        visited += 1;
-        if (visited > 128 || nextFiles.length > 64) return false;
-        const map = parseLooseTreeMapInDirs(objectsDirs, oid);
-        if (map === undefined) return false;
-        const seenLower = new Set<string>();
-        for (const [name, entry] of map) {
-          if (name === '.' || name === '..' || name === '.git' || name === '.gitignore' || name === '.gitattributes') return false;
-          if (isUnsafeWindowsEntry(name)) return false;
-          const lower = name.toLowerCase();
-          if (seenLower.has(lower)) return false;
-          seenLower.add(lower);
-          const rel = prefix === '' ? name : `${prefix}/${name}`;
-          if (entry.mode === '040000') {
-            dirsToCreate.push(rel);
-            if (!walk(entry.oid, rel)) return false;
-          } else if (entry.mode === '100644' || entry.mode === '100755') {
-            if (nextFiles.length >= 64) return false;
-            const bytes = readLooseBlobBytesInDirs(objectsDirs, entry.oid, 262_144);
-            if (bytes === undefined || bytes.length > 524_288) return false;
-            nextFiles.push({
-              relPath: rel,
-              pathBuf: Buffer.from(rel, 'utf8'),
-              exec: entry.mode === '100755',
-              oidBuf: Buffer.from(entry.oid, 'hex'),
-              bytes,
-            });
-          } else {
-            return false;
-          }
-        }
-        return true;
-      };
-      if (!walk(targetTree, '')) return undefined;
-      const nextPathSet = new Set(nextFiles.map((f) => f.relPath));
-      const nextDirSet = new Set(dirsToCreate);
-      for (const oldPath of cleanInfo.diskFiles.keys()) {
-        if (nextDirSet.has(oldPath)) return undefined;
-      }
-      for (const f of nextFiles) {
-        let p = dirname(f.relPath);
-        while (p !== '.' && p !== '') {
-          if (cleanInfo.diskFiles.has(p) && nextPathSet.has(p)) return undefined;
-          p = dirname(p);
-        }
-      }
-      nextFiles.sort((a, b) => Buffer.compare(a.pathBuf, b.pathBuf));
+      if (!applyCleanTreeTransitionSync(canonicalCwd, dirs.gitDir, objectsDirs, targetTree, cleanInfo, false)) return undefined;
       try {
-        for (const oldPath of cleanInfo.diskFiles.keys()) {
-          if (!nextPathSet.has(oldPath)) {
-            unlinkSync(join(canonicalCwd, oldPath));
-            let parentRel = dirname(oldPath);
-            while (parentRel !== '.' && parentRel !== '') {
-              const absParent = join(canonicalCwd, parentRel);
-              if (readdirSync(absParent).length > 0) break;
-              rmdirSync(absParent);
-              parentRel = dirname(parentRel);
-            }
-          }
-        }
-        for (const d of dirsToCreate) mkdirSync(join(canonicalCwd, d), { recursive: true });
-        const entryBuffers: Buffer[] = [];
-        for (const file of nextFiles) {
-          const fullPath = join(canonicalCwd, file.relPath);
-          const prev = cleanInfo.diskFiles.get(file.relPath);
-          const targetMode = file.exec ? 0o100755 : 0o100644;
-          if (prev === undefined || prev.mode !== targetMode || !prev.oid.equals(file.oidBuf)) {
-            if (prev !== undefined && prev.mode !== targetMode) unlinkSync(fullPath);
-            writeFileSync(fullPath, file.bytes, { mode: file.exec ? 0o755 : 0o644 });
-          }
-          const st = lstatSync(fullPath, { bigint: true });
-          entryBuffers.push(encodeStattedIndexEntry(st, targetMode, file.oidBuf, file.pathBuf, 20));
-        }
-        writeFileSync(join(dirs.gitDir, 'index'), Buffer.concat(serializeIndexV2(entryBuffers, 'sha1')));
         mkdirSync(dirname(refUpdatePath), { recursive: true });
         writeFileSync(refUpdatePath, `${targetSha}\n`);
         return quiet ? '' : 'Fast-forward\n';
