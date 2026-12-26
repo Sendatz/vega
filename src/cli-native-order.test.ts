@@ -1,38 +1,9 @@
 import assert from 'node:assert/strict';
-import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { test, type TestContext } from 'node:test';
-import { job, posixOnly, setup } from './cli-mission-schedule.test.fixture.js';
-import { dependent, isolated, targets } from './cli-native-order.test.fixture.js';
-import type { AgentJobSpec } from './core/agent-router.js';
-import { finalizeMissionJob, prepareMission, runMissionGate, type MissionVerdict } from './runners/mission.js';
-
-const exercised = {
-  tool: 'node-test', mode: 'diff-files', status: 'pass', execution: 'success', durationMs: 0, blocking: [], suppressedBaselineCount: 0, command: 'synthetic',
-} as const;
-
-async function native(t: TestContext, jobs: readonly AgentJobSpec[]) {
-  const { git, repo: repoRoot, cache: cacheRoot } = await setup(t);
-  const plan = await isolated(() => prepareMission({ ...targets, repoRoot, cacheRoot, jobs, executionMode: 'harness-native' }));
-  for (const { jobId, worktreePath } of plan.jobs) writeFileSync(join(worktreePath, `${jobId}.txt`), 'synthetic\n');
-  const position = (id: string) => plan.jobs.findIndex(({ jobId }) => jobId === id);
-  const evidence = (id: string) => join(cacheRoot, 'runs', plan.runId, `job-${position(id) + 1}`, 'finalization.json');
-  const head = (id: string) => git('rev-parse', `refs/heads/${plan.jobs[position(id)]?.branchName}`);
-  const checked: string[] = [];
-  const gate = (jobId: string) => isolated(() => runMissionGate({
-    cacheRoot, runId: plan.runId, jobId,
-    gateVerifier: async () => {
-      checked.push(jobId);
-      return { passed: true, checks: [exercised] };
-    },
-  }));
-  const finish = (jobId: string, verdict: MissionVerdict = 'approve') => isolated(() => finalizeMissionJob({
-    cacheRoot, runId: plan.runId, jobId, verdict, summary: 'synthetic', ownerId: 'o', verifierId: 'v',
-  }));
-  const assertBlocked = (attempt: Promise<unknown>, id: string, predecessor: string) =>
-    assert.rejects(attempt, new RegExp(`Mission job ${id} requires an approved finalization of ${predecessor}`));
-  return { cacheRoot, plan, evidence, head, checked, gate, finish, assertBlocked };
-}
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { job, posixOnly } from './cli-mission-schedule.test.fixture.js';
+import { native } from './cli-native-job.test.fixture.js';
+import { dependent } from './cli-native-order.test.fixture.js';
 
 test('a native job needs usable approval evidence from every direct predecessor', posixOnly, async (t) => {
   const { plan, evidence, head, checked, gate, finish, assertBlocked } = await native(t,
@@ -64,17 +35,4 @@ test('a native job needs usable approval evidence from every direct predecessor'
   assert.equal(approved.verdict, 'approve');
   rmSync(path);
   assert.deepEqual(await finish('b'), approved);
-});
-
-test('a native job stays blocked behind rejected work and can still be cleaned up', posixOnly, async (t) => {
-  const { cacheRoot, plan, checked, gate, finish, assertBlocked } = await native(t, [job('a', 'a'), dependent('b', 'a')]);
-  await finish('a', 'reject');
-  await assertBlocked(gate('b'), 'b', 'a');
-  await finish('b', 'escalate');
-  assert.deepEqual(checked, []);
-  assert.deepEqual(plan.jobs.map(({ worktreePath }) => existsSync(worktreePath)), [false, false]);
-  writeFileSync(join(cacheRoot, 'runs', `${plan.runId}.json`), JSON.stringify({
-    ...plan, jobs: plan.jobs.map((item) => ({ ...item, dependsOn: 'a' })),
-  }));
-  await assert.rejects(gate('b'), /Invalid mission manifest/);
 });
