@@ -33,7 +33,10 @@ const heatColumns = [
 ];
 
 const emptyHidden = [];
-const stackedGridRatio = 0.39;
+const stackedLayouts = {
+  2: { tops: ["7%", "53%"], ratio: 0.39, height: 440, minHeight: 360 },
+  3: { tops: ["6%", "37.5%", "69%"], ratio: 0.245, height: 660, minHeight: 540 },
+};
 const tickHeight = 15;
 const validId = (id) => Number.isSafeInteger(id) && id > 0;
 
@@ -58,14 +61,15 @@ function ActionsLink({ href, children, label }) {
   return href ? <a className="timing-actions-link" href={href} target="_blank" rel="noopener noreferrer" aria-label={label}>{children}</a> : children;
 }
 
-function TimingPlot({ model, repo, jobs, measureLabel, height, stacked, ...props }) {
+function TimingPlot({ model, repo, jobs, measureLabel, height, panelRatio, ...props }) {
+  const stacked = Boolean(panelRatio);
   const option = useMemo(() => {
     if (!model.ticks) return model.option;
-    const axisHeight = Math.max(1, stacked ? height * stackedGridRatio : height - 46);
+    const axisHeight = Math.max(1, stacked ? height * panelRatio : height - 46);
     const interval = Math.max(0, Math.ceil(model.ticks.length * tickHeight / axisHeight - 0.001) - 1);
     const labels = (axis) => ({ ...axis, axisLabel: { ...axis.axisLabel, interval } });
     return { ...model.option, yAxis: stacked ? model.option.yAxis.map(labels) : labels(model.option.yAxis) };
-  }, [model, height, stacked]);
+  }, [model, height, stacked, panelRatio]);
   const viewport = useChartViewport();
   const [selection, setSelection] = useState(null);
   if (selection && (selection.model !== model || selection.repo !== repo)) setSelection(null);
@@ -263,6 +267,7 @@ export default function TimingDistribution({ data, mode, metric, label, empty, j
   const [bandSetting, setBandSetting] = useChartPref("executionTimingBands:" + (jobs ? "jobs:" : "overall:") + metric, "auto", validBandWidth);
   const actionsRepo = (jobs || metric === "ci" || metric === "wait") && validRepo(repo) ? repo : null;
   const stacked = jobs && !numeric;
+  const layout = stacked ? stackedLayouts[Object.keys(jobOs).length] : null;
   const title = (jobs ? "CI ジョブの" : "") + label + "の" + (numeric ? "散布図" : "ヒートマップ");
   const model = useMemo(() => {
     const samplesFor = (key) => data?.distribution?.[key] ?? [];
@@ -293,9 +298,9 @@ export default function TimingDistribution({ data, mode, metric, label, empty, j
       option: {
         ...base,
         grid: stacked ? groups.map((_, i) => ({
-          left: 66, right: 66, top: i ? "53%" : "7%", height: stackedGridRatio * 100 + "%", outerBoundsMode: "none",
+          left: 66, right: 66, top: layout.tops[i], height: layout.ratio * 100 + "%", outerBoundsMode: "none",
         })) : grid,
-        xAxis: stacked ? groups.map((_, i) => ({ ...xAxis, gridIndex: i, axisLabel: { ...timeLabels, show: i === 1 } })) : xAxis,
+        xAxis: stacked ? groups.map((_, i) => ({ ...xAxis, gridIndex: i, axisLabel: { ...timeLabels, show: i === groups.length - 1 } })) : xAxis,
         yAxis: stacked ? groups.map(({ os, samples }, i) => ({
           ...yAxis, gridIndex: i, name: os + (samples.length ? "" : " · 計測なし"),
           nameLocation: "end", nameGap: 8, nameTextStyle: { align: "left", color: style.axisLabel.color },
@@ -305,12 +310,12 @@ export default function TimingDistribution({ data, mode, metric, label, empty, j
         tooltip: { ...base.tooltip, trigger: "item", formatter: plot.tooltip },
       },
     };
-  }, [data, metric, numeric, label, theme, jobOs, stacked, hidden, bandSetting]);
+  }, [data, metric, numeric, label, theme, jobOs, stacked, layout, hidden, bandSetting]);
 
   const runColumn = { ...scatterColumns[4], format: (id) => <ActionsLink href={actionsRunUrl(actionsRepo, id)} label={"Run " + id}>{id ?? "—"}</ActionsLink> };
   const jobColumn = { key: "jobId", label: "Job", format: (id, sample) => <ActionsLink href={sampleUrl(actionsRepo, sample, true)} label={"Job " + id}>{id ?? "—"}</ActionsLink> };
   return (
-    <ChartFrame id={(jobs ? "execution-timing-jobs-" : "execution-timing-") + mode} title={title} numeric={numeric} height={stacked ? 440 : undefined} minHeight={!numeric && model ? Math.max(stacked ? 360 : 264, Math.ceil(model.ticks.length * tickHeight / (stacked ? stackedGridRatio : 1) + (stacked ? 0 : 46))) : undefined}
+    <ChartFrame id={(jobs ? "execution-timing-jobs-" : "execution-timing-") + mode} title={title} numeric={numeric} height={layout?.height} minHeight={!numeric && model ? Math.max(layout?.minHeight ?? 264, Math.ceil(model.ticks.length * tickHeight / (layout?.ratio ?? 1) + (layout ? 0 : 46))) : undefined}
       controls={!numeric && model && <label className="timing-band-control">
         所要時間の区切り
         <select value={bandSetting} onChange={(event) => setBandSetting(event.target.value)}>
@@ -347,7 +352,7 @@ export default function TimingDistribution({ data, mode, metric, label, empty, j
     >
       {({ height }) => model && (numeric && !model.series.length
         ? <p className="chart-summary timing-hidden" role="status" style={{ height }}>すべての系列が非表示です。凡例を選択すると再表示できます。</p>
-        : <TimingPlot height={height} stacked={stacked} model={model} repo={actionsRepo} jobs={jobs} measureLabel={label}
+        : <TimingPlot height={height} panelRatio={layout?.ratio} model={model} repo={actionsRepo} jobs={jobs} measureLabel={label}
         label={stacked ? title + " · " + model.option.yAxis.map(({ name }) => name).join(" / ") : title} title={title} yUnit=" ms" />)}
     </ChartFrame>
   );
