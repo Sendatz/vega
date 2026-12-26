@@ -25,8 +25,9 @@ const allOs = { ...pairedOs, windows: { label: "Windows", color: "var(--status-p
 const jobMeasures = { "": "実行時間", Wait: "開始待ち", Check: "npm run check" };
 
 function shownOs(data) {
+  const declared = data?.coverage?.missing?.windows !== undefined;
   const measured = Object.keys(jobMeasures).some((suffix) => data?.metrics["windows" + suffix]?.n > 0);
-  return measured || data?.coverage?.preStartCancelled?.windows > 0 ? allOs : pairedOs;
+  return declared || measured || data?.coverage?.preStartCancelled?.windows > 0 ? allOs : pairedOs;
 }
 
 function JobCoverage({ data, osMap, measure, loading, collecting, onLoad, onPause }) {

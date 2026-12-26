@@ -2125,12 +2125,14 @@ for (const [engine, width] of [["chromium", 1440], ["webkit", 320]]) {
     page.setDefaultTimeout(7000);
     const samples = [["macos", 1000, 5000], ["ubuntu", 1000, 7000], ["windows", 1000, 9000], ["windows", 3601000, 11000]]
       .map(([kind, offset, durationMs], index) => ({ kind, at: from + offset, durationMs, waitMs: 1000, checkMs: 500, status: "pass", runId: 200 + index, jobId: 300 + index }));
+    let windowsSamples = true;
     await page.route("**/api/v2/timings?*", (route) => {
       const params = new URL(route.request().url()).searchParams;
       const jobs = params.get("jobs") === "os";
       const coverage = jobs ? { total: 1, fetched: 1, pending: 0, failed: 0, partial: 0, source: "available", batchSize: 4,
-        missing: { macos: 0, ubuntu: 0, windows: 1 }, preStartCancelled: { macos: 0, ubuntu: 0, windows: 2 } } : undefined;
-      return route.fulfill({ json: buildTimings({ samples: jobs ? samples : [], warnings: [], from, to, step: params.get("step"), coverage, canLoad: false,
+        missing: { macos: 0, ubuntu: 0, windows: 1 }, preStartCancelled: { macos: 0, ubuntu: 0, windows: windowsSamples ? 2 : 0 } } : undefined;
+      const served = samples.filter(({ kind }) => windowsSamples || kind !== "windows");
+      return route.fulfill({ json: buildTimings({ samples: jobs ? served : [], warnings: [], from, to, step: params.get("step"), coverage, canLoad: false,
         includeDistribution: params.get("distribution") === "1" }) });
     });
     await page.goto(f.base + `?refresh=0#/analytics?section=timing&from=${from}&to=${to}&step=1h`);
@@ -2168,6 +2170,17 @@ for (const [engine, width] of [["chromium", 1440], ["webkit", 320]]) {
       };
     });
     assert.deepEqual(layout, { counts: [1, 1, 2], labels: [false, false, true], scale: [0, 2, 4], separated: true, aligned: true, inside: true });
+    windowsSamples = false;
+    await page.reload();
+    await plot(page, heat).locator("canvas").first().waitFor();
+    await page.getByText(/計測なし macOS 0 件 \/ Ubuntu 0 件 \/ Windows 1 件/).waitFor();
+    assert.match(await plot(page, heat).getAttribute("aria-label"), /macOS \/ Ubuntu \/ Windows · 計測なし/);
+    assert.deepEqual((await seriesData(page, heat)).slice(4).map(({ data }) => data), [[], []]);
+    assert.deepEqual(await page.locator(".timing-summary dt").allTextContents(), ["macOS 実行時間", "Ubuntu 実行時間", "Windows 実行時間"]);
+    await modes.getByRole("radio", { name: "散布図" }).click();
+    await plot(page, scatter).locator("canvas").waitFor();
+    await page.locator(".timing-legend").getByText("Windows · 計測なし", { exact: true }).waitFor();
+    assert.deepEqual((await seriesData(page, scatter)).map(({ name }) => name), ["macOS 成功", "Ubuntu 成功"]);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   });
 }
