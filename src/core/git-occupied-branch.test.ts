@@ -22,7 +22,9 @@ function createWorktrees(t: TestContext, format: ObjectFormat) {
     GIT_ATTR_NOSYSTEM: '1',
   };
   const custom: NodeJS.ProcessEnv = { ...plain, GIT_CONFIG_GLOBAL: join(root, 'profile') };
+  const inert: NodeJS.ProcessEnv = { ...plain, GIT_CONFIG_GLOBAL: join(root, 'inert-profile') };
   writeFileSync(join(root, 'profile'), '[core]\n\tautocrlf = false\n');
+  writeFileSync(join(root, 'inert-profile'), '[core]\n\tignorecase = false\n');
   mkdirSync(repo);
   assert.equal(tryExecGitSyncInProcess(repo, ['init', '-q', '-b', 'main', `--object-format=${format}`], plain), '');
 
@@ -67,12 +69,13 @@ function createWorktrees(t: TestContext, format: ObjectFormat) {
   });
   const run = (name: WorktreeName, env: NodeJS.ProcessEnv, ...args: string[]): string | undefined =>
     tryExecGitSyncInProcess(join(root, name), args, env);
-  return { plain, custom, first, second, gitDir, setBranch, head, text, stored, run };
+  return { plain, custom, inert, first, second, gitDir, setBranch, head, text, stored, run };
 }
 
 for (const format of ['sha1', 'sha256'] as const) {
   test(`${format} switches decline a branch held by another worktree and keep free targets in process`, (t) => {
-    const { plain, custom, first, second, setBranch, head, text, stored, run } = createWorktrees(t, format);
+    const { plain, custom, inert, first, second, setBranch, head, text, stored, run } = createWorktrees(t, format);
+    const windows = process.platform === 'win32';
     const routes = format === 'sha1'
       ? [{ command: 'switch', profile: 'plain', env: plain }, { command: 'checkout', profile: 'custom', env: custom }]
       : [{ command: 'checkout', profile: 'plain', env: plain }];
@@ -106,13 +109,23 @@ for (const format of ['sha1', 'sha256'] as const) {
         },
         { args: [command, '-q', 'linked'], head: 'ref: refs/heads/linked', text: 'first\n' },
       ];
+      const freeEnv = windows && profile === 'custom' ? inert : env;
       for (const step of steps) {
         const label = `${profile}: ${step.args.join(' ')}`;
-        assert.equal(run('linked', env, ...step.args), '', label);
+        assert.equal(run('linked', freeEnv, ...step.args), '', label);
         assert.equal(head('linked'), step.head, label);
         assert.equal(text('linked'), step.text, label);
       }
     }
+
+    const before = stored('linked');
+    const label = 'autocrlf=false: checkout -q free';
+    assert.equal(run('linked', custom, 'checkout', '-q', 'free'), windows ? undefined : '', label);
+    const after = stored('linked');
+    assert.equal(after.index.equals(before.index), windows, label);
+    assert.deepEqual(after, windows
+      ? before
+      : { ...before, head: 'ref: refs/heads/free', text: 'second\n', index: after.index }, label);
   });
 }
 
