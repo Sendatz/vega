@@ -1892,7 +1892,7 @@ function attributesHome(env: NodeJS.ProcessEnv, systemDisabled: boolean): string
   return isolated ? undefined : homedir();
 }
 
-function userAttributesMayApply(worktreeRoot: string, commonDir: string, env: NodeJS.ProcessEnv): boolean {
+function userAttributesMayApply(worktreeRoot: string, commonDir: string, env: NodeJS.ProcessEnv = ambientEnv()): boolean {
   if (!hasBenignGitConfigEnv(env)) return true;
   for (let i = 0; i < Number(env.GIT_CONFIG_COUNT ?? 0); i++) {
     if ((env[`GIT_CONFIG_KEY_${i}`] ?? '').toLowerCase() === 'core.attributesfile') return false;
@@ -3660,6 +3660,7 @@ function writeLinkedCheckout({ commonDir, worktreePath, branchRef, createBranch,
   readonly commitSha: string;
   readonly plan: LinkedTreePlan;
 }): boolean {
+  if (userAttributesMayApply(worktreePath, commonDir)) return false;
   const owned: OwnedPath[] = [];
   const claimText = (path: string, text: string): BigIntStats => claimPath(owned, path, 0o100666, Buffer.from(text));
   const claimMissingDirectories = (path: string): void => {
@@ -6002,7 +6003,7 @@ function tryFastCheckoutOrSwitchSync(
     let entries: GeneralIndexEntry[] | undefined;
     try { entries = parseGeneralDircV2Index(readFileSync(join(dirs.gitDir, 'index')), 'sha1'); } catch { return undefined; }
     if (entries === undefined || entries.some((e) => e.stage !== 0)) return undefined;
-    if (needsWindowsAttributes(dirs, canonicalCwd, [relPath], entries.map((e) => e.path))) return undefined;
+    if (userAttributesMayApply(canonicalCwd, dirs.commonDir) || needsWindowsAttributes(dirs, canonicalCwd, [relPath], entries.map((e) => e.path))) return undefined;
     const target = entries.find((e) => e.path === relPath);
     if (target === undefined || (target.mode !== 0o100644 && target.mode !== 0o100755)) return undefined;
     const blobBytes = readLooseBlobBytesInDirs(objectsDirs, target.oid.toString('hex'), 262_144);
@@ -6165,7 +6166,7 @@ function tryFastCheckoutOrSwitchSync(
     }
   }
 
-  if (!applyCleanTreeTransitionSync(canonicalCwd, dirs.gitDir, objectsDirs, targetTree, cleanInfo, true)) return undefined;
+  if (!applyCleanTreeTransitionSync(canonicalCwd, dirs, objectsDirs, targetTree, cleanInfo, true)) return undefined;
   try {
     writeFileSync(join(dirs.gitDir, 'HEAD'), nextHeadContent);
     return '';
@@ -6176,12 +6177,13 @@ function tryFastCheckoutOrSwitchSync(
 
 function applyCleanTreeTransitionSync(
   canonicalCwd: string,
-  gitDir: string,
+  dirs: { readonly gitDir: string; readonly commonDir: string },
   objectsDirs: readonly string[],
   targetTree: string,
   cleanInfo: { readonly diskFiles: ReadonlyMap<string, DiskFileEntry> },
   allowControlChars: boolean,
 ): boolean {
+  if (userAttributesMayApply(canonicalCwd, dirs.commonDir)) return false;
   const nextFiles: {
     readonly relPath: string;
     readonly pathBuf: Buffer;
@@ -6266,7 +6268,7 @@ function applyCleanTreeTransitionSync(
       const st = lstatSync(fullPath, { bigint: true });
       entryBuffers.push(encodeStattedIndexEntry(st, targetMode, file.oidBuf, file.pathBuf, 20));
     }
-    writeFileSync(join(gitDir, 'index'), Buffer.concat(serializeIndexV2(entryBuffers, 'sha1')));
+    writeFileSync(join(dirs.gitDir, 'index'), Buffer.concat(serializeIndexV2(entryBuffers, 'sha1')));
     return true;
   } catch {
     return false;
@@ -7439,7 +7441,7 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
           return undefined;
         }
       }
-      if (!applyCleanTreeTransitionSync(canonicalCwd, dirs.gitDir, objectsDirs, targetTree, cleanInfo, false)) return undefined;
+      if (!applyCleanTreeTransitionSync(canonicalCwd, dirs, objectsDirs, targetTree, cleanInfo, false)) return undefined;
       try {
         mkdirSync(dirname(refUpdatePath), { recursive: true });
         writeFileSync(refUpdatePath, `${targetSha}\n`);
@@ -8565,7 +8567,7 @@ function trySwitchCleanLooseTreeGeneralSync(
     try { writeFileSync(join(dirs.gitDir, 'HEAD'), nextHeadContent); return ''; } catch { return undefined; }
   }
   const targetFlat = flattenLooseGeneralTreeSync(objectsDirs, targetTree, repoFmt);
-  if (needsWindowsAttributes(dirs, canonicalCwd, [])) return undefined;
+  if (userAttributesMayApply(canonicalCwd, dirs.commonDir) || needsWindowsAttributes(dirs, canonicalCwd, [])) return undefined;
   if (targetFlat === undefined || [...targetFlat.values()].some((e) => e.mode !== 0o100644 && e.mode !== 0o100755)) {
     return undefined;
   }
@@ -10100,7 +10102,7 @@ function tryExecExtendedWave8GitSubcommandSync(
         const headFlat = headTreeSha === undefined ? undefined : flattenLooseGeneralTreeSync(objectsDirs, headTreeSha, repoFmt);
         const otherFlat = otherTreeSha === undefined ? undefined : flattenLooseGeneralTreeSync(objectsDirs, otherTreeSha, repoFmt);
         if (headFlat === undefined || otherFlat === undefined) return undefined;
-        if ([...otherFlat.values()].some((e) => e.mode !== 0o100644 && e.mode !== 0o100755)) return undefined;
+        if (userAttributesMayApply(canonicalCwd, dirs.commonDir) || [...otherFlat.values()].some((e) => e.mode !== 0o100644 && e.mode !== 0o100755)) return undefined;
         try {
           for (const oldPath of headFlat.keys()) {
             if (!otherFlat.has(oldPath)) {
