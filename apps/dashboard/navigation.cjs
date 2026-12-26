@@ -519,17 +519,44 @@ test("compact WebKit analytics layout navigation fits all touch targets", async 
   const edit = nav.getByRole("button", { name: "配置を編集" });
   for (const width of [320, 390]) {
     await page.setViewportSize({ width, height: 540 });
-    const bounds = await nav.boundingBox();
-    await nav.evaluate((el) => { el.scrollLeft = 0; });
+    assert.equal(await nav.getByRole("link").count() + await edit.count(), 8, "navigation target count at " + width);
+    const { bounds, scrollLeft, scrollWidth, clientWidth, targets } = await nav.evaluate((el) => {
+      const rect = (node) => {
+        const { x, y, width, height } = node.getBoundingClientRect();
+        return { x, y, width, height };
+      };
+      return {
+        bounds: rect(el),
+        scrollLeft: el.scrollLeft,
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+        targets: [...el.querySelectorAll("a, button")].map((node) => ({
+          label: node.getAttribute("aria-label") ?? node.innerText,
+          box: rect(node),
+        })),
+      };
+    });
+    assert.equal(targets.length, 8, "rendered navigation target count at " + width);
+    assert.ok(scrollWidth <= clientWidth && scrollLeft === 0, "navigation scrolls horizontally at " + width);
     let previousScrollRight = bounds.x;
-    for (const target of [...await nav.getByRole("link").all(), edit]) {
-      await target.scrollIntoViewIfNeeded();
-      const scrollLeft = await nav.evaluate((el) => el.scrollLeft);
-      const box = await target.boundingBox();
-      const label = await target.getAttribute("aria-label") ?? await target.innerText();
+    let rowTop = bounds.y;
+    let rowBottom = bounds.y;
+    for (const [index, { label, box }] of targets.entries()) {
+      if (box.y >= rowBottom - 0.5) {
+        previousScrollRight = bounds.x;
+        rowTop = box.y;
+      }
       assert.ok(box.width >= 48 && box.height >= 48, label + " touch target at " + width);
+      assert.ok(box.y + box.height > rowTop + 0.5, label + " is out of order at " + width);
       assert.ok(scrollLeft + box.x >= previousScrollRight - 0.5, label + " overlaps the previous target at " + width);
       assert.ok(box.x >= bounds.x - 0.5 && box.x + box.width <= bounds.x + bounds.width + 0.5, label + " is clipped at " + width);
+      assert.ok(box.y >= bounds.y - 0.5 && box.y + box.height <= bounds.y + bounds.height + 0.5, label + " is clipped vertically at " + width);
+      for (const other of targets.slice(index + 1)) {
+        const overlapX = Math.min(box.x + box.width, other.box.x + other.box.width) - Math.max(box.x, other.box.x);
+        const overlapY = Math.min(box.y + box.height, other.box.y + other.box.height) - Math.max(box.y, other.box.y);
+        assert.ok(overlapX <= 0.5 || overlapY <= 0.5, label + " overlaps " + other.label + " at " + width);
+      }
+      rowBottom = Math.max(rowBottom, box.y + box.height);
       previousScrollRight = scrollLeft + box.x + box.width;
     }
   }
