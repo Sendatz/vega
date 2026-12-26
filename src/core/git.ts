@@ -5997,6 +5997,8 @@ function mayBeHeldByAnotherWorktree(
   }
 }
 
+const branchChangeBlocker = /^(?:index\.lock|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|rebase-merge|rebase-apply|sequencer)$/;
+
 function tryFastCheckoutOrSwitchSync(
   cwd: string,
   rest: readonly string[],
@@ -6094,6 +6096,7 @@ function tryFastCheckoutOrSwitchSync(
   try {
     canonicalCwd = realpathSync(cwd);
     if (!lstatSync(join(dirs.gitDir, 'HEAD')).isFile()) return undefined;
+    if (readdirSync(dirs.gitDir).some((name) => branchChangeBlocker.test(name))) return undefined;
   } catch {
     return undefined;
   }
@@ -6102,7 +6105,6 @@ function tryFastCheckoutOrSwitchSync(
     : lstatSync(join(canonicalCwd, '.git'), { throwIfNoEntry: false })?.isFile() === true;
   if (!isRoot) return undefined;
   if (hasPackedRefsTurnSync(dirs.commonDir)) return undefined;
-  if (statSync(join(dirs.gitDir, 'index.lock'), { throwIfNoEntry: false }) !== undefined) return undefined;
   let localCfg = '';
   try { localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8'); } catch { return undefined; }
   const repoFmt = detectRepoObjectFormatSync(dirs.commonDir);
