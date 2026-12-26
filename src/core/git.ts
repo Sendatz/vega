@@ -4872,6 +4872,12 @@ async function tryStageRegularFilesInProcess(
   return stageRegularFiles(worktreeRoot, dirs, relPaths, indexPath, entryMap);
 }
 
+function parentsOf(path: string): string[] {
+  const parents: string[] = [];
+  for (let slash = path.indexOf('/'); slash !== -1; slash = path.indexOf('/', slash + 1)) parents.push(path.slice(0, slash));
+  return parents;
+}
+
 function stageRegularFiles(
   worktreeRoot: string,
   dirs: { readonly commonDir: string },
@@ -4902,11 +4908,7 @@ function stageRegularFiles(
   const sorted = [...entryMap.entries()]
     .map(([p, buf]) => ({ path: p, key: Buffer.from(p, 'utf8'), buf }))
     .sort((a, b) => Buffer.compare(a.key, b.key));
-  for (let i = 0; i < sorted.length - 1; i++) {
-    const cur = sorted[i];
-    const next = sorted[i + 1];
-    if (cur !== undefined && next !== undefined && next.path.startsWith(`${cur.path}/`)) return false;
-  }
+  if (sorted.some(({ path }) => parentsOf(path).some((parent) => entryMap.has(parent)))) return false;
   try {
     for (const payload of payloads) {
       writeLooseSha1ObjectSync(dirs.commonDir, payload);
@@ -9377,7 +9379,6 @@ function tryExtendedAddSync(
   if (ignoreMatcher === undefined) return undefined;
   const trackedDirs = new Set(force ? [] : existing.map((e) => dirname(e.path)));
   const ignoredTrackedDirs = new Set([...trackedDirs].filter((dir) => dir !== '.' && ignoreMatcher(dir, true)));
-  const parentsOf = (path: string): string[] => path.split('/').slice(0, -1).map((_, depth, parts) => parts.slice(0, depth + 1).join('/'));
   const gitlinks = new Set(existing.filter((e) => e.mode === 0o160000).map((e) => e.path));
   const trackedFiles = new Set(existing.filter((e) => e.mode !== 0o160000).map((e) => e.path));
   const trackedParents = new Set(existing.flatMap((e) => parentsOf(e.path)));
@@ -9521,7 +9522,7 @@ function tryExtendedAddSync(
     if (cleaned !== '.' && (cleaned.startsWith('/') || cleaned.split('/').some((s) => s === '' || s === '.' || s === '..' || s === '.git'))) {
       return undefined;
     }
-    if (needsNativePathLookup(worktreeRoot, cleaned)) return undefined;
+    if (parentsOf(cleaned).some((parent) => byPath.has(parent)) || needsNativePathLookup(worktreeRoot, cleaned)) return undefined;
     if (hasAttributesAbove(worktreeRoot, cleaned) || needsWindowsAttributes(dirs, worktreeRoot, [], existing.map((e) => e.path))) return undefined;
     stageTarget(cleaned, cleaned !== rawSpec);
     if (aborted) return undefined;
