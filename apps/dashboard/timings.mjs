@@ -172,8 +172,11 @@ export function ciTimings(runs) {
 const runnerLabels = {
   macos: /^macos-(?:latest|[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)*)$/i,
   ubuntu: /^ubuntu-(?:latest|[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)*)$/i,
+  windows: /^windows-(?:latest|[0-9]+(?:\.[0-9]+)?(?:-[a-z0-9]+)*)$/i,
 };
 const runners = Object.keys(runnerLabels);
+const checkJobName = new RegExp(`^check(?: \\((?:${runners.join("|")})-[^()]+\\))?$`);
+const perRunner = () => Object.fromEntries(runners.map((os) => [os, 0]));
 const jobFields = { "": "durationMs", Wait: "waitMs", Check: "checkMs" };
 const jobMetrics = runners.flatMap((os) => Object.entries(jobFields).map(([suffix, field]) => ({
   key: os + suffix, os, field,
@@ -190,7 +193,7 @@ function jobMeasurements(payload, runId) {
   let partial = total !== jobs.length;
   for (const job of jobs) {
     const { id, name, status, conclusion, labels, created_at, started_at, completed_at, runner_id, runner_name, steps } = job ?? {};
-    if (typeof name !== "string" || !/^check(?: \((?:macos|ubuntu)-[^()]+\))?$/.test(name) || conclusion === "skipped") continue;
+    if (typeof name !== "string" || !checkJobName.test(name) || conclusion === "skipped") continue;
     const kinds = runners.filter((os) => Array.isArray(labels) && labels.some((label) =>
       typeof label === "string" && runnerLabels[os].test(label)));
     if (kinds.length === 0) continue;
@@ -259,10 +262,10 @@ export function createJobTimingReader(fetchJobs) {
     if (inFlight) await inFlight;
     const coverage = {
       total: cohort.length, fetched: 0, pending: 0, failed: cohort.length - attempts.length, partial: 0,
-      missing: { macos: 0, ubuntu: 0 },
+      missing: perRunner(),
       source: !Array.isArray(fetched.runs) ? "unavailable" : fetched.truncatedFeeds?.runs ? "limited" : "available",
-      missingByMetric: { macosWait: 0, ubuntuWait: 0, macosCheck: 0, ubuntuCheck: 0 },
-      preStartCancelled: { macos: 0, ubuntu: 0 }, batchSize,
+      missingByMetric: Object.fromEntries(jobMetrics.filter(({ key, os }) => key !== os).map(({ key }) => [key, 0])),
+      preStartCancelled: perRunner(), batchSize,
     };
     const samples = [];
     for (const { key, at } of attempts) {
