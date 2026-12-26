@@ -5065,6 +5065,69 @@ function tryCommitStagedIndexLooseSync(
   }
 }
 
+function tryExecLocalGitConfig(cwd: string, rest: readonly string[]): string | undefined {
+  if (
+    (rest.length === 2 && rest[1] === 'remote.origin.promisor')
+    || (rest.length === 3 && rest[1] === '--get' && rest[2] === 'remote.origin.promisor')
+  ) {
+    const dirs = resolveLocalGitDirsSync(cwd);
+    if (dirs === undefined) return undefined;
+    try {
+      const cfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8');
+      if (!/\[(?:include|includeIf)\b/i.test(cfg)) {
+        let inOrigin = false;
+        let val: string | undefined;
+        for (const rawLine of cfg.split(/\r?\n/)) {
+          const t = rawLine.trim();
+          if (t === '' || t.startsWith('#') || t.startsWith(';')) continue;
+          if (t.startsWith('[')) {
+            const match = classifyOriginSection(t);
+            if (match === undefined) return undefined;
+            inOrigin = match;
+            continue;
+          }
+          if (inOrigin) {
+            const kv = /^promisor\s*=\s*(\S+)$/i.exec(t);
+            if (kv?.[1] !== undefined) val = kv[1];
+          }
+        }
+        if (val !== undefined) return `${val}\n`;
+      }
+    } catch {}
+    return undefined;
+  }
+  let key: string | undefined;
+  let value: string | undefined;
+  if (rest.length === 3) {
+    key = rest[1];
+    value = rest[2];
+  } else if (rest.length === 4 && rest[1] === '--local') {
+    key = rest[2];
+    value = rest[3];
+  }
+  if (key === undefined || value === undefined) return undefined;
+  if (!isSafeLocalConfigMutation(key, value)) return undefined;
+  const dirs = resolveLocalGitDirsSync(cwd);
+  if (
+    dirs === undefined
+    || (dirs.gitDir !== dirs.commonDir && statSync(join(dirs.gitDir, 'config.worktree'), { throwIfNoEntry: false }) !== undefined)
+  ) return undefined;
+  const cfgPath = join(dirs.commonDir, 'config');
+  let existing = '';
+  try { existing = readFileSync(cfgPath, 'utf8'); } catch { return undefined; }
+  if (existing === '' || /\[(?:include|includeIf)\b|worktreeConfig/i.test(existing)) return undefined;
+  const dot = key.indexOf('.');
+  const section = key.slice(0, dot);
+  const prop = key.slice(dot + 1);
+  const prefix = existing.endsWith('\n') ? existing : `${existing}\n`;
+  try {
+    writeFileSync(cfgPath, `${prefix}[${section}]\n\t${prop} = ${value}\n`);
+    return '';
+  } catch {
+    return undefined;
+  }
+}
+
 async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly string[]): Promise<string | undefined> {
   if (!isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv()) {
     return undefined;
@@ -5151,68 +5214,7 @@ async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly
     }
   }
 
-  if (sub === 'config') {
-    if (
-      (rest.length === 2 && rest[1] === 'remote.origin.promisor')
-      || (rest.length === 3 && rest[1] === '--get' && rest[2] === 'remote.origin.promisor')
-    ) {
-      const dirs = resolveLocalGitDirsSync(cwd);
-      if (dirs === undefined) return undefined;
-      try {
-        const cfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8');
-        if (!/\[(?:include|includeIf)\b/i.test(cfg)) {
-          let inOrigin = false;
-          let val: string | undefined;
-          for (const rawLine of cfg.split(/\r?\n/)) {
-            const t = rawLine.trim();
-            if (t === '' || t.startsWith('#') || t.startsWith(';')) continue;
-            if (t.startsWith('[')) {
-              const match = classifyOriginSection(t);
-              if (match === undefined) return undefined;
-              inOrigin = match;
-              continue;
-            }
-            if (inOrigin) {
-              const kv = /^promisor\s*=\s*(\S+)$/i.exec(t);
-              if (kv?.[1] !== undefined) val = kv[1];
-            }
-          }
-          if (val !== undefined) return `${val}\n`;
-        }
-      } catch {}
-      return undefined;
-    }
-    let key: string | undefined;
-    let value: string | undefined;
-    if (rest.length === 3) {
-      key = rest[1];
-      value = rest[2];
-    } else if (rest.length === 4 && rest[1] === '--local') {
-      key = rest[2];
-      value = rest[3];
-    }
-    if (key === undefined || value === undefined) return undefined;
-    if (!isSafeLocalConfigMutation(key, value)) return undefined;
-    const dirs = resolveLocalGitDirsSync(cwd);
-    if (
-      dirs === undefined
-      || (dirs.gitDir !== dirs.commonDir && statSync(join(dirs.gitDir, 'config.worktree'), { throwIfNoEntry: false }) !== undefined)
-    ) return undefined;
-    const cfgPath = join(dirs.commonDir, 'config');
-    let existing = '';
-    try { existing = readFileSync(cfgPath, 'utf8'); } catch { return undefined; }
-    if (existing === '' || /\[(?:include|includeIf)\b|worktreeConfig/i.test(existing)) return undefined;
-    const dot = key.indexOf('.');
-    const section = key.slice(0, dot);
-    const prop = key.slice(dot + 1);
-    const prefix = existing.endsWith('\n') ? existing : `${existing}\n`;
-    try {
-      writeFileSync(cfgPath, `${prefix}[${section}]\n\t${prop} = ${value}\n`);
-      return '';
-    } catch {
-      return undefined;
-    }
-  }
+  if (sub === 'config') return tryExecLocalGitConfig(cwd, rest);
 
   if (sub === 'add' && rest.length >= 2) {
     const dirs = await resolveLocalGitDirs(cwd);
@@ -6689,60 +6691,7 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
     }
   }
 
-  if (sub === 'config') {
-    if (
-      (rest.length === 2 && rest[1] === 'remote.origin.promisor')
-      || (rest.length === 3 && rest[1] === '--get' && rest[2] === 'remote.origin.promisor')
-    ) {
-      const dirs = resolveLocalGitDirsSync(cwd);
-      if (dirs === undefined) return undefined;
-      try {
-        const cfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8');
-        if (!/\[(?:include|includeIf)\b/i.test(cfg)) {
-          let inOrigin = false;
-          let val: string | undefined;
-          for (const rawLine of cfg.split(/\r?\n/)) {
-            const t = rawLine.trim();
-            if (t === '' || t.startsWith('#') || t.startsWith(';')) continue;
-            if (t.startsWith('[')) {
-              const match = classifyOriginSection(t);
-              if (match === undefined) return undefined;
-              inOrigin = match;
-              continue;
-            }
-            if (inOrigin) {
-              const kv = /^promisor\s*=\s*(\S+)$/i.exec(t);
-              if (kv?.[1] !== undefined) val = kv[1];
-            }
-          }
-          if (val !== undefined) return `${val}\n`;
-        }
-      } catch {}
-      return undefined;
-    }
-    let key: string | undefined;
-    let value: string | undefined;
-    if (rest.length === 3) { key = rest[1]; value = rest[2]; }
-    else if (rest.length === 4 && rest[1] === '--local') { key = rest[2]; value = rest[3]; }
-    if (key === undefined || value === undefined || !isSafeLocalConfigMutation(key, value)) return undefined;
-    const dirs = resolveLocalGitDirsSync(cwd);
-    if (
-      dirs === undefined
-      || (dirs.gitDir !== dirs.commonDir && statSync(join(dirs.gitDir, 'config.worktree'), { throwIfNoEntry: false }) !== undefined)
-    ) return undefined;
-    const cfgPath = join(dirs.commonDir, 'config');
-    let existing = '';
-    try { existing = readFileSync(cfgPath, 'utf8'); } catch { return undefined; }
-    if (existing === '' || /\[(?:include|includeIf)\b|worktreeConfig/i.test(existing)) return undefined;
-    const dot = key.indexOf('.');
-    const prefix = existing.endsWith('\n') ? existing : `${existing}\n`;
-    try {
-      writeFileSync(cfgPath, `${prefix}[${key.slice(0, dot)}]\n\t${key.slice(dot + 1)} = ${value}\n`);
-      return '';
-    } catch {
-      return undefined;
-    }
-  }
+  if (sub === 'config') return tryExecLocalGitConfig(cwd, rest);
 
   if (sub === 'add' && rest.length >= 2) {
     const dirs = resolveLocalGitDirsSync(cwd);
