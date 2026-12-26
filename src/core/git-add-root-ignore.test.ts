@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -47,6 +47,44 @@ function refuse(repo: Repo, label: string, ...paths: string[]): void {
   assert.equal(add(repo, '--', ...paths), undefined, label);
   assert.deepEqual(stored(repo), before, label);
 }
+
+function setIgnoreCase(repo: Repo, value: boolean): void {
+  const path = join(repo.path, '.git', 'config');
+  const config = readFileSync(path, 'utf8').replace(/^\s*ignorecase = .*\n/m, '');
+  writeFileSync(path, config.replace('[core]\n', `[core]\n\tignorecase = ${value}\n`));
+}
+
+test('significant whitespace in a root rule declines while trailing spaces and CRLF stay in process', (t) => {
+  const repo = makeRepo(t, 'skip/');
+  for (const rule of [' skip/', '\tskip/', 'skip/\t']) {
+    writeFileSync(join(repo.path, '.gitignore'), `${rule}\n`);
+    for (const path of ['a', '.']) refuse(repo, `${JSON.stringify(rule)}: ${path}`, path);
+  }
+  for (const rule of ['skip/  ', 'skip/\r', 'skip/ \r']) {
+    writeFileSync(join(repo.path, '.gitignore'), `${rule}\n`);
+    assert.equal(add(repo, '--', 'a'), '', JSON.stringify(rule));
+    const staged = readFileSync(repo.index);
+    assert.ok(staged.includes(neighbor), JSON.stringify(rule));
+    assert.ok(!staged.includes(deepChild), JSON.stringify(rule));
+  }
+});
+
+test('a root rule differing only by case declines unless core.ignorecase is false', (t) => {
+  const folding = makeRepo(t, 'SKIP/');
+  setIgnoreCase(folding, true);
+  for (const path of [deepChild, 'a/skip', 'a', '.']) refuse(folding, path, path);
+
+  const exact = makeRepo(t, 'SKIP/');
+  setIgnoreCase(exact, false);
+  assert.equal(add(exact, '--', 'a'), '');
+  assert.ok(readFileSync(exact.index).includes(deepChild));
+
+  const renamed = makeRepo(t, 'VALID.txt');
+  setIgnoreCase(renamed, true);
+  assert.equal(add(renamed, '-f', '--', 'valid.txt'), '');
+  renameSync(join(renamed.path, 'valid.txt'), join(renamed.path, 'VALID.txt'));
+  refuse(renamed, 'tracked case variant', '.');
+});
 
 test('explicit add below a root-ignored directory declines before writing the index or objects', (t) => {
   const repo = makeRepo(t, 'skip');
