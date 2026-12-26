@@ -184,6 +184,32 @@ test('async explicit add writes the expected raw entries', async (t) => {
   assertEntries(readFileSync(index), repo, smallPaths);
 });
 
+test('sync and async explicit add write identical index bytes and preserve an earlier staged entry', async (t) => {
+  const { repo, index } = makeRepo(t);
+  writeFiles(repo, smallPaths);
+  const addAsync = (...names: string[]) => withAmbientEnv(env, () => execGit(repo, ['add', '--', ...names]));
+
+  git(repo, 'add', '--', 'a');
+  const prior = readFileSync(index);
+  assertEntries(prior, repo, ['a']);
+  rmSync(index);
+  assert.equal(await addAsync('a'), '');
+  assert.deepEqual(readFileSync(index), prior);
+
+  writeFileSync(join(repo, 'a'), 'changed after staging\n');
+  const added = smallPaths.slice(1);
+  git(repo, 'add', '--', ...added);
+  const incremental = readFileSync(index);
+  assert.deepEqual(decodeIndex(incremental, 'sha1'), [
+    ...decodeIndex(prior, 'sha1'),
+    ...expectedEntries(repo, added, 'sha1'),
+  ]);
+
+  writeFileSync(index, prior);
+  assert.equal(await addAsync(...added), '');
+  assert.deepEqual(readFileSync(index), incremental);
+});
+
 test('async linked worktree creation writes the expected raw entries and refuses an existing target', async (t) => {
   const { repo } = makeRepo(t);
   writeFiles(repo, smallPaths);
