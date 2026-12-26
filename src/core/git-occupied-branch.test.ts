@@ -139,6 +139,7 @@ test('a switch declines when another worktree cannot rule out holding the branch
     'missing peer HEAD': () => rmSync(peerHead),
     'unknown peer HEAD': () => writeFileSync(peerHead, 'unknown\n'),
     'unknown primary HEAD': () => writeFileSync(primaryHead, 'unknown\n'),
+    'symbolic peer branch': () => setBranch('peer', 'ref: refs/heads/free'),
     'unfinished peer rebase': () => {
       writeFileSync(peerHead, `${first}\n`);
       mkdirSync(rebase);
@@ -150,6 +151,7 @@ test('a switch declines when another worktree cannot rule out holding the branch
     assert.equal(run('linked', plain, 'switch', '-q', 'free'), undefined, name);
     assert.deepEqual(stored('linked'), before, name);
     rmSync(rebase, { recursive: true, force: true });
+    setBranch('peer', first);
     writeFileSync(primaryHead, 'ref: refs/heads/main\n');
     writeFileSync(peerHead, 'ref: refs/heads/peer\n');
   }

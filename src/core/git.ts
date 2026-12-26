@@ -5967,11 +5967,20 @@ function mayBeHeldByAnotherWorktree(
         if (adminDir !== dirs.gitDir) otherGitDirs.push(adminDir);
       }
     }
+    const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+    const readLine = (path: string): string => readFileSync(path, 'utf8').replace(/\r?\n$/, '');
     return otherGitDirs.some((gitDir) => {
-      const head = readFileSync(join(gitDir, 'HEAD'), 'utf8').replace(/\r?\n$/, '');
-      return head === `ref: refs/heads/${branch}`
-        || !/^(?:[0-9a-f]{40}|[0-9a-f]{64}|ref: refs\/heads\/\S+)$/.test(head)
-        || ['rebase-merge', 'rebase-apply', 'BISECT_LOG'].some((name) => existsSync(join(gitDir, name)));
+      const head = readLine(join(gitDir, 'HEAD'));
+      const held = /^ref: refs\/heads\/(\S+)$/.exec(head)?.[1];
+      if (held === undefined) {
+        if (!objectId.test(head)) return true;
+      } else {
+        if (held === branch || !isSimpleValidBranchName(held)) return true;
+        const refFile = join(dirs.commonDir, 'refs', 'heads', held);
+        const ref = lstatSync(refFile, { throwIfNoEntry: false });
+        if (ref !== undefined && (!ref.isFile() || !objectId.test(readLine(refFile)))) return true;
+      }
+      return ['rebase-merge', 'rebase-apply', 'BISECT_LOG'].some((name) => existsSync(join(gitDir, name)));
     });
   } catch {
     return true;
