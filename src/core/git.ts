@@ -5954,6 +5954,30 @@ function isCleanWorktreeAtHeadSync(
   return { headTree, diskFiles: state.files };
 }
 
+function mayBeHeldByAnotherWorktree(
+  dirs: { readonly gitDir: string; readonly commonDir: string },
+  branch: string,
+): boolean {
+  const otherGitDirs = dirs.gitDir === dirs.commonDir ? [] : [dirs.commonDir];
+  const wtBase = join(dirs.commonDir, 'worktrees');
+  try {
+    if (statSync(wtBase, { throwIfNoEntry: false })?.isDirectory()) {
+      for (const name of readdirSync(wtBase)) {
+        const adminDir = realpathSync(join(wtBase, name));
+        if (adminDir !== dirs.gitDir) otherGitDirs.push(adminDir);
+      }
+    }
+    return otherGitDirs.some((gitDir) => {
+      const head = readFileSync(join(gitDir, 'HEAD'), 'utf8').replace(/\r?\n$/, '');
+      return head === `ref: refs/heads/${branch}`
+        || !/^(?:[0-9a-f]{40}|[0-9a-f]{64}|ref: refs\/heads\/\S+)$/.test(head)
+        || ['rebase-merge', 'rebase-apply', 'BISECT_LOG'].some((name) => existsSync(join(gitDir, name)));
+    });
+  } catch {
+    return true;
+  }
+}
+
 function tryFastCheckoutOrSwitchSync(
   cwd: string,
   rest: readonly string[],
@@ -6108,7 +6132,7 @@ function tryFastCheckoutOrSwitchSync(
   }
 
   if (createBranch !== undefined || track) return undefined;
-  if (!detach && targetArg === undefined) return undefined;
+  if (!detach && (targetArg === undefined || mayBeHeldByAnotherWorktree(dirs, targetArg))) return undefined;
   const currentHeadSha = tryResolveLooseCommitSync(canonicalCwd, 'HEAD');
   if (currentHeadSha === undefined) return undefined;
   if (repoFmt === 'sha256') {
@@ -6130,19 +6154,6 @@ function tryFastCheckoutOrSwitchSync(
     if (br === undefined || !isSimpleValidBranchName(br)) return undefined;
     const branchFile = join(dirs.commonDir, 'refs', 'heads', br);
     if (!statSync(branchFile, { throwIfNoEntry: false })?.isFile()) return undefined;
-    const wtBase = join(dirs.commonDir, 'worktrees');
-    if (statSync(wtBase, { throwIfNoEntry: false })?.isDirectory()) {
-      try {
-        for (const wtName of readdirSync(wtBase)) {
-          const wtDir = join(wtBase, wtName);
-          if (realpathSync(wtDir) === dirs.gitDir) continue;
-          const h = readFileSync(join(wtDir, 'HEAD'), 'utf8').replace(/\r?\n$/, '');
-          if (h === `ref: refs/heads/${br}`) return undefined;
-        }
-      } catch {
-        return undefined;
-      }
-    }
     try {
       const raw = readFileSync(branchFile, 'utf8').replace(/\r?\n$/, '');
       if (!/^[0-9a-f]{40}$/.test(raw)) return undefined;
