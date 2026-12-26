@@ -9408,6 +9408,9 @@ function tryExtendedAddSync(
   if (ignoreMatcher === undefined) return undefined;
   const trackedDirs = new Set(force ? [] : existing.map((e) => dirname(e.path)));
   const ignoredTrackedDirs = new Set([...trackedDirs].filter((dir) => dir !== '.' && ignoreMatcher(dir, true)));
+  const parentsOf = (path: string): string[] => path.split('/').slice(0, -1).map((_, depth, parts) => parts.slice(0, depth + 1).join('/'));
+  const gitlinks = new Set(existing.filter((e) => e.mode === 0o160000).map((e) => e.path));
+  const trackedParents = new Set(existing.flatMap((e) => parentsOf(e.path)));
 
   const payloads: Buffer[] = [];
   let aborted = false;
@@ -9415,6 +9418,11 @@ function tryExtendedAddSync(
     if (aborted) return;
     const full = relPath === '.' ? worktreeRoot : join(worktreeRoot, relPath);
     const st = lstatSync(full, { throwIfNoEntry: false });
+    const isNested = relPath !== '.' && st?.isDirectory() === true && lstatSync(join(full, '.git'), { throwIfNoEntry: false }) !== undefined;
+    if (
+      parentsOf(relPath).some((parent) => gitlinks.has(parent))
+      || (st !== undefined && (isNested ? trackedParents : gitlinks).has(relPath))
+    ) { aborted = true; return; }
     const matches = (k: string): boolean => relPath === '.' || k === relPath || k.startsWith(`${relPath}/`);
     if (
       !force && (
@@ -9435,7 +9443,7 @@ function tryExtendedAddSync(
       !force && (st.isDirectory() || !byPath.has(relPath))
       && relPath.split('/').some((_, depth, parts) => depth > 0 && existsSync(join(worktreeRoot, ...parts.slice(0, depth), '.gitignore')))
     ) { aborted = true; return; }
-    if (relPath !== '.' && st.isDirectory() && lstatSync(join(full, '.git'), { throwIfNoEntry: false }) !== undefined) {
+    if (isNested) {
       const subHead = tryResolveLooseCommitSync(full, 'HEAD');
       if (subHead === undefined || subHead.length !== (repoFmt === 'sha256' ? 64 : 40)) { aborted = true; return; }
       for (const k of [...byPath.keys()]) {
@@ -9474,6 +9482,10 @@ function tryExtendedAddSync(
           const childRel = curRel === '' ? name : `${curRel}/${name}`;
           const cst = lstatSync(childFull, { throwIfNoEntry: false });
           if (cst === undefined) { aborted = true; return; }
+          if (gitlinks.has(childRel) && (!cst.isDirectory() || lstatSync(join(childFull, '.git'), { throwIfNoEntry: false }) === undefined)) {
+            aborted = true;
+            return;
+          }
           if (cst.isDirectory()) {
             if (skipsIgnored(childRel, true)) continue;
             if (lstatSync(join(childFull, '.git'), { throwIfNoEntry: false }) !== undefined) {
