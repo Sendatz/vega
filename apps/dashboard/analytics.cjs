@@ -2113,3 +2113,74 @@ for (const [engine, width] of [["chromium", 1440], ["webkit", 320], ["webkit", 3
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   });
 }
+
+for (const [engine, width] of [["chromium", 1440], ["webkit", 320]]) {
+  test(`CI check jobs show Windows in separate OS panels in ${engine} at ${width}px`, async (t) => {
+    const f = await startDashboard(t, { engine });
+    const { buildTimings } = await import("./timings.mjs");
+    const to = Math.floor(f.now / 3600000) * 3600000;
+    const from = to - 18 * 3600000;
+    const mobile = engine === "webkit";
+    const page = await f.browser.newPage({ viewport: { width, height: 900 }, isMobile: mobile, hasTouch: mobile });
+    page.setDefaultTimeout(7000);
+    const samples = [["macos", 1000, 5000], ["ubuntu", 1000, 7000], ["windows", 1000, 9000], ["windows", 3601000, 11000]]
+      .map(([kind, offset, durationMs], index) => ({ kind, at: from + offset, durationMs, waitMs: 1000, checkMs: 500, status: "pass", runId: 200 + index, jobId: 300 + index }));
+    let windowsSamples = true;
+    await page.route("**/api/v2/timings?*", (route) => {
+      const params = new URL(route.request().url()).searchParams;
+      const jobs = params.get("jobs") === "os";
+      const coverage = jobs ? { total: 1, fetched: 1, pending: 0, failed: 0, partial: 0, source: "available", batchSize: 4,
+        missing: { macos: 0, ubuntu: 0, windows: 1 }, preStartCancelled: { macos: 0, ubuntu: 0, windows: windowsSamples ? 2 : 0 } } : undefined;
+      const served = samples.filter(({ kind }) => windowsSamples || kind !== "windows");
+      return route.fulfill({ json: buildTimings({ samples: jobs ? served : [], warnings: [], from, to, step: params.get("step"), coverage, canLoad: false,
+        includeDistribution: params.get("distribution") === "1" }) });
+    });
+    await page.goto(f.base + `?refresh=0#/analytics?section=timing&from=${from}&to=${to}&step=1h`);
+    await page.getByRole("combobox", { name: "実行時間の集計対象" }).selectOption("os");
+    const trend = "execution-timing-jobs";
+    await plot(page, trend).locator("canvas").waitFor();
+    await page.getByText(/計測なし macOS 0 件 \/ Ubuntu 0 件 \/ Windows 1 件 · 開始前キャンセル Windows 2 件/).waitFor();
+    assert.deepEqual(await page.locator(".timing-summary dt").allTextContents(), ["macOS 実行時間", "Ubuntu 実行時間", "Windows 実行時間"]);
+    const lines = await seriesData(page, trend);
+    assert.deepEqual(lines.map(({ name }) => name), ["macOS 実行時間", "Ubuntu 実行時間", "Windows 実行時間"]);
+    assert.deepEqual(lines.map(({ data }) => data.filter((value) => value != null)), [[5000], [7000], [9000, 11000]]);
+    const modes = page.getByRole("radiogroup", { name: "所要時間の表示形式" });
+    await modes.getByRole("radio", { name: "散布図" }).click();
+    const scatter = "execution-timing-jobs-scatter";
+    await plot(page, scatter).locator("canvas").waitFor();
+    const points = await seriesData(page, scatter);
+    assert.deepEqual(points.map(({ name }) => name), ["macOS 成功", "Ubuntu 成功", "Windows 成功"]);
+    assert.deepEqual(points.map(({ data }) => data.map((point) => point[1])), [[5000], [7000], [9000, 11000]]);
+    await modes.getByRole("radio", { name: "ヒートマップ" }).click();
+    const heat = "execution-timing-jobs-heatmap";
+    await plot(page, heat).locator("canvas").first().waitFor();
+    assert.match(await plot(page, heat).getAttribute("aria-label"), /macOS \/ Ubuntu \/ Windows/);
+    if (mobile) await frame(page, heat).locator(".time-plot-scale").getByText("Windows", { exact: true }).waitFor();
+    const layout = await plot(page, heat).evaluate((el) => {
+      const chart = el.echart;
+      const { series, xAxis, visualMap } = chart.getOption();
+      const rects = [0, 1, 2].map((index) => chart.getModel().getComponent("grid", index).coordinateSystem.getRect());
+      return {
+        counts: [0, 2, 4].map((index) => series[index].data.reduce((sum, [, , n]) => sum + n, 0)),
+        labels: xAxis.map(({ axisLabel }) => axisLabel.show),
+        scale: visualMap[0].seriesIndex,
+        separated: rects.slice(1).every((rect, index) => rect.y - rects[index].y - rects[index].height >= 20),
+        aligned: rects.every((rect) => Math.abs(rect.x - rects[0].x) < 1 && Math.abs(rect.height - rects[0].height) < 1),
+        inside: chart.getHeight() - rects[2].y - rects[2].height >= 20,
+      };
+    });
+    assert.deepEqual(layout, { counts: [1, 1, 2], labels: [false, false, true], scale: [0, 2, 4], separated: true, aligned: true, inside: true });
+    windowsSamples = false;
+    await page.reload();
+    await plot(page, heat).locator("canvas").first().waitFor();
+    await page.getByText(/計測なし macOS 0 件 \/ Ubuntu 0 件 \/ Windows 1 件/).waitFor();
+    assert.match(await plot(page, heat).getAttribute("aria-label"), /macOS \/ Ubuntu \/ Windows · 計測なし/);
+    assert.deepEqual((await seriesData(page, heat)).slice(4).map(({ data }) => data), [[], []]);
+    assert.deepEqual(await page.locator(".timing-summary dt").allTextContents(), ["macOS 実行時間", "Ubuntu 実行時間", "Windows 実行時間"]);
+    await modes.getByRole("radio", { name: "散布図" }).click();
+    await plot(page, scatter).locator("canvas").waitFor();
+    await page.locator(".timing-legend").getByText("Windows · 計測なし", { exact: true }).waitFor();
+    assert.deepEqual((await seriesData(page, scatter)).map(({ name }) => name), ["macOS 成功", "Ubuntu 成功"]);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  });
+}
