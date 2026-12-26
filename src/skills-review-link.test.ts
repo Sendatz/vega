@@ -36,3 +36,39 @@ test('skills contract: change and bug-fix playbooks check the opened PR before r
     for (const pattern of IDENTITY_CHECKS) assert.match(step, pattern, name);
   }
 });
+
+const BUDGET_ONLY_STEPS = [
+  /\(attended check/,
+  /`Candidate test-budget receipt required` as the only blocker/,
+  /`work:<task-id>`/,
+  /`gh pr view <n> [^`]*headRefOid[^`]*`/,
+  /reviewed merge base \(`gate\.baseSha`\) for `<base>`/,
+  /`baseRefOid` is the current target/,
+  /`svega pr check-review --pr <n>`/,
+  /`svega pr list-reviews --json`/,
+  /\(`No verdict for <n>`\)/,
+  /same verifier[^.]*`svega pr record-review --pr <n>`/,
+  /`svega pr verify-budget --pr <n> --by <verifier>/,
+  /repeat step 3/,
+  /hold and reconcile/,
+] as const;
+
+test('skills contract: merge playbook recovers missing budget evidence without replacing the review branch', async () => {
+  const text = await readFile(new URL('../skills/svega/playbooks/merge-pr.md', import.meta.url), 'utf8');
+  const lines = text.split('\n');
+  const budgetIndex = lines.findIndex((line) => line.includes('`Candidate test-budget receipt required`'));
+  const budget = lines[budgetIndex];
+  assert.ok(budget !== undefined, 'merge-pr.md must document the budget-only block');
+
+  let previous = -1;
+  for (const pattern of BUDGET_ONLY_STEPS) {
+    const position = budget.search(pattern);
+    assert.ok(position > previous, `budget-only branch is missing or misorders ${pattern.source}`);
+    previous = position;
+  }
+  for (const pattern of [/PR number/, /base/, /head/, /owner/, /verifier/, /unavailable/]) assert.match(budget, pattern);
+
+  const review = lines[budgetIndex + 1] ?? '';
+  assert.match(review, /`blocked-no-verdict`[^.]*`playbooks\/review-change\.md`/);
+  assert.match(review, /`blocked-unverified-loosening`[^.]*`svega pr approve-rule-change`/);
+});
