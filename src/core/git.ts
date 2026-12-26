@@ -1812,13 +1812,14 @@ const unsafeDirectTreeConfig = new RegExp(String.raw`\[submodule\b|^\s*(?:autocr
 const unsafeLocalTreeConfig = new RegExp(String.raw`${unsafeSharedConfig}|^\s*objectformat\s*=(?!\s*sha1[ \t]*$)`, 'im');
 const unsafeCommitCfg = process.platform === 'win32' ? new RegExp(unsafeSharedConfig, 'im') : new RegExp(String.raw`${unsafeSharedConfig}|^\s*symlinks\s*=\s*false\b`, 'im');
 const configChainSafetyCache = new Map<string, { readonly mtimeMs: number; readonly safeNoExcludes: boolean; readonly hasExcludesFile: boolean }>();
+const leadingConfigSections = /^(?:\s*(\[(?:"(?:\\.|[^"\\\n])*"|[^\]"\n])*\]))+/gm;
 
 function inspectGlobalConfigChainSync(
   filePath: string,
   homeDir: string,
   depth = 0,
 ): { readonly safeNoExcludes: boolean; readonly hasExcludesFile: boolean } {
-  if (depth > 3) return { safeNoExcludes: false, hasExcludesFile: true };
+  if (depth > 3 || !isAbsolute(filePath)) return { safeNoExcludes: false, hasExcludesFile: true };
   const st = statSync(filePath, { throwIfNoEntry: false });
   if (st === undefined) return { safeNoExcludes: true, hasExcludesFile: false };
   if (!st.isFile()) return { safeNoExcludes: false, hasExcludesFile: true };
@@ -1828,7 +1829,7 @@ function inspectGlobalConfigChainSync(
   }
   let text: string;
   try {
-    text = readFileSync(filePath, 'utf8');
+    text = readFileSync(filePath, 'utf8').replace(leadingConfigSections, '$&\n$1\n');
   } catch {
     return { safeNoExcludes: false, hasExcludesFile: true };
   }
@@ -5676,31 +5677,69 @@ function systemGitConfigPath(): string {
   return systemEtcPaths('gitconfig').find((path) => existsSync(path)) ?? '/etc/gitconfig';
 }
 
-function inspectWorktreeConfigSafetySync(
-  dirs: { readonly gitDir: string; readonly commonDir: string },
-  env: NodeJS.ProcessEnv,
-  allowSha256 = false,
-  ignoreContentFilters = false,
-): { readonly safeForCleanCheck: boolean; readonly safeForUntrackedList: boolean } {
-  const unsafe = { safeForCleanCheck: false, safeForUntrackedList: false };
-  if (env.GIT_INDEX_FILE === '' || !hasBenignGitConfigEnv(env)) return unsafe;
+function gitUserConfigDir(env: NodeJS.ProcessEnv): string {
+  return env.XDG_CONFIG_HOME || `${env.HOME ?? homedir()}/.config`;
+}
+
+function hasMixedCaseConfigEnv(env: NodeJS.ProcessEnv): boolean {
+  return Object.entries(env).some(([key, value]) => value !== undefined
+    && key !== key.toUpperCase() && /^(?:home(?:drive|path)?|userprofile|xdg_config_home|git_config(?:_.*)?)$/i.test(key));
+}
+
+function hasAmbiguousWindowsProfile(env: NodeJS.ProcessEnv): boolean {
+  const profile = env.USERPROFILE;
+  const homeShare = `${env.HOMEDRIVE ?? ''}${env.HOMEPATH ?? ''}`;
+  return (profile !== undefined && profile !== homedir()) || (homeShare !== '' && homeShare !== profile);
+}
+
+function inspectUserIgnoreSync(env: NodeJS.ProcessEnv): 'absent' | 'present' | 'unsafe' {
+  const onWindows = process.platform === 'win32';
+  if (!hasBenignGitConfigEnv(env) || (onWindows && hasMixedCaseConfigEnv(env))) return 'unsafe';
   const home = env.HOME ?? homedir();
-  let hasGlobalIgnore = false;
+  const configs: string[] = [];
   if (!env.GIT_CONFIG_NOSYSTEM || env.GIT_CONFIG_NOSYSTEM === '0' || env.GIT_CONFIG_NOSYSTEM === 'false') {
     if (env.GIT_CONFIG_SYSTEM !== undefined) {
-      if (env.GIT_CONFIG_SYSTEM !== '/dev/null' && env.GIT_CONFIG_SYSTEM !== '') {
-        const sys = inspectGlobalConfigChainSync(env.GIT_CONFIG_SYSTEM, home);
-        if (!sys.safeNoExcludes) return unsafe;
-        if (sys.hasExcludesFile) hasGlobalIgnore = true;
-      }
+      if (!isDisabledConfigPath(env.GIT_CONFIG_SYSTEM)) configs.push(env.GIT_CONFIG_SYSTEM);
     } else {
       if (cachedSysCfgUnsafeForTree === undefined) {
         const sys = inspectGlobalConfigChainSync(systemGitConfigPath(), home);
         cachedSysCfgUnsafeForTree = !sys.safeNoExcludes || sys.hasExcludesFile;
       }
-      if (cachedSysCfgUnsafeForTree) return unsafe;
+      if (cachedSysCfgUnsafeForTree) return 'unsafe';
     }
   }
+  const userDir = gitUserConfigDir(env);
+  const globalDisabled = env.GIT_CONFIG_GLOBAL !== undefined && isDisabledConfigPath(env.GIT_CONFIG_GLOBAL);
+  const ambiguousHome = onWindows && env.HOME === undefined && hasAmbiguousWindowsProfile(env);
+  if (!globalDisabled) {
+    if (ambiguousHome) return 'unsafe';
+    configs.push(...(env.GIT_CONFIG_GLOBAL !== undefined ? [env.GIT_CONFIG_GLOBAL] : [`${home}/.gitconfig`, `${userDir}/git/config`]));
+  }
+  let hasExcludesFile = false;
+  for (const path of configs) {
+    const config = inspectGlobalConfigChainSync(path, home);
+    if (!config.safeNoExcludes) return 'unsafe';
+    if (config.hasExcludesFile) hasExcludesFile = true;
+  }
+  if (hasExcludesFile || (ambiguousHome && !env.XDG_CONFIG_HOME)) return 'present';
+  const hasProfile = !globalDisabled || env.HOME !== undefined || Boolean(env.XDG_CONFIG_HOME)
+    || (onWindows && env.USERPROFILE !== undefined);
+  if (!hasProfile) return 'absent';
+  try {
+    return !isAbsolute(userDir) || statSync(`${userDir}/git/ignore`, { throwIfNoEntry: false }) !== undefined ? 'present' : 'absent';
+  } catch {
+    return 'present';
+  }
+}
+
+function inspectWorktreeConfigSafetySync(
+  dirs: { readonly gitDir: string; readonly commonDir: string },
+  env: NodeJS.ProcessEnv,
+  allowSha256 = false,
+  ignoreContentFilters = false,
+): { readonly safeForCleanCheck: boolean; readonly safeForUntrackedList: boolean; readonly hasGlobalIgnore: boolean } {
+  const unsafe = { safeForCleanCheck: false, safeForUntrackedList: false, hasGlobalIgnore: true };
+  if (env.GIT_INDEX_FILE === '') return unsafe;
   const commonState = getSyncTurnCommonDirState(dirs.commonDir);
   const localCfg = commonState.rawConfig;
   const unsafeCfgPattern = ignoreContentFilters
@@ -5709,15 +5748,10 @@ function inspectWorktreeConfigSafetySync(
       ? new RegExp(String.raw`${unsafeSharedConfig}|^\s*objectformat\s*=(?!\s*(?:sha1|sha256)[ \t]*$)`, 'im')
       : unsafeLocalTreeConfig);
   if (localCfg === '' || unsafeCfgPattern.test(localCfg)) return unsafe;
-  const userDir = env.XDG_CONFIG_HOME || `${home}/.config`;
-  const globalPaths = env.GIT_CONFIG_GLOBAL !== undefined
-    ? (env.GIT_CONFIG_GLOBAL === '/dev/null' || env.GIT_CONFIG_GLOBAL === '' ? [] : [env.GIT_CONFIG_GLOBAL])
-    : [`${home}/.gitconfig`, `${userDir}/git/config`];
-  for (const gp of globalPaths) {
-    const g = inspectGlobalConfigChainSync(gp, home);
-    if (!g.safeNoExcludes) return unsafe;
-    if (g.hasExcludesFile) hasGlobalIgnore = true;
-  }
+  const userIgnore = inspectUserIgnoreSync(env);
+  if (userIgnore === 'unsafe') return unsafe;
+  const hasGlobalIgnore = userIgnore === 'present';
+  const userDir = gitUserConfigDir(env);
   if (!ignoreContentFilters && (!env.GIT_ATTR_NOSYSTEM || env.GIT_ATTR_NOSYSTEM === '0' || env.GIT_ATTR_NOSYSTEM === 'false')) {
     if (cachedSysGitattributesExists === undefined) {
       cachedSysGitattributesExists = ['/etc/gitattributes', '/usr/local/etc/gitattributes', '/opt/homebrew/etc/gitattributes']
@@ -5728,14 +5762,6 @@ function inspectWorktreeConfigSafetySync(
   }
   if (!ignoreContentFilters && env.GIT_CONFIG_GLOBAL !== '/dev/null' && env.GIT_ATTR_NOSYSTEM !== '1') {
     if (statSync(`${userDir}/git/attributes`, { throwIfNoEntry: false }) !== undefined) return unsafe;
-  }
-  const hasProfile = env.GIT_CONFIG_GLOBAL !== '/dev/null' || env.HOME !== undefined || Boolean(env.XDG_CONFIG_HOME);
-  if (hasProfile && !hasGlobalIgnore) {
-    try {
-      hasGlobalIgnore = !isAbsolute(userDir) || statSync(`${userDir}/git/ignore`, { throwIfNoEntry: false }) !== undefined;
-    } catch {
-      hasGlobalIgnore = true;
-    }
   }
   const checkSparse = !(env.GIT_CONFIG_GLOBAL === '/dev/null' && env.GIT_CONFIG_NOSYSTEM === '1' && !/sparsecheckout/i.test(localCfg));
   let hasLocalExclude = false;
@@ -5755,6 +5781,7 @@ function inspectWorktreeConfigSafetySync(
   return {
     safeForCleanCheck: true,
     safeForUntrackedList: !hasGlobalIgnore && !hasLocalExclude,
+    hasGlobalIgnore,
   };
 }
 
