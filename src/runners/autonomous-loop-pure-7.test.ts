@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
-import { realpath, writeFile } from 'node:fs/promises';
+import { readFile, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test, { after, before } from 'node:test';
 import { execGit } from '../core/git.js';
 import { mergePolicyPacks } from '../core/policy-pack.js';
-import { prepareMission, runMissionGate } from './mission.js';
+import { finalizeMissionJob, prepareMission, runMissionGate } from './mission.js';
 import { formatScoutReportText, runScout } from './scout.js';
 import {
   enterAutonomousLoopGitEnv,
   fixture,
   leaveAutonomousLoopGitEnv,
   missionJobs,
+  passingMissionVerification,
   routing,
 } from './autonomous-loop.test.fixture.js';
 
@@ -43,6 +44,24 @@ test('discovers candidates across four read-only lenses and flags Policy Pack ri
   await assert.rejects(realpath(cacheRoot), { code: 'ENOENT' });
   const fetched = await runScout({ repoRoot, lenses: ['tickets'], ticketFetcher: async () => [{ id: 'T-2', title: 'Fetched ticket' }] });
   assert.deepEqual(fetched.candidates.map(({ id }) => id), ['tickets:T-2']);
+});
+
+test('records the base and committed head with gate evidence in the mission outcome', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const { runId, jobs: [job] } = await prepareMission({ repoRoot, cacheRoot, routing, jobs: missionJobs });
+  assert.ok(job);
+  await writeFile(join(job.worktreePath, 'tracked.txt'), 'reviewed change\n');
+  const key = { runId, cacheRoot, jobId: job.jobId };
+  await runMissionGate({ ...key, gateVerifier: async () => passingMissionVerification('Policy checks passed') });
+  const approval = { ...key, verdict: 'approve', summary: 'Reviewed' } as const;
+  const outcome = await finalizeMissionJob(approval);
+  const headSha = (await execGit(repoRoot, ['rev-parse', job.branchName])).trim();
+  assert.notEqual(headSha, job.baseSha);
+  assert.equal(outcome.baseSha, job.baseSha);
+  assert.equal(outcome.headSha, headSha);
+  assert.match(outcome.gateSummary, /Policy checks passed/);
+  const persisted: unknown = JSON.parse(await readFile(join(cacheRoot, 'runs', runId, 'job-1', 'finalize.json'), 'utf8'));
+  assert.deepEqual(persisted, outcome);
 });
 
 test('gates a prepared job and reports diff evidence while enforcing workflow trust and order', async (t) => {

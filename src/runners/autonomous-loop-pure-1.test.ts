@@ -12,7 +12,7 @@ import { mergePolicyPacks } from '../core/policy-pack.js';
 
 import { dispatchAgentJobs, parseJobsManifest } from './agent-dispatch.js';
 
-import { loadPreparedMissionRun, prepareMission } from './mission.js';
+import { loadPreparedMissionRun, prepareMission, runMission } from './mission.js';
 
 import { enterAutonomousLoopGitEnv, fixture, leaveAutonomousLoopGitEnv, missionJobs, routing } from './autonomous-loop.test.fixture.js';
 
@@ -79,6 +79,39 @@ test('dispatches in parallel cache worktrees and escalates a gate failure', { ti
     await assert.rejects(readFile(join(cwd, 'tracked.txt')), { code: 'ENOENT' });
   }
   assert.equal(await execGit(repoRoot, ['status', '--porcelain']), '');
+});
+
+test('feeds structured findings and non-line gate failures into the retry round', async (t) => {
+  const { repoRoot, cacheRoot } = await fixture(t);
+  const builderPrompts: string[] = [];
+  const policy = mergePolicyPacks([], { overlay: { tests: { unit: { command: 'unit test' } } } });
+  const report = await runMission({
+    repoRoot, cacheRoot, routing, policy, testMode: 'unit', jobs: missionJobs, maxFixRounds: 1,
+    gateVerifier: async () => ({
+      passed: false,
+      summary: 'Static checks failed; model check failed without line findings',
+      checks: [
+        {
+          tool: 'tsc', mode: 'diff-lines', status: 'fail', durationMs: 1, suppressedBaselineCount: 0, command: 'tsc',
+          blocking: [{
+            tool: 'tsc', ruleId: 'TS2322', file: 'src/retry.ts', line: 12, column: 5, severity: 'error',
+            message: 'Type mismatch', fixHint: 'Return a number',
+          }],
+        },
+      ],
+    }),
+    runTestMode: async () => ({ exitCode: 1, stdout: '', stderr: 'unit test: expected 3 retries' }),
+    executor: async ({ command, stdin }) => {
+      assert.equal(command, 'codex');
+      builderPrompts.push(stdin ?? '');
+      return { exitCode: 0, stdout: '', stderr: '' };
+    },
+  });
+  assert.equal(report.status, 'fail');
+  const retry = builderPrompts[1] ?? '';
+  assert.ok(retry.includes('Fix 1 finding:\nsrc/retry.ts\n  12:5 [tsc TS2322] Type mismatch Hint: Return a number'), retry);
+  assert.match(retry, /check: Static checks failed; model check failed without line findings/);
+  assert.match(retry, /test: unit test: expected 3 retries/);
 });
 
 test('prepares a persistent native plan with isolated jobs and policy-aware prompts', async (t) => {
