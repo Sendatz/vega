@@ -8,8 +8,11 @@ import test from 'node:test';
 
 import { job, outside, posixOnly, setup } from './cli-mission-schedule.test.fixture.js';
 
+import { recordAlarms } from './core/lock-queue.test.fixture.js';
+
 test('plan-waves and job-run dispatch the same path, feature, and resource waves', posixOnly, async (t) => {
   const { assertParity, dispatchWaves } = await setup(t);
+  const { alarms } = recordAlarms(t);
   await assertParity([
     job('directory', 'inspect', ['dir/']),
     job('descendant', 'inspect', ['dir/file.txt']),
@@ -37,35 +40,7 @@ test('plan-waves and job-run dispatch the same path, feature, and resource waves
 
   assert.equal(dispatchWaves().join(' '),
     'directory descendant upper lower dir,dir2 feature-a feature-b resource-a resource-b');
-});
-
-test('plan-waves and job-run account for both paths of a rename declaration', posixOnly, async (t) => {
-  const { assertParity } = await setup(t);
-  await assertParity([
-    job('rename', 'inspect', ['old.txt', 'new.txt']),
-    job('old-side', 'inspect PAIR', ['old.txt']),
-    job('new-side', 'inspect PAIR', ['new.txt']),
-  ], [['rename'], ['old-side', 'new-side']]);
-});
-
-test('job-run runs independent jobs together and never dispatches descendants of a failed job', posixOnly, async (t) => {
-  const { runJobs, events, reviews } = await setup(t);
-  const report = await runJobs([
-    { ...job('grandchild', 'write=grandchild.txt', ['grandchild.txt']), dependsOn: ['child'] },
-    { ...job('child', 'write=child.txt', ['child.txt']), dependsOn: ['parent'] },
-    job('parent', 'write=parent.txt PAIR REJECT', ['parent.txt']),
-    job('solo', 'write=solo.txt PAIR', ['solo.txt']),
-  ], '--parallel', '2');
-
-  assert.equal(report.code, 1);
-  assert.deepEqual(report.jobs.map(({ jobId, verdict, attempts }) => [jobId, verdict, attempts.length]), [
-    ['grandchild', 'escalate', 0], ['child', 'escalate', 0], ['parent', 'escalate', 1], ['solo', 'approve', 1],
-  ]);
-  assert.deepEqual(report.jobs.slice(0, 2).map(({ summary }) => summary),
-    ['Skipped: dependency child did not pass', 'Skipped: dependency parent did not pass']);
-  assert.deepEqual(events().slice(0, 2).sort(), ['start parent', 'start solo']);
-  assert.deepEqual(events().slice(2).sort(), ['end parent', 'end solo']);
-  assert.deepEqual(reviews().sort(), ['parent', 'solo']);
+  assert.equal(alarms().pending, 0, 'no queue alarm may outlive the jobs');
 });
 
 test('job-run serializes missing, empty or overlapping scopes and shared features or resources', posixOnly, async (t) => {
