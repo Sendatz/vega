@@ -4206,6 +4206,7 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
     excludeRaw = readFileSync(join(dirs.commonDir, 'info', 'exclude'), 'utf8');
   } catch {}
   if (!excludeRaw.split(/\r?\n/).every((line) => line.trim() === '' || line.startsWith('#'))) return undefined;
+  if (options.onlyTracked !== true && inspectUserIgnoreSync(env) !== 'absent') return undefined;
   const objectsDirs = resolveObjectsDirs(dirs.commonDir);
   if (objectsDirs === undefined) return undefined;
   let headRaw: string;
@@ -8756,7 +8757,7 @@ function tryComputeSimpleFilteredDirtyScopeSync(
   if (dirs === undefined) return undefined;
   const env = ambientEnv();
   const safety = inspectWorktreeConfigSafetySync(dirs, env, false, true);
-  if (!safety.safeForCleanCheck) return undefined;
+  if (!safety.safeForCleanCheck || safety.hasGlobalIgnore) return undefined;
   const noGlobalIgnore = safety.safeForUntrackedList || (
     env.GIT_CONFIG_GLOBAL === '/dev/null'
     && (env.GIT_CONFIG_NOSYSTEM === '1' || env.GIT_CONFIG_NOSYSTEM === 'true' || cachedSysCfgUnsafeForTree === false)
@@ -9242,6 +9243,8 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
       untrackedRecords.push(`? ${relPath}\0`);
     }
   }
+
+  if (untrackedRecords.length > 0 && inspectUserIgnoreSync(env) !== 'absent') return undefined;
 
   const headOidHeader = headSha ?? '(initial)';
   return `# branch.oid ${headOidHeader}\0# branch.head ${branchHeader}\0${trackedRecords.join('')}${untrackedRecords.join('')}`;
