@@ -75,6 +75,30 @@ function createWorktrees(t: TestContext, format: ObjectFormat) {
   return { first, second, gitDir, head, text, stored, run };
 }
 
+test('branch changes leave index locks and operation markers to Git whatever their capitalization', (t) => {
+  const { second, gitDir, head, text, stored, run } = createWorktrees(t, 'sha1');
+  for (const mover of ['repo', 'linked'] as const) {
+    const before = stored(mover);
+    for (const name of ['INDEX.LOCK', 'Index.lock', 'merge_head', 'Rebase-Merge']) {
+      const marker = join(gitDir(mover), name);
+      writeFileSync(marker, `${second}\n`);
+      for (const args of [
+        ['switch', '-q', 'same'],
+        ['checkout', '-q', '--detach', 'free'],
+        ['switch', '-q', '-c', `topic-${mover}`],
+      ]) {
+        assert.equal(run(mover, args), undefined, `${mover} with ${name}: ${args.join(' ')}`);
+      }
+      assert.equal(readFileSync(marker, 'utf8'), `${second}\n`, `${mover} keeps ${name}`);
+      rmSync(marker);
+      assert.deepEqual(stored(mover), before, `${mover} with ${name}`);
+    }
+    assert.equal(run(mover, ['checkout', '-q', '--detach', 'free']), '', `${mover} without markers`);
+    assert.equal(head(mover), second);
+    assert.equal(text(mover), 'second\n');
+  }
+});
+
 for (const format of ['sha1', 'sha256'] as const) {
   test(`${format} branch changes leave an interrupted operation to Git and resume in process once it ends`, (t) => {
     const { first, second, gitDir, head, text, stored, run } = createWorktrees(t, format);

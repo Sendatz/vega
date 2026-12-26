@@ -5997,7 +5997,7 @@ function mayBeHeldByAnotherWorktree(
   }
 }
 
-const branchChangeBlocker = /^(?:index\.lock|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|rebase-merge|rebase-apply|sequencer)$/;
+const branchChangeBlocker = /^(?:index\.lock|MERGE_HEAD|CHERRY_PICK_HEAD|REVERT_HEAD|rebase-merge|rebase-apply|sequencer)$/iu;
 
 function tryFastCheckoutOrSwitchSync(
   cwd: string,
@@ -6096,7 +6096,10 @@ function tryFastCheckoutOrSwitchSync(
   try {
     canonicalCwd = realpathSync(cwd);
     if (!lstatSync(join(dirs.gitDir, 'HEAD')).isFile()) return undefined;
-    if (readdirSync(dirs.gitDir).some((name) => branchChangeBlocker.test(name))) return undefined;
+    if (
+      readdirSync(dirs.gitDir).some((name) => branchChangeBlocker.test(name))
+      || statSync(join(dirs.gitDir, 'index.lock'), { throwIfNoEntry: false }) !== undefined
+    ) return undefined;
   } catch {
     return undefined;
   }
