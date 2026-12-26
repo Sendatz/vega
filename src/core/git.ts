@@ -1291,7 +1291,9 @@ export async function tryReadLooseCommitTree(worktreeRoot: string, commitSha: st
 
 function computeRepoConfigSync(commonDir: string): { readonly fmt: 'sha1' | 'sha256' | undefined; readonly raw: string } {
   try {
-    const cfg = readFileSync(join(commonDir, 'config'), 'utf8');
+    const configPath = join(commonDir, 'config');
+    if (!statSync(configPath, { throwIfNoEntry: false })?.isFile()) return { fmt: undefined, raw: '' };
+    const cfg = readFileSync(configPath, 'utf8');
     const m = /^\s*objectformat\s*=\s*(\S+)\s*$/im.exec(cfg);
     const rawFmt = m?.[1]?.toLowerCase();
     const fmt = !rawFmt ? 'sha1' : (rawFmt === 'sha1' || rawFmt === 'sha256' ? rawFmt : undefined);
@@ -5707,7 +5709,10 @@ function localIgnoreMayApply(dirs: { readonly gitDir: string }, localCfg: string
   if (ignoreSetting.test(localCfg)) return true;
   if (!/worktreeConfig/i.test(localCfg)) return false;
   try {
-    return ignoreSetting.test(readFileSync(join(dirs.gitDir, 'config.worktree'), 'utf8'));
+    const configPath = join(dirs.gitDir, 'config.worktree');
+    const st = statSync(configPath, { throwIfNoEntry: false });
+    if (st === undefined) return false;
+    return !st.isFile() || ignoreSetting.test(readFileSync(configPath, 'utf8'));
   } catch (error) {
     return (error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT';
   }
