@@ -8999,7 +8999,7 @@ function tryListCachedAndOthersFallbackSync(worktreeRoot: string, untrackedOnly 
     try { names = readdirSync(dirPath); } catch { aborted = true; return; }
     for (const name of names) {
       if (atRoot && name === '.git') continue;
-      if (name === '.git') { aborted = true; return; }
+      if (name === '.git' || name !== name.normalize('NFC')) { aborted = true; return; }
       if (!atRoot && (name === '.gitignore' || name === '.gitattributes')) { aborted = true; return; }
       const full = join(dirPath, name);
       const st = lstatSync(full, { throwIfNoEntry: false });
@@ -9460,7 +9460,7 @@ function tryExtendedAddSync(
         for (const name of names) {
           if (aborted) return;
           if (atRoot && name === '.git') continue;
-          if (name === '.git') { aborted = true; return; }
+          if (name === '.git' || name !== name.normalize('NFC')) { aborted = true; return; }
           if (!atRoot && (name === '.gitignore' || name === '.gitattributes')) { aborted = true; return; }
           const childFull = join(dirFull, name);
           const childRel = curRel === '' ? name : `${curRel}/${name}`;
@@ -9525,6 +9525,7 @@ function tryExtendedAddSync(
   };
 
   for (const rawSpec of specs) {
+    if (rawSpec !== rawSpec.normalize('NFC')) return undefined;
     const cleaned = rawSpec === '.' ? '.' : rawSpec.replace(/\/+$/, '');
     if (cleaned !== '.' && (cleaned.startsWith('/') || cleaned.split('/').some((s) => s === '' || s === '.' || s === '..' || s === '.git'))) {
       return undefined;
