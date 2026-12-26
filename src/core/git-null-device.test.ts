@@ -82,6 +82,27 @@ test('NUL disables global config only on Windows and other relative paths stay w
   }
 });
 
+test('Windows profile variables without HOME leave null device staging to native Git', async (t) => {
+  const root = makeRoot(t);
+  const profile = join(root, 'profile');
+  const clean = join(root, 'clean');
+  mkdirSync(join(profile, '.config', 'git'), { recursive: true });
+  writeFileSync(join(profile, '.config', 'git', 'ignore'), 'value\n');
+  mkdirSync(clean);
+  const homeShare = { HOMEDRIVE: profile.slice(0, 2), HOMEPATH: profile.slice(2) };
+  const profiles: readonly NodeJS.ProcessEnv[] = [{ USERPROFILE: profile }, homeShare, { UserProfile: profile }, { Home: profile }];
+  for (const settings of profiles) {
+    const env = { ...nativeNull, ...settings };
+    const label = Object.keys(settings).join('+');
+    if (onWindows) assertDeferred(root, env, label);
+    else await assertStaged(root, env, label);
+  }
+  const allSettings = { ...nativeNull, ...homeShare, USERPROFILE: profile };
+  await assertStaged(root, { ...allSettings, HOME: clean }, 'explicit HOME over profile variables');
+  await assertStaged(root, { ...allSettings, XDG_CONFIG_HOME: clean }, 'absolute XDG over profile variables');
+  await assertStaged(root, { ...nativeNull, USERPROFILE: undefined }, 'undefined profile variable');
+});
+
 test('the native null device still honors explicit user ignore files', async (t) => {
   const root = makeRoot(t);
   const home = join(root, 'home');

@@ -5627,6 +5627,10 @@ function gitUserConfigDir(env: NodeJS.ProcessEnv): string {
   return env.XDG_CONFIG_HOME || `${env.HOME ?? homedir()}/.config`;
 }
 
+function hasWindowsProfileEnv(env: NodeJS.ProcessEnv): boolean {
+  return Object.entries(env).some(([key, value]) => value !== undefined && /^(?:home|homedrive|homepath|userprofile)$/i.test(key));
+}
+
 function inspectUserIgnoreSync(env: NodeJS.ProcessEnv): 'absent' | 'present' | 'unsafe' {
   if (!hasBenignGitConfigEnv(env)) return 'unsafe';
   const home = env.HOME ?? homedir();
@@ -5648,6 +5652,7 @@ function inspectUserIgnoreSync(env: NodeJS.ProcessEnv): 'absent' | 'present' | '
     }
   }
   const isWindowsNull = process.platform === 'win32' && env.GIT_CONFIG_GLOBAL?.toUpperCase() === 'NUL';
+  if (isWindowsNull && env.HOME === undefined && !env.XDG_CONFIG_HOME && hasWindowsProfileEnv(env)) return 'unsafe';
   const globalConfig = isWindowsNull ? '/dev/null' : env.GIT_CONFIG_GLOBAL;
   const globalPaths = globalConfig !== undefined
     ? (globalConfig === '/dev/null' || globalConfig === '' ? [] : [globalConfig])
@@ -5658,8 +5663,7 @@ function inspectUserIgnoreSync(env: NodeJS.ProcessEnv): 'absent' | 'present' | '
     if (g.hasExcludesFile) hasExcludesFile = true;
   }
   if (hasExcludesFile) return 'present';
-  const hasUserConfigDir = globalConfig !== '/dev/null' || Boolean(env.XDG_CONFIG_HOME) || env.HOME !== undefined
-    || (isWindowsNull && env.USERPROFILE !== undefined);
+  const hasUserConfigDir = globalConfig !== '/dev/null' || Boolean(env.XDG_CONFIG_HOME) || env.HOME !== undefined;
   if (hasUserConfigDir && !isAbsolute(userConfigDir)) return 'unsafe';
   return hasUserConfigDir && existsSync(join(userConfigDir, 'git', 'ignore')) ? 'present' : 'absent';
 }
