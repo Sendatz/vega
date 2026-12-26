@@ -1898,7 +1898,7 @@ export function isUnsafeWindowsEntry(name: string, mode = ''): boolean {
   return process.platform === 'win32' && (mode === '120000' || isUnsafeWindowsFilename(name));
 }
 
-function needsNativePathLookup(worktreeRoot: string, relPath: string): boolean {
+function needsNativePathLookup(worktreeRoot: string, relPath: string, unsupportedParentFiles: readonly string[] = []): boolean {
   let parent = worktreeRoot;
   try {
     const parts = relPath.split('/');
@@ -1910,7 +1910,10 @@ function needsNativePathLookup(worktreeRoot: string, relPath: string): boolean {
         const st = lstatSync(full, { throwIfNoEntry: false });
         if (st === undefined) return false;
         if (checkSpelling && !readdirSync(parent).includes(part)) return true;
-        if (isParent && (!st.isDirectory() || lstatSync(join(full, '.git'), { throwIfNoEntry: false }) !== undefined)) return true;
+        if (isParent && (
+          !st.isDirectory() || lstatSync(join(full, '.git'), { throwIfNoEntry: false }) !== undefined
+          || unsupportedParentFiles.some((name) => statSync(join(full, name), { throwIfNoEntry: false }) !== undefined)
+        )) return true;
       }
       parent = full;
     }
@@ -4881,10 +4884,7 @@ function stageRegularFiles(
 ): boolean {
   const payloads: Buffer[] = [];
   for (const relPath of relPaths) {
-    if (needsNativePathLookup(worktreeRoot, relPath)) return false;
-    if (relPath.split('/').some((_, depth, parts) => depth > 0 && ['.gitignore', '.gitattributes'].some(
-      (name) => existsSync(join(worktreeRoot, ...parts.slice(0, depth), name)),
-    ))) return false;
+    if (needsNativePathLookup(worktreeRoot, relPath, ['.gitignore', '.gitattributes'])) return false;
     const fullPath = join(worktreeRoot, relPath);
     const st = lstatSync(fullPath, { bigint: true, throwIfNoEntry: false });
     if (st === undefined || !st.isFile() || st.isSymbolicLink() || st.size > 1_100_000n) return false;

@@ -72,7 +72,8 @@ test('explicit add inside a nested repository declines before writing the index 
 test('explicit add below a directory symlink declines while the link itself can be staged', (t) => {
   const { repo, index } = makeRepo(t);
   writeFileSync(join(repo, 'deps', 'lib', 'が.txt'.normalize('NFC')), 'composed\n');
-  symlinkSync('deps/lib', join(repo, 'link'));
+  symlinkSync(join(repo, 'deps', 'lib'), join(repo, 'link'), process.platform === 'win32' ? 'junction' : 'dir');
+  assert.equal(readFileSync(join(repo, 'link', 'a.txt'), 'utf8'), 'deps/lib/a.txt\n');
   refuseAll(repo, index, [
     ['link/a.txt'],
     ['-f', '--', 'valid.txt', 'link/a.txt'],
