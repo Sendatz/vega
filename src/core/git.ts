@@ -5970,7 +5970,9 @@ function mayBeHeldByAnotherWorktree(
     const objectId = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
     const readLine = (path: string): string => readFileSync(path, 'utf8').replace(/\r?\n$/, '');
     return otherGitDirs.some((gitDir) => {
-      const head = readLine(join(gitDir, 'HEAD'));
+      const headFile = join(gitDir, 'HEAD');
+      if (!lstatSync(headFile).isFile()) return true;
+      const head = readLine(headFile);
       const held = /^ref: refs\/heads\/(\S+)$/.exec(head)?.[1];
       if (held === undefined) {
         if (!objectId.test(head)) return true;
@@ -6081,7 +6083,12 @@ function tryFastCheckoutOrSwitchSync(
   const dirs = resolveLocalGitDirsSync(cwd);
   if (dirs === undefined) return undefined;
   let canonicalCwd: string;
-  try { canonicalCwd = realpathSync(cwd); } catch { return undefined; }
+  try {
+    canonicalCwd = realpathSync(cwd);
+    if (!lstatSync(join(dirs.gitDir, 'HEAD')).isFile()) return undefined;
+  } catch {
+    return undefined;
+  }
   const isRoot = dirs.gitDir === dirs.commonDir
     ? basename(dirs.commonDir) === '.git' && dirname(dirs.commonDir) === canonicalCwd
     : lstatSync(join(canonicalCwd, '.git'), { throwIfNoEntry: false })?.isFile() === true;

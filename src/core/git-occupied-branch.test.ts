@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -163,4 +163,18 @@ test('a switch declines when another worktree cannot rule out holding the branch
   assert.equal(run('linked', plain, 'switch', '-q', 'free'), '');
   assert.equal(head('linked'), 'ref: refs/heads/free');
   assert.equal(text('linked'), 'second\n');
+
+  const beforeLink = stored('linked');
+  const mainRef = join(gitDir('repo'), 'refs', 'heads', 'main');
+  unlinkSync(primaryHead);
+  if (process.platform === 'win32') symlinkSync(join(gitDir('repo'), 'refs'), primaryHead, 'junction');
+  else symlinkSync('refs/heads/main', primaryHead);
+  assert.equal(run('linked', plain, 'switch', '-q', 'main'), undefined, 'another worktree has a linked HEAD');
+  for (const args of [['linked'], ['--detach', 'linked'], ['-c', 'topic']]) {
+    assert.equal(run('repo', plain, 'switch', '-q', ...args), undefined, `own HEAD is linked: ${args.join(' ')}`);
+  }
+  assert.deepEqual(stored('linked'), beforeLink);
+  assert.equal(readFileSync(mainRef, 'utf8'), `${first}\n`);
+  unlinkSync(primaryHead);
+  writeFileSync(primaryHead, 'ref: refs/heads/main\n');
 });
