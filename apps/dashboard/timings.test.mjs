@@ -137,9 +137,9 @@ elif [ "$1" = run ]; then cat "$FIXTURE/runs.json"; else echo '[]'; fi
   assert.deepEqual(await concurrent.json(), jobs);
   assert.deepEqual(jobs.coverage, {
     total: 3, fetched: 1, pending: 0, failed: 2, partial: 1,
-    missing: { macos: 0, ubuntu: 0 },
-    missingByMetric: { macosWait: 0, ubuntuWait: 0, macosCheck: 0, ubuntuCheck: 1 },
-    preStartCancelled: { macos: 3, ubuntu: 0 }, source: "available", batchSize: 4,
+    missing: { macos: 0, ubuntu: 0, windows: 1 },
+    missingByMetric: { macosWait: 0, ubuntuWait: 0, windowsWait: 1, macosCheck: 0, ubuntuCheck: 1, windowsCheck: 1 },
+    preStartCancelled: { macos: 3, ubuntu: 0, windows: 0 }, source: "available", batchSize: 4,
   });
   assert.deepEqual(jobs.distribution.macosWait.map(({ durationMs, status }) => [durationMs, status]), [
     [0, "pass"], [901_000, "preStartCancelled"], [901_000, "preStartCancelled"], [901_000, "preStartCancelled"], [3000, "pass"],
@@ -224,6 +224,51 @@ elif [ "$1" = run ]; then cat "$FIXTURE/runs.json"; else echo '[]'; fi
   assert.equal(offlineResult.coverage.source, "unavailable");
   assert.equal(offlineResult.metrics.macos.n, 0);
   assert.equal((await jobCalls()).match(/^api .+$/gm).length, 12);
+});
+
+test("job timings measure Windows hosted labels and reject unsupported ones", async () => {
+  const { buildTimings, createJobTimingReader } = await import("./timings.mjs");
+  const from = Date.UTC(2026, 11, 18, 12);
+  const to = from + 60_000;
+  const job = { id: 1, name: "check", status: "completed", conclusion: "success", labels: ["windows-latest"],
+    runner_id: 42, created_at: iso(from), started_at: iso(from + 1000), completed_at: iso(from + 5000), steps: [] };
+  const step = { name: "Run npm run check", conclusion: "success", started_at: iso(from + 2000), completed_at: iso(from + 4000) };
+  const payloads = new Map([
+    [1, [
+      { ...job, name: "check (windows-latest)", steps: [step] },
+      { ...job, id: 2, labels: ["windows-2022"], conclusion: "failure", steps: [{ ...step, conclusion: "skipped" }] },
+      { ...job, id: 3, labels: ["windows-2025"] },
+      { ...job, id: 4, labels: ["windows-2025-vs2026"] },
+      { ...job, id: 5, conclusion: "cancelled", runner_id: 0, runner_name: "", completed_at: iso(from + 7000) },
+    ]],
+    [2, [
+      { ...job, name: "check (windows-latest)", labels: ["self-hosted", "Windows"] },
+      { ...job, id: 2, labels: ["windows"] },
+      { ...job, id: 3, name: "formal-models" },
+      { ...job, id: 4, conclusion: "skipped" },
+      { ...job, id: 5, name: "check (linux-latest)" },
+    ]],
+    [3, [{ ...job, labels: ["windows-latest", "ubuntu-latest"] }]],
+  ]);
+  const read = createJobTimingReader(async (id) => ({ total_count: payloads.get(id).length, jobs: payloads.get(id) }));
+  const runs = [...payloads.keys()].map((databaseId) =>
+    ({ databaseId, attempt: 1, status: "completed", updatedAt: iso(from + 10_000) }));
+  const result = await read({ runs }, { from, to }, "windows");
+  const { metrics, distribution, coverage } = buildTimings({ ...result, warnings: [], from, to, step: "1m", includeDistribution: true });
+  assert.deepEqual(distribution.windows.map(({ runId, jobId, durationMs, status }) => [runId, jobId, durationMs, status]),
+    [[1, 1, 4000, "pass"], [1, 2, 4000, "fail"], [1, 3, 4000, "pass"], [1, 4, 4000, "pass"]]);
+  assert.deepEqual(distribution.windowsWait.map(({ durationMs, status }) => [durationMs, status]),
+    [[1000, "pass"], [1000, "fail"], [1000, "pass"], [1000, "pass"], [7000, "preStartCancelled"]]);
+  assert.deepEqual(distribution.windowsCheck.map(({ jobId, durationMs, status }) => [jobId, durationMs, status]), [[1, 2000, "pass"]]);
+  assert.equal(metrics.windows.failed, 1);
+  assert.equal(metrics.macos.n, 0);
+  assert.equal(metrics.ubuntu.n, 0);
+  assert.equal(coverage.fetched, 3);
+  assert.equal(coverage.partial, 1);
+  assert.deepEqual(coverage.missing, { macos: 3, ubuntu: 3, windows: 2 });
+  assert.equal(coverage.missingByMetric.windowsWait, 2);
+  assert.equal(coverage.missingByMetric.windowsCheck, 2);
+  assert.deepEqual(coverage.preStartCancelled, { macos: 0, ubuntu: 0, windows: 1 });
 });
 
 test("distribution keeps zero waits and assigns observations to half-open buckets", async () => {
