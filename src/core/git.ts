@@ -9399,6 +9399,7 @@ function tryExtendedAddSync(
     if (!afterDashDash && arg.startsWith('-')) return undefined;
     specs.push(arg);
   }
+  if (addArgs.includes('.') && specs.some((spec) => spec !== '.')) return undefined;
   if (stageAll && specs.length === 0) specs.push('.');
   if (specs.length === 0) return undefined;
 
