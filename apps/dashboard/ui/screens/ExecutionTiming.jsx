@@ -66,7 +66,7 @@ function JobCoverage({ data, osMap, measure, loading, requestFailed, collection,
       {source !== "unavailable" && total > 0 && <progress className="timing-progress" aria-label="CI ジョブ詳細の取得状況" max={total} value={fetched} />}
       {(canLoad || requestFailed) && <div className="timing-controls">
         <button type="button" disabled={loading} onClick={onLoad}>
-          {pending ? "残りを取得" : "取得できなかった実行を再試行"}
+          {pending ? "残りを取得" : "取得を再試行"}
         </button>
         {pending > 0 && !collection.paused && !halted && <button type="button" onClick={onPause}>取得を一時停止</button>}
         <small>1回につき最大 {batchSize} ワークフロー</small>
