@@ -1869,10 +1869,16 @@ function inspectGlobalConfigChainSync(
   return res;
 }
 
+const disabledAttributesFile = /^[ \t]*(?:\[core\][ \t]*)?attributesfile[ \t]*=[ \t]*(?:\/dev\/null)?[ \t]*$/gim;
+
+function textMaySetAttributesFile(text: string): boolean {
+  return /\battributesfile\b|\[include/i.test(text.replace(disabledAttributesFile, ''));
+}
+
 function configMaySetAttributesFile(filePath: string): boolean {
   const st = statSync(filePath, { throwIfNoEntry: false });
   if (st === undefined) return false;
-  return !st.isFile() || /\battributesfile\b|\[include/i.test(readFileSync(filePath, 'utf8'));
+  return !st.isFile() || textMaySetAttributesFile(readFileSync(filePath, 'utf8'));
 }
 
 function isDisabledConfigPath(path: string): boolean {
@@ -1886,11 +1892,12 @@ function attributesHome(env: NodeJS.ProcessEnv, systemDisabled: boolean): string
   return isolated ? undefined : homedir();
 }
 
-function userAttributesMayApply(worktreeRoot: string, env: NodeJS.ProcessEnv): boolean {
+function userAttributesMayApply(worktreeRoot: string, commonDir: string, env: NodeJS.ProcessEnv): boolean {
   if (!hasBenignGitConfigEnv(env)) return true;
   for (let i = 0; i < Number(env.GIT_CONFIG_COUNT ?? 0); i++) {
     if ((env[`GIT_CONFIG_KEY_${i}`] ?? '').toLowerCase() === 'core.attributesfile') return false;
   }
+  if (textMaySetAttributesFile(getSyncTurnCommonDirState(commonDir).rawConfig)) return true;
   const systemDisabled = /^(?:1|true|yes|on)$/i.test(env.GIT_CONFIG_NOSYSTEM ?? '');
   const home = attributesHome(env, systemDisabled);
   const userDir = env.XDG_CONFIG_HOME || (home === undefined ? undefined : `${home}/.config`);
@@ -1905,9 +1912,10 @@ function userAttributesMayApply(worktreeRoot: string, env: NodeJS.ProcessEnv): b
     if (home !== undefined) configs.push(`${home}/.gitconfig`);
     if (userDir !== undefined) configs.push(`${userDir}/git/config`);
   }
+  const locate = (path: string): string => isAbsolute(path) ? path : `${realpathSync(worktreeRoot)}/${path}`;
   try {
-    if (userDir !== undefined && statSync(resolve(worktreeRoot, userDir, 'git', 'attributes'), { throwIfNoEntry: false }) !== undefined) return true;
-    return configs.some((path) => !isDisabledConfigPath(path) && configMaySetAttributesFile(resolve(worktreeRoot, path)));
+    if (userDir !== undefined && statSync(locate(`${userDir}/git/attributes`), { throwIfNoEntry: false }) !== undefined) return true;
+    return configs.some((path) => !isDisabledConfigPath(path) && configMaySetAttributesFile(locate(path)));
   } catch {
     return true;
   }
@@ -4175,7 +4183,7 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
   const repoFmt = commonState.objectFormat;
   if (repoFmt === undefined || localCfg === '') return undefined;
   if (commonState.hasInfoDir && statSync(join(dirs.commonDir, 'info', 'attributes'), { throwIfNoEntry: false }) !== undefined) return undefined;
-  if (userAttributesMayApply(worktreeRoot, env)) return undefined;
+  if (userAttributesMayApply(worktreeRoot, dirs.commonDir, env)) return undefined;
   const noGlobalCfg = env.GIT_CONFIG_GLOBAL === '/dev/null' && env.GIT_CONFIG_NOSYSTEM === '1';
   if (
     (!noGlobalCfg || /sparsecheckout/i.test(localCfg))
@@ -4926,7 +4934,7 @@ async function tryStageRegularFilesInProcess(
   if (localCfg === '' || !/^\s*bare\s*=\s*false\s*$/im.test(localCfg) || unsafeLocalTreeConfig.test(localCfg)) {
     return false;
   }
-  if (userAttributesMayApply(worktreeRoot, ambientEnv())) return false;
+  if (userAttributesMayApply(worktreeRoot, dirs.commonDir, ambientEnv())) return false;
   const safety = await inspectWorktreeConfigSafety(dirs, ambientEnv());
   if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return false;
   if (statSync(join(worktreeRoot, '.gitignore'), { throwIfNoEntry: false }) !== undefined) return false;
@@ -6792,7 +6800,7 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
       (rest.length === 2 && (rest[1] === '-A' || rest[1] === '.' || rest[1] === '--all'))
       || (rest.length === 3 && ((rest[1] === '--all' && rest[2] === '--') || (rest[1] === '-A' && rest[2] === '.')))
     );
-    if (userAttributesMayApply(canonicalCwd, env)) return undefined;
+    if (userAttributesMayApply(canonicalCwd, dirs.commonDir, env)) return undefined;
     if (isStageAll) {
       return tryStageAllSync(canonicalCwd, dirs, env) ? '' : undefined;
     }
@@ -8410,7 +8418,7 @@ function tryCommitAllTrackedGeneralSync(
   let existing: GeneralIndexEntry[] | undefined;
   try { existing = parseGeneralDircV2Index(readFileSync(indexPath), repoFmt); } catch { return undefined; }
   if (existing === undefined || existing.some((e) => e.stage !== 0)) return undefined;
-  if (userAttributesMayApply(worktreeRoot, ambientEnv())) return undefined;
+  if (userAttributesMayApply(worktreeRoot, dirs.commonDir, ambientEnv())) return undefined;
   if (needsWindowsAttributes(dirs, worktreeRoot, existing.map((e) => e.path), existing.map((e) => e.path))) return undefined;
   const nextEntries: GeneralIndexEntry[] = [];
   const payloads: Buffer[] = [];
@@ -8594,7 +8602,7 @@ function tryWriteExtendedSnapshotTreeAndIndexSync(
   indexOutPath: string | undefined,
 ): string | undefined {
   if (!isSystemGitActive()) return undefined;
-  if (userAttributesMayApply(worktreeRoot, ambientEnv())) return undefined;
+  if (userAttributesMayApply(worktreeRoot, dirs.commonDir, ambientEnv())) return undefined;
   const existing = rawIndex === null ? [] : parseGeneralDircV2Index(rawIndex, 'sha1');
   if (existing === undefined || existing.some((e) => e.stage !== 0 || e.mode === 0o160000)) return undefined;
   const precompose = process.platform === 'darwin' && !/^\s*precomposeunicode\s*=\s*false\s*$/im.test(localCfg);

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
@@ -158,6 +158,44 @@ test('active or invalid inline settings hand content writes to native Git', asyn
     }
     assert.deepEqual(stored(repo), before, setting);
   }
+});
+
+test('an attributes file named in repository settings hands content writes to native Git', async (t) => {
+  const { root, repo } = createRepo(t);
+  const config = join(repo, '.git', 'config');
+  const base = readFileSync(config, 'utf8');
+  const rules = JSON.stringify(join(root, 'rules'));
+  put(join(root, 'rules'), rule);
+  writeFileSync(join(repo, 'tracked.txt'), 'second\r\n');
+  const before = stored(repo);
+  for (const setting of [`[core]\n\tattributesFile = ${rules}\n`, `[core] attributesFile = ${rules}\n`]) {
+    writeFileSync(config, `${base}${setting}`);
+    for (const write of [commitTracked, addAll, tryWriteSnapshotTreeInProcess]) {
+      assert.equal(await withAmbientEnv(isolated, () => write(repo)), undefined, `${setting}: ${write.name}`);
+    }
+    assert.deepEqual(stored(repo), before, setting);
+  }
+  for (const setting of ['[core] attributesFile = /dev/null\n', '[core]\n\tpager = cat\n']) {
+    writeFileSync(config, `${base}${setting}`);
+    writeFileSync(join(repo, 'tracked.txt'), `${setting}\r\n`);
+    assert.equal(await withAmbientEnv(isolated, () => writes.commitTrackedBesideNew?.(repo)), '', setting);
+  }
+});
+
+test('relative attribute folders start from the real worktree behind a directory link', (t) => {
+  const { root, repo } = createRepo(t);
+  const link = join(root, 'elsewhere', 'deep', 'link');
+  mkdirSync(dirname(link), { recursive: true });
+  symlinkSync(repo, link, 'junction');
+  put(join(root, 'xdg', 'git', 'attributes'), rule);
+  put(join(root, 'elsewhere', 'deep', 'xdg', 'git', 'attributes'), rule);
+  writeFileSync(join(repo, 'tracked.txt'), 'second\r\n');
+  const env = { ...isolated, XDG_CONFIG_HOME: '../xdg' };
+  const before = stored(repo);
+  assert.equal(withAmbientEnv(env, () => commitTracked(link)), undefined);
+  assert.deepEqual(stored(repo), before);
+  rmSync(join(root, 'xdg', 'git', 'attributes'));
+  assert.equal(withAmbientEnv(env, () => commitTracked(link)), '', 'folder beside the link is unrelated');
 });
 
 test('an attributes file disabled through the environment shadows user attributes', (t) => {
