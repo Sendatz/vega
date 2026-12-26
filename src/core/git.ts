@@ -5723,11 +5723,12 @@ function inspectWorktreeConfigSafetySync(
   env: NodeJS.ProcessEnv,
   allowSha256 = false,
   ignoreContentFilters = false,
+  commandCfg?: string,
 ): { readonly safeForCleanCheck: boolean; readonly safeForUntrackedList: boolean; readonly hasGlobalIgnore: boolean } {
   const unsafe = { safeForCleanCheck: false, safeForUntrackedList: false, hasGlobalIgnore: true };
   if (env.GIT_INDEX_FILE === '') return unsafe;
   const commonState = getSyncTurnCommonDirState(dirs.commonDir);
-  const localCfg = commonState.refreshConfig();
+  const localCfg = commandCfg ?? commonState.refreshConfig();
   const unsafeCfgPattern = ignoreContentFilters
     ? /\[(?:include|includeIf|submodule)\b|^\s*(?:excludesfile|worktree)\s*=|^\s*objectformat\s*=(?!\s*(?:sha1|sha256)[ \t]*$)/im
     : (allowSha256
@@ -5772,7 +5773,8 @@ function inspectWorktreeConfigSafetySync(
 }
 
 function tryStageAllSync(worktreeRoot: string, dirs: { readonly gitDir: string; readonly commonDir: string }, env: NodeJS.ProcessEnv): boolean {
-  const safety = inspectWorktreeConfigSafetySync(dirs, env);
+  const localCfg = getSyncTurnCommonDirState(dirs.commonDir).rawConfig;
+  const safety = inspectWorktreeConfigSafetySync(dirs, env, false, false, localCfg);
   if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return false;
   const indexPath = join(dirs.gitDir, 'index');
   if (statSync(indexPath, { throwIfNoEntry: false })?.isFile()) {
@@ -5819,9 +5821,10 @@ function tryStageRegularFilesSync(
   env: NodeJS.ProcessEnv,
   listings: DirListings,
 ): boolean {
-  const safety = inspectWorktreeConfigSafetySync(dirs, env);
+  const localCfg = getSyncTurnCommonDirState(dirs.commonDir).rawConfig;
+  const safety = inspectWorktreeConfigSafetySync(dirs, env, false, false, localCfg);
   if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return false;
-  if (!/^\s*bare\s*=\s*false\s*$/im.test(getSyncTurnCommonDirState(dirs.commonDir).rawConfig)) return false;
+  if (!/^\s*bare\s*=\s*false\s*$/im.test(localCfg)) return false;
   if (statSync(join(worktreeRoot, '.gitignore'), { throwIfNoEntry: false }) !== undefined) return false;
   if (statSync(join(worktreeRoot, '.gitattributes'), { throwIfNoEntry: false }) !== undefined) return false;
   const indexPath = join(dirs.gitDir, 'index');
@@ -9301,7 +9304,7 @@ function tryExtendedAddSync(
   ) {
     return undefined;
   }
-  const safety = inspectWorktreeConfigSafetySync(dirs, env, true);
+  const safety = inspectWorktreeConfigSafetySync(dirs, env, true, false, localCfg);
   if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return undefined;
   if (statSync(join(worktreeRoot, '.gitattributes'), { throwIfNoEntry: false }) !== undefined) return undefined;
 
