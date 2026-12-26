@@ -1039,7 +1039,7 @@ function getSyncTurnCommonDirState(commonDir: string): {
       return cachedCfgInfo.raw;
     },
     refreshConfig(): string {
-      cachedCfgInfo = computeRepoConfigSync(commonDir);
+      cachedCfgInfo = computeRepoConfigSync(commonDir, true);
       return cachedCfgInfo.raw;
     },
     get hasInfoDir(): boolean {
@@ -1289,14 +1289,27 @@ export async function tryReadLooseCommitTree(worktreeRoot: string, commitSha: st
   return tryReadLooseCommitTreeSync(worktreeRoot, commitSha);
 }
 
-function computeRepoConfigSync(commonDir: string): { readonly fmt: 'sha1' | 'sha256' | undefined; readonly raw: string } {
+const repoObjectFormatCache = new Map<string, {
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly fmt: 'sha1' | 'sha256' | undefined;
+  readonly raw: string;
+}>();
+
+function computeRepoConfigSync(commonDir: string, fresh = false): { readonly fmt: 'sha1' | 'sha256' | undefined; readonly raw: string } {
   try {
     const configPath = join(commonDir, 'config');
-    if (!statSync(configPath, { throwIfNoEntry: false })?.isFile()) return { fmt: undefined, raw: '' };
+    const st = statSync(configPath, { throwIfNoEntry: false });
+    if (!st?.isFile()) return { fmt: undefined, raw: '' };
+    const cached = fresh ? undefined : repoObjectFormatCache.get(configPath);
+    if (cached !== undefined && cached.size === st.size && cached.mtimeMs === st.mtimeMs) return cached;
     const cfg = readFileSync(configPath, 'utf8');
     const m = /^\s*objectformat\s*=\s*(\S+)\s*$/im.exec(cfg);
     const rawFmt = m?.[1]?.toLowerCase();
     const fmt = !rawFmt ? 'sha1' : (rawFmt === 'sha1' || rawFmt === 'sha256' ? rawFmt : undefined);
+    if (repoObjectFormatCache.size >= 256) repoObjectFormatCache.clear();
+    if (/excludesfile|\[include|worktreeConfig/i.test(cfg)) repoObjectFormatCache.delete(configPath);
+    else repoObjectFormatCache.set(configPath, { size: st.size, mtimeMs: st.mtimeMs, fmt, raw: cfg });
     return { fmt, raw: cfg };
   } catch {
     return { fmt: undefined, raw: '' };
@@ -2085,13 +2098,6 @@ function parseDircV2RegularEntries(source: Buffer): Map<string, DiskFileEntry> |
   return offset <= trailerOffset ? entries : undefined;
 }
 
-function inspectWorktreeConfigSafety(
-  dirs: { readonly gitDir: string; readonly commonDir: string },
-  env: NodeJS.ProcessEnv,
-): Promise<{ readonly safeForCleanCheck: boolean; readonly safeForUntrackedList: boolean }> {
-  return Promise.resolve(inspectWorktreeConfigSafetySync(dirs, env));
-}
-
 function inspectSmallWorktreeDiskAndIndexSync(worktreeRoot: string): {
   readonly dirs: { readonly gitDir: string; readonly commonDir: string };
   readonly diskTreeHex: string;
@@ -2103,7 +2109,8 @@ function inspectSmallWorktreeDiskAndIndexSync(worktreeRoot: string): {
   const dirs = resolveLocalGitDirsSync(worktreeRoot);
   if (dirs === undefined) return undefined;
   const env = ambientEnv();
-  const safety = inspectWorktreeConfigSafetySync(dirs, env);
+  const localCfg = getSyncTurnCommonDirState(dirs.commonDir).rawConfig;
+  const safety = inspectWorktreeConfigSafetySync(dirs, env, false, false, localCfg);
   if (!safety.safeForCleanCheck) return undefined;
   const indexPath = env.GIT_INDEX_FILE !== undefined ? resolve(worktreeRoot, env.GIT_INDEX_FILE) : join(dirs.gitDir, 'index');
   let rawIndex: Buffer | null = null;
@@ -2129,6 +2136,7 @@ function inspectSmallWorktreeDiskAndIndexSync(worktreeRoot: string): {
   }
   if (env.GIT_INDEX_FILE !== undefined && !indexMatchesDisk) return undefined;
   if (!indexMatchesDisk && !safety.safeForUntrackedList) return undefined;
+  if ([...state.files.keys()].some((path) => !indexEntries.has(path)) && currentIgnoreMayApply(dirs)) return undefined;
   return {
     dirs,
     diskTreeHex: diskOid.toString('hex'),
@@ -2334,9 +2342,9 @@ export async function tryWriteSnapshotTreeInProcess(worktreeRoot: string): Promi
   if (!isSystemGitActive()) return undefined;
   const dirs = await resolveLocalGitDirs(worktreeRoot);
   if (dirs === undefined) return undefined;
-  const safety = inspectWorktreeConfigSafetySync(dirs, ambientEnv());
-  if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return undefined;
   const localCfg = getSyncTurnCommonDirState(dirs.commonDir).rawConfig;
+  const safety = inspectWorktreeConfigSafetySync(dirs, ambientEnv(), false, false, localCfg);
+  if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return undefined;
   const rawIndex = readOptionalIndexSync(join(dirs.gitDir, 'index'));
   if (rawIndex === undefined) return undefined;
   return tryWriteExtendedSnapshotTreeAndIndexSync(worktreeRoot, dirs, localCfg, rawIndex, undefined);
@@ -4290,9 +4298,9 @@ export async function tryWriteSnapshotTreeAndIndexInProcess(
   if (!isSystemGitActive()) return undefined;
   const dirs = await resolveLocalGitDirs(worktreeRoot);
   if (dirs === undefined) return undefined;
-  const safety = inspectWorktreeConfigSafetySync(dirs, ambientEnv());
-  if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return undefined;
   const localCfg = getSyncTurnCommonDirState(dirs.commonDir).rawConfig;
+  const safety = inspectWorktreeConfigSafetySync(dirs, ambientEnv(), false, false, localCfg);
+  if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return undefined;
   const rawIndex = readOptionalIndexSync(join(dirs.gitDir, 'index'));
   if (rawIndex === undefined) return undefined;
   return tryWriteExtendedSnapshotTreeAndIndexSync(worktreeRoot, dirs, localCfg, rawIndex, indexOutPath);
@@ -4908,7 +4916,7 @@ async function tryStageRegularFilesInProcess(
     return false;
   }
   if (userAttributesMayApply(worktreeRoot, dirs.commonDir, ambientEnv())) return false;
-  const safety = await inspectWorktreeConfigSafety(dirs, ambientEnv());
+  const safety = inspectWorktreeConfigSafetySync(dirs, ambientEnv(), false, false, localCfg);
   if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return false;
   if (statSync(join(worktreeRoot, '.gitignore'), { throwIfNoEntry: false }) !== undefined) return false;
   if (statSync(join(worktreeRoot, '.gitattributes'), { throwIfNoEntry: false }) !== undefined) return false;
@@ -5718,6 +5726,11 @@ function localIgnoreMayApply(dirs: { readonly gitDir: string }, localCfg: string
   }
 }
 
+function currentIgnoreMayApply(dirs: { readonly gitDir: string; readonly commonDir: string }): boolean {
+  const localCfg = getSyncTurnCommonDirState(dirs.commonDir).refreshConfig();
+  return localCfg === '' || localIgnoreMayApply(dirs, localCfg);
+}
+
 function inspectWorktreeConfigSafetySync(
   dirs: { readonly gitDir: string; readonly commonDir: string },
   env: NodeJS.ProcessEnv,
@@ -5930,7 +5943,8 @@ function isCleanWorktreeAtHeadSync(
   headSha: string,
   env: NodeJS.ProcessEnv,
 ): { readonly headTree: string; readonly diskFiles: ReadonlyMap<string, DiskFileEntry> } | undefined {
-  if (!inspectWorktreeConfigSafetySync(dirs, env).safeForCleanCheck) return undefined;
+  const localCfg = getSyncTurnCommonDirState(dirs.commonDir).rawConfig;
+  if (!inspectWorktreeConfigSafetySync(dirs, env, false, false, localCfg).safeForCleanCheck) return undefined;
   const objectsDirs = resolveObjectsDirs(dirs.commonDir);
   const headTree = objectsDirs === undefined ? undefined : readLooseCommitTreeInDirs(objectsDirs, headSha);
   if (headTree === undefined) return undefined;
@@ -6840,6 +6854,7 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
       (rest.length === 2 && (rest[1] === '-A' || rest[1] === '.' || rest[1] === '--all'))
       || (rest.length === 3 && ((rest[1] === '--all' && rest[2] === '--') || (rest[1] === '-A' && rest[2] === '.')))
     );
+    getSyncTurnCommonDirState(dirs.commonDir).refreshConfig();
     if (userAttributesMayApply(canonicalCwd, dirs.commonDir, env)) return undefined;
     if (isStageAll) {
       return tryStageAllSync(canonicalCwd, dirs, env) ? '' : undefined;
@@ -8625,6 +8640,7 @@ function tryWriteExtendedSnapshotTreeAndIndexSync(
     });
   }
 
+  const trackedCount = entriesByPath.size;
   let filesSeen = 0;
   let aborted = false;
   const walkDisk = (dirPath: string, prefix: string, isRoot: boolean): void => {
@@ -8665,7 +8681,7 @@ function tryWriteExtendedSnapshotTreeAndIndexSync(
     }
   };
   walkDisk(worktreeRoot, '', true);
-  if (aborted) return undefined;
+  if (aborted || (entriesByPath.size > trackedCount && currentIgnoreMayApply(dirs))) return undefined;
 
   const finalEntries = [...entriesByPath.values()];
   const rootOid = buildGeneralTreePayloadsSync(finalEntries, 'sha1', payloads);
@@ -9006,7 +9022,7 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
   const dirs = resolveLocalGitDirsSync(worktreeRoot);
   if (dirs === undefined) return undefined;
   const commonState = getSyncTurnCommonDirState(dirs.commonDir);
-  const localCfg = commonState.refreshConfig();
+  const localCfg = commonState.rawConfig;
   const repoFmt = commonState.objectFormat;
   if (repoFmt === undefined) return undefined;
   const oidHexLen = repoFmt === 'sha256' ? 64 : 40;
@@ -9210,7 +9226,7 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
     }
   }
 
-  if (untrackedRecords.length > 0 && (localIgnoreMayApply(dirs, localCfg) || inspectUserIgnoreSync(env) !== 'absent')) return undefined;
+  if (untrackedRecords.length > 0 && (currentIgnoreMayApply(dirs) || inspectUserIgnoreSync(env) !== 'absent')) return undefined;
 
   const headOidHeader = headSha ?? '(initial)';
   return `# branch.oid ${headOidHeader}\0# branch.head ${branchHeader}\0${trackedRecords.join('')}${untrackedRecords.join('')}`;
