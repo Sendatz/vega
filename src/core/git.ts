@@ -101,6 +101,10 @@ function isBenignInlineConfigPair(pair: string): boolean {
   return false;
 }
 
+export function plainNameLines(names: readonly string[]): string | undefined {
+  return names.some((name) => /[^ -~]|["\\]/.test(name)) ? undefined : names.map((name) => `${name}\n`).join('');
+}
+
 async function tryExecGitReadOnlyInProcess(initialCwd: string, callerArgs: readonly string[]): Promise<string | undefined> {
   if (!isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv()) return undefined;
   const env = ambientEnv();
@@ -472,10 +476,7 @@ async function tryExecGitReadOnlyInProcess(initialCwd: string, callerArgs: reado
     const files = await tryListWorktreeFilesFast(cwd, 'untracked');
     if (files === undefined) return undefined;
     if (args.length === 4) return files.length === 0 ? '' : `${files.join('\0')}\0`;
-    if (files.every((f) => !/[\x00-\x1f\x7f"\\]/.test(f))) {
-      return files.length === 0 ? '' : `${files.join('\n')}\n`;
-    }
-    return undefined;
+    return plainNameLines(files);
   }
   if (
     sub === 'ls-files' && args.length === 5
