@@ -6095,9 +6095,11 @@ function tryFastCheckoutOrSwitchSync(
   let canonicalCwd: string;
   try {
     canonicalCwd = realpathSync(cwd);
-    if (!lstatSync(join(dirs.gitDir, 'HEAD')).isFile()) return undefined;
+    const entries = readdirSync(dirs.gitDir, { withFileTypes: true });
+    const head = entries.find((entry) => entry.name === 'HEAD') ?? lstatSync(join(dirs.gitDir, 'HEAD'));
     if (
-      readdirSync(dirs.gitDir).some((name) => branchChangeBlocker.test(name))
+      !head.isFile()
+      || entries.some((entry) => branchChangeBlocker.test(entry.name))
       || statSync(join(dirs.gitDir, 'index.lock'), { throwIfNoEntry: false }) !== undefined
     ) return undefined;
   } catch {
