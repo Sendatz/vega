@@ -10,6 +10,8 @@ import test, { after, before } from 'node:test';
 
 import { execGit } from '../core/git.js';
 
+import { recordAlarms } from '../core/lock-queue.test.fixture.js';
+
 import { readOutcomeTrail } from '../core/outcome-trail.js';
 
 import { dispatchAgentJobs } from './agent-dispatch.js';
@@ -24,6 +26,7 @@ after(() => leaveAutonomousLoopGitEnv());
 
 test('runs disjoint mission jobs in one wave and holds overlapping jobs for the next', { timeout: 20000 }, async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
+  const { alarms } = recordAlarms(t);
   const ids = ['job-1', 'job-2', 'job-3'];
   const events: string[] = [];
   const jobByWorktree = new Map<string, string>();
@@ -60,10 +63,12 @@ test('runs disjoint mission jobs in one wave and holds overlapping jobs for the 
   assert.deepEqual(events.slice(0, 2).sort(), ['start job-1', 'start job-2']);
   assert.deepEqual(events.slice(2), ['reviewed job-1', 'reviewed job-2', 'start job-3', 'reviewed job-3']);
   assert.deepEqual(report.jobs.map(({ jobId }) => jobId), ids);
+  assert.equal(alarms().pending, 0, 'no queue alarm may outlive the jobs');
 });
 
 test('schedules dependent jobs in order and serializes shared features and resources within the parallel bound', { timeout: 30000 }, async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
+  const { alarms } = recordAlarms(t);
   const ids = ['a', 'b', 'c', 'd', 'e', 'f'];
   const log: string[] = [];
   const active = new Set<string>();
@@ -84,10 +89,12 @@ test('schedules dependent jobs in order and serializes shared features and resou
   assert.ok(log.indexOf('reviewed a') < log.indexOf('start b'));
   assert.ok(log.indexOf('reviewed c') < log.indexOf('start d'));
   assert.ok(log.indexOf('reviewed e') < log.indexOf('start f'));
+  assert.equal(alarms().pending, 0, 'no queue alarm may outlive the jobs');
 });
 
 test('never dispatches jobs that transitively depend on a failed job and keeps input order', { timeout: 30000 }, async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
+  const { alarms } = recordAlarms(t);
   const ids = ['a', 'b', 'c', 'd'];
   const log: string[] = [];
   const report = await runMission({
@@ -106,10 +113,12 @@ test('never dispatches jobs that transitively depend on a failed job and keeps i
   assert.equal(report.jobs[0]?.attempts.length, 1);
   assert.deepEqual(report.jobs[1]?.attempts, []);
   assert.deepEqual(report.jobs[2]?.attempts, []);
+  assert.equal(alarms().pending, 0, 'no queue alarm may outlive the jobs');
 });
 
 test('runs headless jobs up to the parallel limit and reports them in input order', { timeout: 10000 }, async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
+  const { alarms } = recordAlarms(t);
   let release: (() => void) | undefined;
   const thirdStarted = new Promise<void>((resolve) => { release = resolve; });
   const { events, executor } = recordingMissionExecutor(async (jobId) => {
@@ -123,6 +132,7 @@ test('runs headless jobs up to the parallel limit and reports them in input orde
   assert.deepEqual(report.jobs.map(({ jobId }) => jobId), ['first', 'second', 'third']);
   assert.ok(events.indexOf('review second') < events.indexOf('build third'));
   assert.ok(events.indexOf('build third') < events.indexOf('review first'));
+  assert.equal(alarms().pending, 0, 'no queue alarm may outlive the jobs');
 });
 
 test('gates and commits same-size changes even when Git stat metadata matches the index', async (t) => {
@@ -159,6 +169,7 @@ test('gates and commits same-size changes even when Git stat metadata matches th
 
 test('allows independent native sessions to finalize jobs concurrently', { timeout: 10000 }, async (t) => {
   const { repoRoot, cacheRoot } = await fixture(t);
+  const { alarms } = recordAlarms(t);
   const jobs = Array.from({ length: 8 }, (_, index) => ({ id: `native-${index}`, role: 'implement' }));
   const requestedJobIds = jobs.map(({ id }) => id);
   const run = await prepareMission({ repoRoot, cacheRoot, routing, jobs, executionMode: 'orchestrator-native' });
@@ -187,6 +198,7 @@ test('allows independent native sessions to finalize jobs concurrently', { timeo
     .sort((left, right) => left.jobId.localeCompare(right.jobId)),
   [...requestedJobIds].map((jobId) => ({ runId: run.runId, jobId, status: 'failed' }))
     .sort((left, right) => left.jobId.localeCompare(right.jobId)));
+  assert.equal(alarms().pending, 0, 'no queue alarm may outlive the jobs');
 });
 
 test('default agent dispatcher strips receipt signing keys from child environments', async (t) => {
