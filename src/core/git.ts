@@ -9377,8 +9377,10 @@ function tryExtendedAddSync(
     const st = lstatSync(full, { throwIfNoEntry: false });
     if (st === undefined) {
       if (relPath !== '.') {
+        const matches = (k: string): boolean => k === relPath || k.startsWith(`${relPath}/`);
+        if (!existing.some((e) => matches(e.path))) { aborted = true; return; }
         for (const k of [...byPath.keys()]) {
-          if (k === relPath || k.startsWith(`${relPath}/`)) byPath.delete(k);
+          if (matches(k)) byPath.delete(k);
         }
       }
       return;
