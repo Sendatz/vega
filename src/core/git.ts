@@ -9551,6 +9551,7 @@ function tryExtendedAddSync(
       return undefined;
     }
     if (needsNativePathLookup(worktreeRoot, cleaned)) return undefined;
+    if (cleaned !== rawSpec && !(lstatSync(join(worktreeRoot, cleaned), { throwIfNoEntry: false })?.isDirectory() ?? trackedParents.has(cleaned))) return undefined;
     if (hasAttributesAbove(worktreeRoot, cleaned) || needsWindowsAttributes(dirs, worktreeRoot, [], existing.map((e) => e.path))) return undefined;
     stageTarget(cleaned);
     if (aborted) return undefined;
