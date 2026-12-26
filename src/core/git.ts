@@ -8687,36 +8687,7 @@ function tryWriteExtendedSnapshotTreeAndIndexSync(
   }
 }
 
-function parseSimpleIgnoreText(text: string): ((relPath: string, isDir: boolean) => boolean) | undefined {
-  const dirPrefixes: string[] = [];
-  const exactPaths = new Set<string>();
-  const baseNames = new Set<string>();
-  for (const rawLine of text.split(/\r?\n/)) {
-    const line = rawLine.trim();
-    if (line === '' || line.startsWith('#')) continue;
-    if (/[!*?[\]\\]/.test(line)) return undefined;
-    const cleaned = line.startsWith('/') ? line.slice(1) : line;
-    if (cleaned === '') continue;
-    if (cleaned.endsWith('/')) {
-      const p = cleaned.slice(0, -1);
-      if (p === '' || p.includes('/')) return undefined;
-      dirPrefixes.push(p);
-    } else if (cleaned.includes('/')) {
-      exactPaths.add(cleaned);
-    } else {
-      baseNames.add(cleaned);
-    }
-  }
-  return (relPath: string, isDir: boolean): boolean => {
-    if (exactPaths.has(relPath)) return true;
-    const parts = relPath.split('/');
-    const base = parts[parts.length - 1] ?? '';
-    if (baseNames.has(base)) return true;
-    const top = parts[0] ?? '';
-    if (dirPrefixes.includes(top) && (isDir || parts.length > 1)) return true;
-    return false;
-  };
-}
+const unsupportedIgnoreRule = /[!*?[\]\\]|^\/\/$|.\/.*\/$/;
 
 type RootIgnoreMatcher = (relPath: string, isDir: boolean, exactCase?: boolean) => boolean;
 
@@ -8726,10 +8697,9 @@ function isExplicitlyCaseSensitive(localCfg: string): boolean {
     && /^\s*\[core\][^[]*^\s*ignorecase\s*=\s*false\s*$/im.test(localCfg);
 }
 
-function parseAncestorIgnoreText(text: string, caseSensitive: boolean): RootIgnoreMatcher | undefined {
-  if (parseSimpleIgnoreText(text) === undefined) return undefined;
+function parseLiteralIgnoreText(text: string, caseSensitive: boolean): RootIgnoreMatcher | undefined {
   const lines = text.split(/\r?\n/).filter((line) => !line.startsWith('#')).map((line) => line.replace(/ +$/, ''));
-  if (lines.some((line) => line !== line.trim())) return undefined;
+  if (lines.some((line) => line !== line.trim() || unsupportedIgnoreRule.test(line))) return undefined;
   const exactRules = new Set(lines);
   const foldedRules = new Set(lines.map((line) => line.toLowerCase()));
   return (relPath: string, isDir: boolean, exactCase = caseSensitive): boolean => {
@@ -8743,17 +8713,12 @@ function parseAncestorIgnoreText(text: string, caseSensitive: boolean): RootIgno
   };
 }
 
-function parseSimpleRootGitignoreRules(
-  worktreeRoot: string,
-  parseText: (text: string) => RootIgnoreMatcher | undefined = parseSimpleIgnoreText,
-): RootIgnoreMatcher | undefined {
+function readRootIgnoreText(worktreeRoot: string): string | undefined {
   const ignorePath = join(worktreeRoot, '.gitignore');
   const st = lstatSync(ignorePath, { throwIfNoEntry: false });
-  if (st === undefined) return () => false;
+  if (st === undefined) return '';
   if (!st.isFile()) return undefined;
-  let text: string;
-  try { text = readFileSync(ignorePath, 'utf8'); } catch { return undefined; }
-  return parseText(text);
+  try { return readFileSync(ignorePath, 'utf8'); } catch { return undefined; }
 }
 
 function tryComputeSimpleFilteredDirtyScopeSync(
@@ -8806,15 +8771,14 @@ function tryComputeSimpleFilteredDirtyScopeSync(
     tsTextEolCrlf = true;
   }
   const hasRootIgnore = statSync(join(canonicalRoot, '.gitignore'), { throwIfNoEntry: false }) !== undefined;
-  const rootMatcher = parseSimpleRootGitignoreRules(canonicalRoot);
-  if (rootMatcher === undefined) return undefined;
+  const rootIgnoreText = readRootIgnoreText(canonicalRoot);
+  if (rootIgnoreText === undefined) return undefined;
   let excludeText = '';
   try { excludeText = readFileSync(join(dirs.commonDir, 'info', 'exclude'), 'utf8'); } catch {}
   const hasExcludeRules = !excludeText.split(/\r?\n/).every((line) => line.trim() === '' || line.startsWith('#'));
-  const excludeMatcher = hasExcludeRules ? parseSimpleIgnoreText(excludeText) : () => false;
-  if (excludeMatcher === undefined) return undefined;
+  const ignoreMatcher = parseLiteralIgnoreText(`${rootIgnoreText}\n${excludeText}`, isExplicitlyCaseSensitive(localCfg));
+  if (ignoreMatcher === undefined) return undefined;
   if (!autocrlf && !tsBinary && !tsTextEolCrlf && !hasRootIgnore && !hasExcludeRules) return undefined;
-  const isIgnored = (relPath: string, isDir: boolean): boolean => rootMatcher(relPath, isDir) || excludeMatcher(relPath, isDir);
   const repoFmt = detectRepoObjectFormatSync(dirs.commonDir);
   if (repoFmt !== 'sha1') return undefined;
   const indexPath = env.GIT_INDEX_FILE !== undefined ? resolve(worktreeRoot, env.GIT_INDEX_FILE) : join(dirs.gitDir, 'index');
@@ -8834,6 +8798,11 @@ function tryComputeSimpleFilteredDirtyScopeSync(
   const diskFiles = new Map<string, { readonly mode: number; readonly bytes: Buffer }>();
   let filesSeen = 0;
   let aborted = false;
+  const isIgnored = (rel: string, isDir: boolean): boolean => {
+    if (!ignoreMatcher(rel, isDir)) return false;
+    if (!ignoreMatcher(rel, isDir, true)) aborted = true;
+    return true;
+  };
   const walk = (dirPath: string, prefix: string, atRoot: boolean): void => {
     if (aborted) return;
     let entries;
@@ -8868,6 +8837,7 @@ function tryComputeSimpleFilteredDirtyScopeSync(
           aborted = true;
           return;
         }
+        if (!cachedPaths.has(rel) && isIgnored(rel, false)) continue;
         diskFiles.set(rel, { mode: isDiskExecutable(st.mode, cachedModes.get(rel)) ? 0o100755 : 0o100644, bytes });
       } else {
         aborted = true;
@@ -8890,10 +8860,6 @@ function tryComputeSimpleFilteredDirtyScopeSync(
     const isBinary = tsBinary && relPath.endsWith('.ts');
     const cleanCrlf = !isBinary && (autocrlf || (tsTextEolCrlf && relPath.endsWith('.ts')));
     if (!cachedPaths.has(relPath) || baseEntry === undefined) {
-      if (!cachedPaths.has(relPath) && isIgnored(relPath, false)) {
-        if (baseEntry !== undefined) changedFiles.push(relPath);
-        continue;
-      }
       changedFiles.push(relPath);
       const bytes = diskEntry.bytes;
       if (bytes.length === 0 || bytes.includes(0)) continue;
@@ -8966,11 +8932,10 @@ function tryListCachedAndOthersFallbackSync(worktreeRoot: string, untrackedOnly 
     : lstatSync(join(canonicalRoot, '.git'), { throwIfNoEntry: false })?.isFile() === true;
   if (!isRoot) return undefined;
 
-  let asciiRules = true;
-  const ignoreMatcher = parseSimpleRootGitignoreRules(canonicalRoot, (text) => {
-    asciiRules = !nonAscii.test(text);
-    return parseSimpleIgnoreText(text);
-  });
+  const localCfg = getSyncTurnCommonDirState(dirs.commonDir).rawConfig;
+  const ignoreText = readRootIgnoreText(canonicalRoot);
+  if (ignoreText === undefined) return undefined;
+  const ignoreMatcher = parseLiteralIgnoreText(ignoreText, isExplicitlyCaseSensitive(localCfg));
   if (ignoreMatcher === undefined) return undefined;
 
   const indexPath = join(dirs.gitDir, 'index');
@@ -8990,6 +8955,11 @@ function tryListCachedAndOthersFallbackSync(worktreeRoot: string, untrackedOnly 
   const out = untrackedOnly ? new Set<string>() : new Set<string>(cachedPaths);
   let visited = 0;
   let aborted = false;
+  const isIgnored = (rel: string, isDir: boolean): boolean => {
+    if (!ignoreMatcher(rel, isDir)) return false;
+    if (!ignoreMatcher(rel, isDir, true)) aborted = true;
+    return true;
+  };
   const walk = (dirPath: string, prefix: string, atRoot: boolean): void => {
     if (aborted) return;
     let names: string[];
@@ -9000,8 +8970,8 @@ function tryListCachedAndOthersFallbackSync(worktreeRoot: string, untrackedOnly 
       if (!atRoot && (name === '.gitignore' || name === '.gitattributes')) { aborted = true; return; }
       let gitName = name;
       if (name !== name.normalize('NFC')) {
-        nameMode ??= asciiRules && ![...cachedPaths].some((path) => nonAscii.test(path))
-          ? readDecomposedNameMode(getSyncTurnCommonDirState(dirs.commonDir).rawConfig)
+        nameMode ??= !nonAscii.test(ignoreText) && ![...cachedPaths].some((path) => nonAscii.test(path))
+          ? readDecomposedNameMode(localCfg)
           : 'ambiguous';
         const spelled = spellDecomposedName(name, nameMode);
         if (spelled === undefined || (spelled !== name && names.includes(spelled))) { aborted = true; return; }
@@ -9014,19 +8984,19 @@ function tryListCachedAndOthersFallbackSync(worktreeRoot: string, untrackedOnly 
       visited += 1;
       if (visited > 256) { aborted = true; return; }
       if (st.isSymbolicLink()) {
-        if (!cachedPaths.has(rel) && !ignoreMatcher(rel, false)) out.add(rel);
+        if (!cachedPaths.has(rel) && !isIgnored(rel, false)) out.add(rel);
       } else if (st.isDirectory()) {
         if (gitlinkPaths.has(rel)) continue;
         if (lstatSync(join(full, '.git'), { throwIfNoEntry: false }) !== undefined) {
-          if (!cachedPaths.has(rel) && !ignoreMatcher(rel, true)) out.add(`${rel}/`);
+          if (!cachedPaths.has(rel) && !isIgnored(rel, true)) out.add(`${rel}/`);
           continue;
         }
         const hasTrackedInside = [...cachedPaths].some((p) => p.startsWith(`${rel}/`));
-        if (!hasTrackedInside && ignoreMatcher(rel, true)) continue;
+        if (!hasTrackedInside && isIgnored(rel, true)) continue;
         walk(full, rel, false);
         if (aborted) return;
       } else if (st.isFile()) {
-        if (!cachedPaths.has(rel) && !ignoreMatcher(rel, false)) out.add(rel);
+        if (!cachedPaths.has(rel) && !isIgnored(rel, false)) out.add(rel);
       } else {
         aborted = true;
         return;
@@ -9402,9 +9372,9 @@ function tryExtendedAddSync(
   if (stageAll && specs.length === 0) specs.push('.');
   if (specs.length === 0) return undefined;
 
-  const ignoreMatcher: RootIgnoreMatcher | undefined = force
-    ? () => false
-    : parseSimpleRootGitignoreRules(worktreeRoot, (text) => parseAncestorIgnoreText(text, isExplicitlyCaseSensitive(localCfg)));
+  const ignoreText = force ? '' : readRootIgnoreText(worktreeRoot);
+  if (ignoreText === undefined) return undefined;
+  const ignoreMatcher = parseLiteralIgnoreText(ignoreText, isExplicitlyCaseSensitive(localCfg));
   if (ignoreMatcher === undefined) return undefined;
   const trackedDirs = new Set(force ? [] : existing.map((e) => dirname(e.path)));
   const ignoredTrackedDirs = new Set([...trackedDirs].filter((dir) => dir !== '.' && ignoreMatcher(dir, true)));
