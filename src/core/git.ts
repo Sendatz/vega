@@ -6389,6 +6389,7 @@ function applyCleanTreeTransitionSync(
   }
   nextFiles.sort((a, b) => Buffer.compare(a.pathBuf, b.pathBuf));
   try {
+    if (!canReplacePaths(canonicalCwd, cleanInfo.diskFiles.keys(), nextPathSet)) return false;
     for (const oldPath of cleanInfo.diskFiles.keys()) {
       if (!nextPathSet.has(oldPath)) {
         unlinkSync(join(canonicalCwd, oldPath));
@@ -8559,12 +8560,44 @@ function tryCommitAllTrackedGeneralSync(
   return tryCommitGeneralStagedIndexSync(dirs, repoFmt, { ...options, amend: false });
 }
 
+function canReplacePaths(
+  worktreeRoot: string,
+  oldPaths: Iterable<string>,
+  nextPaths: { has(path: string): boolean; keys(): Iterable<string> },
+): boolean {
+  const dropped = new Set([...oldPaths].filter((path) => !nextPaths.has(path)));
+  const directories = new Set<string>();
+  const inspect = (path: string): Stats | undefined => lstatSync(join(worktreeRoot, path), { throwIfNoEntry: false });
+  const willBeEmptied = (dir: string): boolean => {
+    const entries = readdirSync(join(worktreeRoot, dir), { withFileTypes: true });
+    return entries.length > 0 && entries.every((entry) => {
+      const path = `${dir}/${entry.name}`;
+      return entry.isDirectory() ? willBeEmptied(path) : dropped.has(path);
+    });
+  };
+  const isSafe = (path: string): boolean => {
+    for (const parent of parentsOf(path)) {
+      if (directories.has(parent)) continue;
+      const st = inspect(parent);
+      if (st === undefined) return true;
+      if (!st.isDirectory()) return st.isFile() && dropped.has(parent) && !dropped.has(path);
+      directories.add(parent);
+    }
+    if (dropped.has(path)) return true;
+    const st = inspect(path);
+    return st === undefined || st.isFile() || (st.isDirectory() && willBeEmptied(path));
+  };
+  return [...dropped, ...nextPaths.keys()].every((path) => isSafe(path));
+}
+
 function canUpdateLooseFiles(
   worktreeRoot: string,
   objectsDirs: readonly string[],
+  oldPaths: Iterable<string>,
   files: ReadonlyMap<string, DiskFileEntry>,
   pending: ReadonlyMap<string, Buffer> = new Map(),
 ): boolean {
+  if (!canReplacePaths(worktreeRoot, oldPaths, files)) return false;
   for (const [relPath, entry] of files) {
     const st = process.platform === 'win32' ? undefined : lstatSync(join(worktreeRoot, relPath), { throwIfNoEntry: false });
     if (st?.isFile() && ((st.mode & 0o100) !== 0) !== (entry.mode === 0o100755)) return false;
@@ -8745,7 +8778,7 @@ function trySwitchCleanLooseTreeGeneralSync(
     return undefined;
   }
   try {
-    if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, targetFlat)) return undefined;
+    if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, currentFlat.keys(), targetFlat)) return undefined;
     removeDroppedFilesSync(canonicalCwd, currentFlat, targetFlat);
     if (!writeLooseTreeFilesAndIndexSync(canonicalCwd, objectsDirs, targetFlat, indexPath, repoFmt)) return undefined;
     writeFileSync(join(dirs.gitDir, 'HEAD'), nextHeadContent);
@@ -10269,7 +10302,7 @@ function tryExecExtendedWave8GitSubcommandSync(
         if (headFlat === undefined || otherFlat === undefined) return undefined;
         if (userAttributesMayApply(canonicalCwd, dirs.commonDir) || [...otherFlat.values()].some((e) => e.mode !== 0o100644 && e.mode !== 0o100755)) return undefined;
         try {
-          if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, otherFlat)) return undefined;
+          if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, headFlat.keys(), otherFlat)) return undefined;
           removeDroppedFilesSync(canonicalCwd, headFlat, otherFlat);
           if (!writeLooseTreeFilesAndIndexSync(canonicalCwd, objectsDirs, otherFlat, join(dirs.gitDir, 'index'), repoFmt)) return undefined;
           mkdirSync(dirname(refFile), { recursive: true });
@@ -10307,7 +10340,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     const commitPayload = Buffer.concat([Buffer.from(`commit ${commitBody.length}\0`, 'latin1'), commitBody]);
     const commitSha = createHash(repoFmt).update(commitPayload).digest('hex');
     try {
-      if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, outcome.flat, pending)) return undefined;
+      if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, headFlat.keys(), outcome.flat, pending)) return undefined;
       for (const payload of pending.values()) writeLooseSha1ObjectSync(dirs.commonDir, payload, repoFmt);
       writeLooseSha1ObjectSync(dirs.commonDir, commitPayload, repoFmt);
       removeDroppedFilesSync(canonicalCwd, headFlat, outcome.flat);
@@ -10379,7 +10412,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     const commitPayload = Buffer.concat([Buffer.from(`commit ${commitBody.length}\0`, 'latin1'), commitBody]);
     const commitSha = createHash('sha1').update(commitPayload).digest('hex');
     try {
-      if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, outcome.flat, pending)) return undefined;
+      if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, headFlat.keys(), outcome.flat, pending)) return undefined;
       for (const payload of pending.values()) writeLooseSha1ObjectSync(dirs.commonDir, payload, 'sha1');
       writeLooseSha1ObjectSync(dirs.commonDir, commitPayload, 'sha1');
       removeDroppedFilesSync(canonicalCwd, headFlat, outcome.flat);
@@ -10729,8 +10762,8 @@ function tryExecExtendedWave8GitSubcommandSync(
       : join(dirs.gitDir, 'HEAD');
     if (statSync(`${targetRefPath}.lock`, { throwIfNoEntry: false }) !== undefined) return undefined;
     try {
-      if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, targetFlat)) return undefined;
       const candidatesToDelete = new Set<string>([...currentFlat.keys(), ...existingIdx.map((e) => e.path)]);
+      if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, candidatesToDelete, targetFlat)) return undefined;
       for (const oldPath of candidatesToDelete) {
         if (!targetFlat.has(oldPath)) {
           const full = join(canonicalCwd, oldPath);
@@ -10848,7 +10881,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     }
 
     try {
-      if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, finalFlat, pending)) return undefined;
+      if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, headFlat.keys(), finalFlat, pending)) return undefined;
       for (const payload of pending.values()) writeLooseSha1ObjectSync(dirs.commonDir, payload, 'sha1');
       removeDroppedFilesSync(canonicalCwd, headFlat, finalFlat);
       if (!writeLooseTreeFilesAndIndexSync(canonicalCwd, objectsDirs, finalFlat, join(dirs.gitDir, 'index'), 'sha1')) return undefined;
