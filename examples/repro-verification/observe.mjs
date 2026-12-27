@@ -24,6 +24,8 @@ const fixedPaths = new Set([...Object.values(paths), 'package.json']);
 const gitSafety = ['core.hooksPath=/dev/null', 'commit.gpgSign=false', 'gc.auto=0', 'maintenance.auto=false']
   .flatMap((setting) => ['-c', setting]);
 
+const interruptStatus = { SIGINT: 130, SIGTERM: 143 };
+
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 
 function isInside(parent, child) {
@@ -271,6 +273,11 @@ function matchesReview(rows) {
       && controls.length === 3 && controls.every(({ held }) => held));
 }
 
+async function deliverPendingSignals() {
+  // Resuming inside a poll callback runs the first immediate before the next poll, so one turn can miss a signal.
+  for (let turn = 0; turn < 2; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+}
+
 async function main() {
   const cacheRoot = await prospectivePath(resolveCacheRoot());
   if (isInside(checkout, cacheRoot)) {
@@ -278,8 +285,16 @@ async function main() {
     return 2;
   }
   await ensureDir(cacheRoot);
+  let interrupted;
+  const recordInterrupt = (signal) => { interrupted ??= signal; };
+  for (const signal of Object.keys(interruptStatus)) process.on(signal, recordInterrupt);
   const rows = [];
-  for (const entry of cases) rows.push(await exercise(entry, cacheRoot));
+  for (const entry of cases) {
+    rows.push(await exercise(entry, cacheRoot));
+    await deliverPendingSignals();
+    if (interrupted !== undefined) return interruptStatus[interrupted];
+  }
+  for (const signal of Object.keys(interruptStatus)) process.off(signal, recordInterrupt);
   const matched = matchesReview(rows);
   process.stdout.write(`${JSON.stringify({ matched, node: process.version, rows }, null, 2)}\n`);
   return matched ? 0 : 1;
