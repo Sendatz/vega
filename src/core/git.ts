@@ -8595,10 +8595,11 @@ function trySwitchCleanLooseTreeGeneralSync(
       if (st.isDirectory()) {
         if (!verifyClean(full, rel, false)) return false;
       } else if (st.isFile()) {
-        diskCount += 1;
         const exp = currentFlat.get(rel);
-        const hashed = hashDiskItemSync(full, repoFmt, exp?.mode);
-        if (exp === undefined || hashed === undefined || hashed.mode !== exp.mode || !hashed.oid.equals(exp.oid)) return false;
+        if (exp === undefined) return false;
+        diskCount += 1;
+        const hashed = hashDiskItemSync(full, repoFmt, exp.mode);
+        if (hashed === undefined || hashed.mode !== exp.mode || !hashed.oid.equals(exp.oid)) return false;
       } else {
         return false;
       }
