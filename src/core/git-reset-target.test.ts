@@ -107,14 +107,23 @@ test('a hard reset with a separator goes to native Git unchanged', (t) => {
   }
 });
 
-test('a hard reset goes to native Git when its target names a broken link or an unreadable path', { skip: process.platform === 'win32' }, (t) => {
+test('a hard reset goes to native Git when its target names a broken link or an unreadable path', (t) => {
   const { repo, git, editLocally, state } = makeFixture(t);
   editLocally();
-  symlinkSync('missing', join(repo, 'topic'));
-  symlinkSync('nested', join(repo, 'nested'));
-  const before = state();
-  for (const target of ['topic', 'nested/branch']) {
-    assert.equal(git(...reset, target), undefined, target);
-    assert.deepEqual(state(), before, target);
+  const targets = ['topic', 'nested/branch'];
+  const assertDeferred = (): void => {
+    const before = state();
+    for (const target of targets) {
+      assert.equal(git(...reset, target), undefined, target);
+      assert.deepEqual(state(), before, target);
+    }
+  };
+  for (const target of targets) mkdirSync(join(repo, target), { recursive: true });
+  assertDeferred();
+  for (const name of ['topic', 'nested']) rmSync(join(repo, name), { recursive: true });
+  if (process.platform !== 'win32') {
+    symlinkSync('missing', join(repo, 'topic'));
+    symlinkSync('nested', join(repo, 'nested'));
+    assertDeferred();
   }
 });

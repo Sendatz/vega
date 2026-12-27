@@ -10661,10 +10661,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     if (dirs === undefined || hasPackedRefsTurnSync(dirs.commonDir)) return undefined;
     if (statSync(join(dirs.gitDir, 'index.lock'), { throwIfNoEntry: false }) !== undefined) return undefined;
     let canonicalCwd: string;
-    try {
-      canonicalCwd = realpathSync(cwd);
-      if (targetArg !== undefined && lstatSync(join(canonicalCwd, targetArg), { throwIfNoEntry: false }) !== undefined) return undefined;
-    } catch { return undefined; }
+    try { canonicalCwd = realpathSync(cwd); } catch { return undefined; }
     const isRoot = dirs.gitDir === dirs.commonDir
       ? basename(dirs.commonDir) === '.git' && dirname(dirs.commonDir) === canonicalCwd
       : lstatSync(join(canonicalCwd, '.git'), { throwIfNoEntry: false })?.isFile() === true;
@@ -10698,6 +10695,11 @@ function tryExecExtendedWave8GitSubcommandSync(
     }
     const currentHeadSha = tryResolveLooseCommitSync(canonicalCwd, 'HEAD');
     if (resolvedTarget === undefined || currentHeadSha === undefined) return undefined;
+    if (targetArg !== undefined) {
+      try {
+        if (lstatSync(join(canonicalCwd, targetArg), { throwIfNoEntry: false }) !== undefined) return undefined;
+      } catch { return undefined; }
+    }
     const currentTree = readLooseCommitTreeInDirs(objectsDirs, currentHeadSha);
     const targetTree = readLooseCommitTreeInDirs(objectsDirs, resolvedTarget);
     if (currentTree === undefined || targetTree === undefined) return undefined;
