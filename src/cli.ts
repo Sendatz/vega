@@ -14,6 +14,11 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
       write(io.stdout ?? process.stdout, version);
       return 0;
     }
+    if (command === '--help' || command === '-h') {
+      const { renderHelp } = await import('./cli-help.js');
+      write(io.stdout ?? process.stdout, renderHelp(args));
+      return 0;
+    }
   } catch (error) {
     write(io.stderr ?? process.stderr, `svega: ${error instanceof Error ? error.message : String(error)}`);
     return 1;

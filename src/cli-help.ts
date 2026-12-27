@@ -346,4 +346,42 @@ const commands = {
   },
 } satisfies Record<string, CommandDefinition>;
 
-export { commandGroupOrder, commands, globalOptions, option, type CommandDefinition };
+function helpJson() {
+  const entries = Object.entries<CommandDefinition>(commands);
+  return {
+    primary: entries.filter(([, def]) => def.primary === true).map(([name]) => name),
+    commands: entries.map(([name, { group, summary, usage }]) => ({ name, group, summary, usage })),
+  };
+}
+
+function formatHelpText(all: boolean): string {
+  const entries = Object.entries<CommandDefinition>(commands)
+    .filter(([, def]) => all || def.primary === true);
+  const width = Math.max(10, ...entries.map(([name]) => name.length + 2));
+  const lines = [
+    'Vega checks code changes and tracks tasks through review and merge.',
+    '',
+    'Usage: svega <command> [options]',
+  ];
+  for (const { id, heading } of commandGroupOrder) {
+    const groupEntries = entries.filter(([, def]) => def.group === id);
+    if (groupEntries.length === 0) continue;
+    lines.push('', heading);
+    for (const [name, { summary }] of groupEntries) {
+      lines.push(`  ${name.padEnd(width)}${summary}`);
+    }
+  }
+  if (!all) {
+    lines.push('', 'In a coding tool, type /svega and say what you want built or fixed.');
+  } else {
+    lines.push('');
+  }
+  lines.push('Run "svega help --all" for every command, "svega <command> --help" for options.');
+  return lines.join('\n');
+}
+
+function renderHelp(args: readonly string[]): string {
+  return args.includes('--json') ? JSON.stringify(helpJson(), null, 2) : formatHelpText(args.includes('--all'));
+}
+
+export { commands, formatHelpText, globalOptions, helpJson, option, renderHelp };
