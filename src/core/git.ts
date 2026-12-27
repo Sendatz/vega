@@ -6392,13 +6392,7 @@ function applyCleanTreeTransitionSync(
     for (const oldPath of cleanInfo.diskFiles.keys()) {
       if (!nextPathSet.has(oldPath)) {
         unlinkSync(join(canonicalCwd, oldPath));
-        let parentRel = dirname(oldPath);
-        while (parentRel !== '.' && parentRel !== '') {
-          const absParent = join(canonicalCwd, parentRel);
-          if (readdirSync(absParent).length > 0) break;
-          rmdirSync(absParent);
-          parentRel = dirname(parentRel);
-        }
+        removeEmptyParentsSync(canonicalCwd, oldPath);
       }
     }
     for (const d of dirsToCreate) {
@@ -8581,6 +8575,35 @@ function canUpdateLooseFiles(
   return true;
 }
 
+function removeEmptyParentsSync(worktreeRoot: string, relPath: string): void {
+  let parentRel = dirname(relPath);
+  while (parentRel !== '.' && parentRel !== '') {
+    const absParent = join(worktreeRoot, parentRel);
+    if (lstatSync(absParent).isSymbolicLink()) return;
+    try {
+      rmdirSync(absParent);
+    } catch (error) {
+      if (/^(?:EACCES|EBUSY|EEXIST|ENOTEMPTY|EPERM)$/.test((error as NodeJS.ErrnoException | undefined)?.code ?? '')) return;
+      throw error;
+    }
+    parentRel = dirname(parentRel);
+  }
+}
+
+function removeDroppedFilesSync(
+  worktreeRoot: string,
+  currentFiles: ReadonlyMap<string, DiskFileEntry>,
+  nextFiles: ReadonlyMap<string, DiskFileEntry>,
+): void {
+  for (const oldPath of currentFiles.keys()) {
+    if (nextFiles.has(oldPath)) continue;
+    const fullOld = join(worktreeRoot, oldPath);
+    if (lstatSync(fullOld, { throwIfNoEntry: false }) === undefined) continue;
+    unlinkSync(fullOld);
+    removeEmptyParentsSync(worktreeRoot, oldPath);
+  }
+}
+
 function writeLooseTreeFilesAndIndexSync(
   worktreeRoot: string,
   objectsDirs: readonly string[],
@@ -8723,18 +8746,7 @@ function trySwitchCleanLooseTreeGeneralSync(
   }
   try {
     if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, targetFlat)) return undefined;
-    for (const oldPath of currentFlat.keys()) {
-      if (!targetFlat.has(oldPath)) {
-        unlinkSync(join(canonicalCwd, oldPath));
-        let parentRel = dirname(oldPath);
-        while (parentRel !== '.' && parentRel !== '') {
-          const absParent = join(canonicalCwd, parentRel);
-          if (readdirSync(absParent).length > 0) break;
-          rmdirSync(absParent);
-          parentRel = dirname(parentRel);
-        }
-      }
-    }
+    removeDroppedFilesSync(canonicalCwd, currentFlat, targetFlat);
     if (!writeLooseTreeFilesAndIndexSync(canonicalCwd, objectsDirs, targetFlat, indexPath, repoFmt)) return undefined;
     writeFileSync(join(dirs.gitDir, 'HEAD'), nextHeadContent);
     return '';
@@ -10258,12 +10270,7 @@ function tryExecExtendedWave8GitSubcommandSync(
         if (userAttributesMayApply(canonicalCwd, dirs.commonDir) || [...otherFlat.values()].some((e) => e.mode !== 0o100644 && e.mode !== 0o100755)) return undefined;
         try {
           if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, otherFlat)) return undefined;
-          for (const oldPath of headFlat.keys()) {
-            if (!otherFlat.has(oldPath)) {
-              const fullOld = join(canonicalCwd, oldPath);
-              if (lstatSync(fullOld, { throwIfNoEntry: false }) !== undefined) unlinkSync(fullOld);
-            }
-          }
+          removeDroppedFilesSync(canonicalCwd, headFlat, otherFlat);
           if (!writeLooseTreeFilesAndIndexSync(canonicalCwd, objectsDirs, otherFlat, join(dirs.gitDir, 'index'), repoFmt)) return undefined;
           mkdirSync(dirname(refFile), { recursive: true });
           writeFileSync(refFile, `${otherSha}\n`);
@@ -10303,12 +10310,7 @@ function tryExecExtendedWave8GitSubcommandSync(
       if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, outcome.flat, pending)) return undefined;
       for (const payload of pending.values()) writeLooseSha1ObjectSync(dirs.commonDir, payload, repoFmt);
       writeLooseSha1ObjectSync(dirs.commonDir, commitPayload, repoFmt);
-      for (const oldPath of headFlat.keys()) {
-        if (!outcome.flat.has(oldPath)) {
-          const fullOld = join(canonicalCwd, oldPath);
-          if (lstatSync(fullOld, { throwIfNoEntry: false }) !== undefined) unlinkSync(fullOld);
-        }
-      }
+      removeDroppedFilesSync(canonicalCwd, headFlat, outcome.flat);
       if (!writeLooseTreeFilesAndIndexSync(canonicalCwd, objectsDirs, outcome.flat, join(dirs.gitDir, 'index'), repoFmt)) return undefined;
       mkdirSync(dirname(refFile), { recursive: true });
       writeFileSync(refFile, `${commitSha}\n`);
@@ -10380,12 +10382,7 @@ function tryExecExtendedWave8GitSubcommandSync(
       if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, outcome.flat, pending)) return undefined;
       for (const payload of pending.values()) writeLooseSha1ObjectSync(dirs.commonDir, payload, 'sha1');
       writeLooseSha1ObjectSync(dirs.commonDir, commitPayload, 'sha1');
-      for (const oldPath of headFlat.keys()) {
-        if (!outcome.flat.has(oldPath)) {
-          const fullOld = join(canonicalCwd, oldPath);
-          if (lstatSync(fullOld, { throwIfNoEntry: false }) !== undefined) unlinkSync(fullOld);
-        }
-      }
+      removeDroppedFilesSync(canonicalCwd, headFlat, outcome.flat);
       if (!writeLooseTreeFilesAndIndexSync(canonicalCwd, objectsDirs, outcome.flat, join(dirs.gitDir, 'index'), 'sha1')) return undefined;
       mkdirSync(dirname(refFile), { recursive: true });
       writeFileSync(refFile, `${commitSha}\n`);
@@ -10475,13 +10472,7 @@ function tryExecExtendedWave8GitSubcommandSync(
       for (const idxEntry of targetEntries) {
         const full = join(canonicalCwd, idxEntry.path);
         if (lstatSync(full, { throwIfNoEntry: false }) !== undefined) unlinkSync(full);
-        let parentRel = dirname(idxEntry.path);
-        while (parentRel !== '.' && parentRel !== '') {
-          const absParent = join(canonicalCwd, parentRel);
-          if (readdirSync(absParent).length > 0) break;
-          rmdirSync(absParent);
-          parentRel = dirname(parentRel);
-        }
+        removeEmptyParentsSync(canonicalCwd, idxEntry.path);
       }
       if (!writeGeneralDircV2Index(indexPath, nextIdx, repoFmt, canonicalCwd)) return undefined;
       return quiet ? '' : targetEntries.map((e) => `rm '${e.path}'\n`).join('');
@@ -10746,13 +10737,7 @@ function tryExecExtendedWave8GitSubcommandSync(
           const st = lstatSync(full, { throwIfNoEntry: false });
           if (st !== undefined && !st.isDirectory()) {
             unlinkSync(full);
-            let parentRel = dirname(oldPath);
-            while (parentRel !== '.' && parentRel !== '') {
-              const absParent = join(canonicalCwd, parentRel);
-              if (readdirSync(absParent).length > 0) break;
-              rmdirSync(absParent);
-              parentRel = dirname(parentRel);
-            }
+            removeEmptyParentsSync(canonicalCwd, oldPath);
           }
         }
       }
@@ -10865,11 +10850,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     try {
       if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, finalFlat, pending)) return undefined;
       for (const payload of pending.values()) writeLooseSha1ObjectSync(dirs.commonDir, payload, 'sha1');
-      for (const oldPath of headFlat.keys()) {
-        if (!finalFlat.has(oldPath) && lstatSync(join(canonicalCwd, oldPath), { throwIfNoEntry: false }) !== undefined) {
-          unlinkSync(join(canonicalCwd, oldPath));
-        }
-      }
+      removeDroppedFilesSync(canonicalCwd, headFlat, finalFlat);
       if (!writeLooseTreeFilesAndIndexSync(canonicalCwd, objectsDirs, finalFlat, join(dirs.gitDir, 'index'), 'sha1')) return undefined;
       writeFileSync(refFile, `${curParentSha}\n`);
       return '';
