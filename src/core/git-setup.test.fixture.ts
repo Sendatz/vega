@@ -13,7 +13,7 @@ export function isFixtureSetupCommand(args: readonly string[]): boolean {
 
 export function execFixtureGit(cwd: string, args: readonly string[]): string {
   const output = tryExecGitSyncInProcess(cwd, args, {
-    PATH: process.env.PATH,
+    PATH: process.env.PATH ?? process.env.Path,
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_ATTR_NOSYSTEM: '1',
