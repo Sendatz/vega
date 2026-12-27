@@ -356,6 +356,28 @@ export async function checkRemoteVersion(options: CheckRemoteVersionOptions): Pr
     throw new Error(`Refusing to contact non-allowlisted endpoint: ${endpoint}`);
   }
 
+  const failureResult = (
+    error: string,
+    message: string,
+    instructions?: readonly string[],
+  ): CheckRemoteVersionOutput => ({
+    exitCode: 1,
+    result: {
+      installMethod: installInfo.installMethod,
+      channel,
+      channelSource,
+      endpoint,
+      installedVersion: options.installedVersion,
+      ...(installInfo.installedCommit === undefined ? {} : { installedCommit: installInfo.installedCommit }),
+      ...(installInfo.dirtyCheckout === undefined ? {} : { dirtyCheckout: installInfo.dirtyCheckout }),
+      comparison: 'unknown',
+      checkedAt,
+      message,
+      instructions: instructions ?? buildInstructions(installInfo.installMethod, channel, options.svegaRoot, installInfo.dirtyCheckout),
+      error,
+    },
+  });
+
   const controller = new AbortController();
   let settled = false;
   let cancelTimer: (() => void) | undefined;
@@ -400,23 +422,7 @@ export async function checkRemoteVersion(options: CheckRemoteVersionOptions): Pr
     const detail = isAbort
       ? `Remote check timed out after ${timeoutMs}ms`
       : error instanceof Error ? error.message : String(error);
-    return {
-      exitCode: 1,
-      result: {
-        installMethod: installInfo.installMethod,
-        channel,
-        channelSource,
-        endpoint,
-        installedVersion: options.installedVersion,
-        ...(installInfo.installedCommit === undefined ? {} : { installedCommit: installInfo.installedCommit }),
-        ...(installInfo.dirtyCheckout === undefined ? {} : { dirtyCheckout: installInfo.dirtyCheckout }),
-        comparison: 'unknown',
-        checkedAt,
-        message: `Could not check upstream (${channel}): ${detail}`,
-        instructions: buildInstructions(installInfo.installMethod, channel, options.svegaRoot, installInfo.dirtyCheckout),
-        error: detail,
-      },
-    };
+    return failureResult(detail, `Could not check upstream (${channel}): ${detail}`);
   } finally {
     settled = true;
     cancelTimer?.();
@@ -424,68 +430,20 @@ export async function checkRemoteVersion(options: CheckRemoteVersionOptions): Pr
 
   if (response.status === 403 || response.status === 429) {
     const detail = `Rate limit reached on ${channel} (HTTP ${response.status})`;
-    return {
-      exitCode: 1,
-      result: {
-        installMethod: installInfo.installMethod,
-        channel,
-        channelSource,
-        endpoint,
-        installedVersion: options.installedVersion,
-        ...(installInfo.installedCommit === undefined ? {} : { installedCommit: installInfo.installedCommit }),
-        ...(installInfo.dirtyCheckout === undefined ? {} : { dirtyCheckout: installInfo.dirtyCheckout }),
-        comparison: 'unknown',
-        checkedAt,
-        message: `Could not check upstream: ${detail}.`,
-        instructions: buildInstructions(installInfo.installMethod, channel, options.svegaRoot, installInfo.dirtyCheckout),
-        error: detail,
-      },
-    };
+    return failureResult(detail, `Could not check upstream: ${detail}.`);
   }
 
   if (response.status === 404 && channel === 'npm-latest') {
     const detail = 'Package @sendatz/vega is not published on the public npm registry (HTTP 404)';
-    return {
-      exitCode: 1,
-      result: {
-        installMethod: installInfo.installMethod,
-        channel,
-        channelSource,
-        endpoint,
-        installedVersion: options.installedVersion,
-        ...(installInfo.installedCommit === undefined ? {} : { installedCommit: installInfo.installedCommit }),
-        ...(installInfo.dirtyCheckout === undefined ? {} : { dirtyCheckout: installInfo.dirtyCheckout }),
-        comparison: 'unknown',
-        checkedAt,
-        message: `${detail}. Use --channel github-main to check GitHub main instead.`,
-        instructions: [
-          'svega upgrade --check-remote --channel github-main',
-          'npm install -g github:Sendatz/vega',
-        ],
-        error: detail,
-      },
-    };
+    return failureResult(detail, `${detail}. Use --channel github-main to check GitHub main instead.`, [
+      'svega upgrade --check-remote --channel github-main',
+      'npm install -g github:Sendatz/vega',
+    ]);
   }
 
   if (!response.ok) {
     const detail = `Upstream returned HTTP ${response.status}`;
-    return {
-      exitCode: 1,
-      result: {
-        installMethod: installInfo.installMethod,
-        channel,
-        channelSource,
-        endpoint,
-        installedVersion: options.installedVersion,
-        ...(installInfo.installedCommit === undefined ? {} : { installedCommit: installInfo.installedCommit }),
-        ...(installInfo.dirtyCheckout === undefined ? {} : { dirtyCheckout: installInfo.dirtyCheckout }),
-        comparison: 'unknown',
-        checkedAt,
-        message: `Could not check upstream (${channel}): ${detail}.`,
-        instructions: buildInstructions(installInfo.installMethod, channel, options.svegaRoot, installInfo.dirtyCheckout),
-        error: detail,
-      },
-    };
+    return failureResult(detail, `Could not check upstream (${channel}): ${detail}.`);
   }
 
   let parsed: unknown;
@@ -493,46 +451,14 @@ export async function checkRemoteVersion(options: CheckRemoteVersionOptions): Pr
     parsed = JSON.parse(bodyText);
   } catch {
     const detail = `Malformed JSON response from ${channel}`;
-    return {
-      exitCode: 1,
-      result: {
-        installMethod: installInfo.installMethod,
-        channel,
-        channelSource,
-        endpoint,
-        installedVersion: options.installedVersion,
-        ...(installInfo.installedCommit === undefined ? {} : { installedCommit: installInfo.installedCommit }),
-        ...(installInfo.dirtyCheckout === undefined ? {} : { dirtyCheckout: installInfo.dirtyCheckout }),
-        comparison: 'unknown',
-        checkedAt,
-        message: `Could not check upstream: ${detail}.`,
-        instructions: buildInstructions(installInfo.installMethod, channel, options.svegaRoot, installInfo.dirtyCheckout),
-        error: detail,
-      },
-    };
+    return failureResult(detail, `Could not check upstream: ${detail}.`);
   }
 
   if (channel === 'github-main') {
     const sha = isPlainObject(parsed) && typeof parsed.sha === 'string' ? parsed.sha.trim() : undefined;
     if (sha === undefined || !SHA40_PATTERN.test(sha)) {
       const detail = 'GitHub API response did not contain a valid commit SHA';
-      return {
-        exitCode: 1,
-        result: {
-          installMethod: installInfo.installMethod,
-          channel,
-          channelSource,
-          endpoint,
-          installedVersion: options.installedVersion,
-          ...(installInfo.installedCommit === undefined ? {} : { installedCommit: installInfo.installedCommit }),
-          ...(installInfo.dirtyCheckout === undefined ? {} : { dirtyCheckout: installInfo.dirtyCheckout }),
-          comparison: 'unknown',
-          checkedAt,
-          message: `Could not check upstream: ${detail}.`,
-          instructions: buildInstructions(installInfo.installMethod, channel, options.svegaRoot, installInfo.dirtyCheckout),
-          error: detail,
-        },
-      };
+      return failureResult(detail, `Could not check upstream: ${detail}.`);
     }
     const upstreamSha = sha.toLowerCase();
     const shortUpstream = upstreamSha.slice(0, 12);
@@ -575,23 +501,7 @@ export async function checkRemoteVersion(options: CheckRemoteVersionOptions): Pr
   const cmp = upstreamVersion === undefined ? undefined : compareSemver(options.installedVersion, upstreamVersion);
   if (upstreamVersion === undefined || cmp === undefined) {
     const detail = 'npm registry response did not contain a valid semver version';
-    return {
-      exitCode: 1,
-      result: {
-        installMethod: installInfo.installMethod,
-        channel,
-        channelSource,
-        endpoint,
-        installedVersion: options.installedVersion,
-        ...(installInfo.installedCommit === undefined ? {} : { installedCommit: installInfo.installedCommit }),
-        ...(installInfo.dirtyCheckout === undefined ? {} : { dirtyCheckout: installInfo.dirtyCheckout }),
-        comparison: 'unknown',
-        checkedAt,
-        message: `Could not check upstream: ${detail}.`,
-        instructions: buildInstructions(installInfo.installMethod, channel, options.svegaRoot, installInfo.dirtyCheckout),
-        error: detail,
-      },
-    };
+    return failureResult(detail, `Could not check upstream: ${detail}.`);
   }
 
   const comparison: RemoteVersionComparison = cmp === 0
