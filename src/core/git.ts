@@ -763,8 +763,33 @@ async function tryExecGitReadOnlyInProcess(initialCwd: string, callerArgs: reado
   return undefined;
 }
 
-export async function execGit(cwd: string, callerArgs: readonly string[], options?: ExecGitOptions): Promise<string> {
-  if (options?.runner === undefined) {
+const fastGitReads: ReadonlySet<string> = new Set([
+  'rev-parse', 'status', 'merge-base', 'diff', 'cat-file', 'show', 'ls-tree', 'ls-files', 'for-each-ref', 'log',
+]);
+const fastGitWrites: ReadonlySet<string> = new Set(['add', 'commit', 'read-tree', 'push']);
+const fastConfigReads: readonly (readonly string[])[] = [[], ['--get'], ['--get-all'], ['--type=bool', '--get']];
+
+export function fastGitKind(args: readonly string[]): 'read' | 'write' | undefined {
+  const [command = '', ...rest] = args.slice(gitCommandIndex(args));
+  if (fastGitReads.has(command)) return 'read';
+  if (fastGitWrites.has(command)) return 'write';
+  const [action, ...more] = rest;
+  if (command === 'worktree') return action === 'list' ? 'read' : action === 'add' || action === 'remove' ? 'write' : undefined;
+  if (command === 'branch') {
+    if (action === '-D' || action === '-d') return 'write';
+    return (action === '--show-current' || action === '--list') && !more.some((arg) => arg.startsWith('-')) ? 'read' : undefined;
+  }
+  if (rest.at(-1)?.startsWith('-') !== false) return undefined;
+  const flags = rest.slice(0, -1);
+  const reads = command === 'config'
+    ? fastConfigReads.some((read) => read.length === flags.length && read.every((flag, i) => flag === flags[i]))
+    : command === 'symbolic-ref' && flags.every((flag) => flag === '--quiet' || flag === '--short' || flag === '--no-recurse');
+  return reads ? 'read' : undefined;
+}
+
+export async function tryExecGitInProcess(cwd: string, callerArgs: readonly string[]): Promise<string | undefined> {
+  const kind = fastGitKind(callerArgs);
+  if (kind !== undefined) {
     if (isSystemGitActive() && statSync(cwd, { throwIfNoEntry: false }) === undefined) {
       const err = new Error(`spawn git ENOENT`) as NodeJS.ErrnoException;
       err.code = 'ENOENT';
@@ -785,18 +810,27 @@ export async function execGit(cwd: string, callerArgs: readonly string[], option
         }
       }
     }
+    if (kind === 'read') {
+      const fast = await tryExecGitReadOnlyInProcess(cwd, callerArgs);
+      if (fast !== undefined) return fast;
+    } else {
+      try {
+        const fast = await tryExecGitWriteInProcess(cwd, callerArgs);
+        if (fast !== undefined) return fast;
+      } finally {
+        invalidateMutableSyncTurnGitState(callerArgs);
+      }
+    }
+    return tryExecGitSyncInProcess(cwd, callerArgs);
   }
+  return undefined;
+}
+
+export async function execGit(cwd: string, callerArgs: readonly string[], options?: ExecGitOptions): Promise<string> {
   const args = [...callerArgs];
   if (options?.runner === undefined) {
-    const fast = await tryExecGitReadOnlyInProcess(cwd, args);
+    const fast = await tryExecGitInProcess(cwd, args);
     if (fast !== undefined) return fast;
-    const fastWrite = await tryExecGitWriteInProcess(cwd, args);
-    if (fastWrite !== undefined) {
-      invalidateMutableSyncTurnGitState(args);
-      return fastWrite;
-    }
-    const fastSync = tryExecGitSyncInProcess(cwd, args);
-    if (fastSync !== undefined) return fastSync;
   }
   const runner = options?.runner ?? runGit;
   const sleep = options?.sleep ?? delay;
@@ -816,7 +850,7 @@ export async function execGit(cwd: string, callerArgs: readonly string[], option
 function hasGitEnvOverride(): boolean {
   const env = ambientEnv();
   return Boolean(
-    env.GIT_DIR || env.GIT_WORK_TREE || env.GIT_COMMON_DIR
+    prefersNativeGit() || env.GIT_DIR || env.GIT_WORK_TREE || env.GIT_COMMON_DIR
     || env.GIT_OBJECT_DIRECTORY || env.GIT_ALTERNATE_OBJECT_DIRECTORIES
     || env.GIT_NAMESPACE || env.GIT_REPLACE_REF_BASE || env.GIT_CEILING_DIRECTORIES,
   );
@@ -1095,7 +1129,12 @@ export async function resolveRepositoryObjectsDirs(
 const looseObjectCache = new Map<string, { readonly size: number; readonly mtimeMs: number; readonly data: Buffer }>();
 const syncTurnLooseObjectCache = new Map<string, { readonly compressedSize: number; readonly data: Buffer }>();
 
-function tryReadLooseObjectFromDirs(objectsDirs: readonly string[], sha: string, maxCompressed = 65_536): Buffer | undefined {
+function tryReadLooseObjectFromDirs(
+  objectsDirs: readonly string[],
+  sha: string,
+  maxCompressed = 65_536,
+  inflateOptions: { readonly maxOutputLength?: number } = {},
+): Buffer | undefined {
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)) return undefined;
   scheduleSyncTurnGitCacheClear();
   for (const dir of objectsDirs) {
@@ -1115,7 +1154,7 @@ function tryReadLooseObjectFromDirs(objectsDirs: readonly string[], sha: string,
       return cached.data;
     }
     try {
-      const data = inflateSync(readFileSync(objPath));
+      const data = inflateSync(readFileSync(objPath), inflateOptions);
       if (looseObjectCache.size >= 1024) {
         const oldest = looseObjectCache.keys().next().value;
         if (oldest !== undefined) looseObjectCache.delete(oldest);
@@ -1768,7 +1807,7 @@ export async function gitPrimaryRepoRoot(repoRoot: string): Promise<string | und
   let canonicalRoot: string | undefined;
   try { canonicalRoot = realpathSync(repoRoot); } catch {}
   if (canonicalRoot === undefined) return undefined;
-  if (!hasGitEnvOverride() && lstatSync(join(canonicalRoot, '.git'), { throwIfNoEntry: false })?.isSymbolicLink()) {
+  if ((prefersNativeGit() || !hasGitEnvOverride()) && lstatSync(join(canonicalRoot, '.git'), { throwIfNoEntry: false })?.isSymbolicLink()) {
     return undefined;
   }
   const localDirs = await resolveLocalGitDirs(canonicalRoot);
@@ -2401,27 +2440,39 @@ export async function tryListWorktreeFilesFast(
 
 function writeLooseSha1ObjectSync(commonDir: string, payload: Buffer, hashAlg: 'sha1' | 'sha256' = 'sha1'): void {
   const oidHex = createHash(hashAlg).update(payload).digest('hex');
-  const bucketDir = join(commonDir, 'objects', oidHex.slice(0, 2));
+  const objectsDir = join(commonDir, 'objects');
+  const bucketDir = join(objectsDir, oidHex.slice(0, 2));
   const dest = join(bucketDir, oidHex.slice(2));
   scheduleSyncTurnGitCacheClear();
-  if (syncTurnLooseObjectCache.get(dest)) return;
+  if (syncTurnLooseObjectCache.get(dest)?.data.equals(payload)) return;
+  const cacheable = payload.length <= 524_288;
+  const maxCompressed = payload.length * 2 + 1024;
+  const inflateOptions = { maxOutputLength: payload.length };
+  const readExisting = (): Buffer | undefined => {
+    if (cacheable) return tryReadLooseObjectFromDirs([objectsDir], oidHex, maxCompressed, inflateOptions);
+    const st = statSync(dest, { throwIfNoEntry: false });
+    if (!st?.isFile() || st.size > maxCompressed) return undefined;
+    return inflateSync(readFileSync(dest), inflateOptions);
+  };
+  if (looseObjectCache.has(dest) && readExisting()?.equals(payload)) return;
   const deflated = deflateSync(payload);
-  try {
-    writeFileSync(dest, deflated, { flag: 'wx' });
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code === 'ENOENT') {
-      mkdirSync(bucketDir, { recursive: true });
-      try {
-        writeFileSync(dest, deflated, { flag: 'wx' });
-      } catch (err2) {
-        if ((err2 as NodeJS.ErrnoException | undefined)?.code !== 'EEXIST' && !existsSync(dest)) throw err2;
-      }
-    } else if (code !== 'EEXIST' && !existsSync(dest)) {
-      throw err;
+  const createOrVerify = (): void => {
+    try {
+      writeFileSync(dest, deflated, { flag: 'wx' });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException | undefined)?.code !== 'EEXIST') throw error;
+      if (readExisting()?.equals(payload)) return;
+      throw error;
     }
+    if (cacheable) syncTurnLooseObjectCache.set(dest, { compressedSize: deflated.length, data: payload });
+  };
+  try {
+    createOrVerify();
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') throw error;
+    mkdirSync(bucketDir, { recursive: true });
+    createOrVerify();
   }
-  if (payload.length <= 524_288) syncTurnLooseObjectCache.set(dest, { compressedSize: deflated.length, data: payload });
 }
 
 function readOptionalIndexSync(indexPath: string): Buffer | null | undefined {
@@ -3299,7 +3350,12 @@ const initialSystemPathTail = initialSystemPath !== undefined && initialSystemPa
   ? `${delimiter}${initialSystemPath}`
   : undefined;
 
+export function prefersNativeGit(): boolean {
+  return ambientEnv().SVEGA_NATIVE_GIT === '1' || process.env.SVEGA_NATIVE_GIT === '1';
+}
+
 export function isSystemGitActive(): boolean {
+  if (prefersNativeGit()) return false;
   let activePath = ambientEnv().PATH ?? (process.platform === 'win32' ? ambientEnv().Path : undefined);
   if (nodePrefixedMatchesSystem && activePath !== undefined) {
     while (activePath.startsWith(nodeExecDirPrefix)) {
@@ -3736,6 +3792,10 @@ function claimPath(owned: OwnedPath[], path: string, mode: OwnedMode, bytes: Buf
   return written;
 }
 
+class LinkedWorktreeWriteError extends Error {
+  override readonly name = 'LinkedWorktreeWriteError';
+}
+
 function writeLinkedCheckout({ commonDir, worktreePath, branchRef, createBranch, commitSha, plan }: {
   readonly commonDir: string;
   readonly worktreePath: string;
@@ -3754,13 +3814,15 @@ function writeLinkedCheckout({ commonDir, worktreePath, branchRef, createBranch,
   };
   try {
     const wtBase = join(commonDir, 'worktrees');
-    claimMissingDirectories(wtBase);
     const rawBaseId = basename(worktreePath).replace(/[^A-Za-z0-9._-]+/g, '-') || 'wt';
     let adminId = rawBaseId;
     let suffix = 1;
     while (existsSync(join(wtBase, adminId))) {
       adminId = `${rawBaseId}-${suffix++}`;
     }
+    if (adminId.length > 255) return false;
+    claimMissingDirectories(wtBase);
+    claimMissingDirectories(dirname(worktreePath));
     const wtAdmin = join(wtBase, adminId);
     claimPath(owned, worktreePath, 0o40000);
     claimPath(owned, wtAdmin, 0o40000);
@@ -3783,16 +3845,21 @@ function writeLinkedCheckout({ commonDir, worktreePath, branchRef, createBranch,
     claimPath(owned, join(wtAdmin, 'index'), 0o100666, Buffer.concat(serializeIndexV2(entryBuffers, 'sha1')));
     if (!layout.every((entry) => holdsOwned(entry))) throw new Error(`Another writer changed ${worktreePath}`);
     return true;
-  } catch {
+  } catch (error) {
     releaseOwned(owned);
-    return false;
+    clearSyncTurnGitCache();
+    const reason = error instanceof Error ? error.message : String(error);
+    throw new LinkedWorktreeWriteError(`Could not create the linked worktree at ${worktreePath}: ${reason}`, { cause: error });
   }
 }
 
 export async function tryAddLinkedWorktreeInProcess(
   repoRoot: string, worktreePath: string, branchName: string | null, baseSha: string, options?: { readonly existingBranch?: boolean },
 ): Promise<boolean> {
-  return addLinkedWorktree(repoRoot, worktreePath, branchName, baseSha, options).catch(() => false);
+  return addLinkedWorktree(repoRoot, worktreePath, branchName, baseSha, options).catch((error: unknown) => {
+    if (error instanceof LinkedWorktreeWriteError) throw error;
+    return false;
+  });
 }
 
 async function addLinkedWorktree(
@@ -3878,10 +3945,10 @@ export function tryRemoveLinkedWorktreeSync(
   if (!options.force) {
     if (tryIsWorktreeCleanAtHeadSync(worktreePath) !== true) return false;
   }
-  rmSync(worktreePath, { recursive: true, force: true });
-  rmSync(wtAdmin, { recursive: true, force: true });
   localGitDirsCache.delete(dotGitFile);
   clearSyncTurnGitCache();
+  rmSync(worktreePath, { recursive: true, force: true });
+  rmSync(wtAdmin, { recursive: true, force: true });
   if (options.forceDeleteBranch !== undefined && isSimpleValidBranchName(options.forceDeleteBranch)) {
     const targetRef = `refs/heads/${options.forceDeleteBranch}`;
     const expectedHead = `ref: ${targetRef}`;
@@ -3946,6 +4013,7 @@ export async function trySafeDeleteLooseBranchInProcess(
   const refPath = join(dirs.commonDir, targetRef);
   const logPath = join(dirs.commonDir, 'logs', targetRef);
   if (statSync(`${refPath}.lock`, { throwIfNoEntry: false }) !== undefined) return false;
+  clearSyncTurnGitCache();
   rmSync(refPath, { force: true });
   rmSync(logPath, { force: true });
   for (const [leaf, stopAt] of [[dirname(refPath), headsBase], [dirname(logPath), logsHeadsBase]] as const) {
@@ -3960,7 +4028,6 @@ export async function trySafeDeleteLooseBranchInProcess(
       cur = dirname(cur);
     }
   }
-  clearSyncTurnGitCache();
   return true;
 }
 
@@ -4391,10 +4458,9 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
     writeFileSync(indexPath, Buffer.concat(serializeIndexV2(entryBuffers, repoFmt)));
     mkdirSync(dirname(targetRefFile), { recursive: true });
     writeFileSync(targetRefFile, `${commitSha}\n`);
-    invalidateMutableSyncTurnGitState();
     return commitSha;
-  } catch {
-    return undefined;
+  } finally {
+    invalidateMutableSyncTurnGitState();
   }
 }
 
@@ -5075,8 +5141,8 @@ function stageRegularFiles(
     }
     writeFileSync(indexPath, Buffer.concat(serializeIndexV2(sorted.map((s) => s.buf), 'sha1')));
     return true;
-  } catch {
-    return false;
+  } finally {
+    invalidateMutableSyncTurnGitState();
   }
 }
 
@@ -5226,10 +5292,9 @@ function tryCommitStagedIndexLooseSync(
     writeLooseSha1ObjectSync(dirs.commonDir, commitPayload);
     mkdirSync(dirname(targetRefFile), { recursive: true });
     writeFileSync(targetRefFile, `${commitSha}\n`);
-    invalidateMutableSyncTurnGitState();
     return commitSha;
-  } catch {
-    return undefined;
+  } finally {
+    invalidateMutableSyncTurnGitState();
   }
 }
 
@@ -5341,7 +5406,7 @@ function parseCommitArgs(rest: readonly string[], allowAmend: boolean) {
   return { quiet, allTracked, allowEmpty, noVerify, amend, cleanMsg };
 }
 
-async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly string[]): Promise<string | undefined> {
+export async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly string[]): Promise<string | undefined> {
   if (!isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv()) {
     return undefined;
   }
@@ -5618,13 +5683,6 @@ async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly
     return ok ? '' : undefined;
   }
 
-  if (sub === 'checkout' || sub === 'switch') {
-    return tryFastCheckoutOrSwitchSync(cwd, rest, env, inlineHooksNull);
-  }
-
-  if (sub === 'branch' || sub === 'remote' || sub === 'merge' || sub === 'push' || sub === 'fetch' || sub === 'cherry-pick' || sub === 'for-each-ref') {
-    return tryExecGitSyncBody(initialCwd, callerArgs);
-  }
 
   return undefined;
 }
@@ -5906,8 +5964,8 @@ function tryStageAllSync(worktreeRoot: string, dirs: LocalGitDirs, env: NodeJS.P
     }
     writeFileSync(indexPath, Buffer.concat(serializeIndexV2(entryBuffers, 'sha1')));
     return true;
-  } catch {
-    return false;
+  } finally {
+    invalidateMutableSyncTurnGitState();
   }
 }
 
@@ -6418,12 +6476,6 @@ function tryAddLinkedWorktreeSync(
 ): boolean {
   if ((branchName !== null && !isSimpleValidBranchName(branchName)) || !/^[0-9a-f]{40}$/.test(baseSha)) return false;
   if (lstatSync(worktreePath, { throwIfNoEntry: false }) !== undefined) return false;
-  const parentDir = dirname(worktreePath);
-  try {
-    if (realpathSync(parentDir) !== parentDir) return false;
-  } catch {
-    return false;
-  }
   const dirs = resolveLocalGitDirsSync(repoRoot);
   if (dirs === undefined || basename(dirs.commonDir) !== '.git') return false;
   if (hasPackedRefsTurnSync(dirs.commonDir)) return false;
@@ -7365,15 +7417,13 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
           if (wtHead === checkedOutRef) return undefined;
         }
       }
-      unlinkSync(targetFile);
-      const logFile = join(dirs.commonDir, 'logs', 'refs', 'heads', delBranch);
-      if (lstatSync(logFile, { throwIfNoEntry: false })?.isFile()) {
-        try { unlinkSync(logFile); } catch {}
-      }
-      return `Deleted branch ${delBranch} (was ${sha.slice(0, 7)}).\n`;
     } catch {
       return undefined;
     }
+    unlinkSync(targetFile);
+    const logFile = join(dirs.commonDir, 'logs', 'refs', 'heads', delBranch);
+    if (lstatSync(logFile, { throwIfNoEntry: false })?.isFile()) unlinkSync(logFile);
+    return `Deleted branch ${delBranch} (was ${sha.slice(0, 7)}).\n`;
   }
 
   if (sub === 'for-each-ref' && rest.length === 3 && rest[1] === '--format=%(refname)' && rest[2]?.startsWith('refs/heads/')) {
@@ -7704,8 +7754,8 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
           }
         }
         return '';
-      } catch {
-        return undefined;
+      } finally {
+        invalidateMutableSyncTurnGitState();
       }
     }
   }
@@ -7879,11 +7929,13 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
     if (baseSha === undefined) return undefined;
     const absTarget = resolve(cwd, targetArg);
     try {
-      mkdirSync(dirname(absTarget), { recursive: true });
-      const parentCanonical = realpathSync(dirname(absTarget));
-      const canonicalTarget = join(parentCanonical, basename(absTarget));
+      let existing = dirname(absTarget);
+      while (lstatSync(existing, { throwIfNoEntry: false }) === undefined && existing !== dirname(existing)) existing = dirname(existing);
+      if (!statSync(existing).isDirectory()) return undefined;
+      const canonicalTarget = join(realpathSync(existing), absTarget.slice(existing.length));
       return tryAddLinkedWorktreeSync(cwd, canonicalTarget, detach ? null : (branch ?? null), baseSha) ? '' : undefined;
-    } catch {
+    } catch (error) {
+      if (error instanceof LinkedWorktreeWriteError) throw error;
       return undefined;
     }
   }
@@ -7907,13 +7959,13 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
     }
     if (targetArg === undefined) return undefined;
     const absTarget = resolve(cwd, targetArg);
+    let canonicalTarget: string;
     try {
-      const parentCanonical = realpathSync(dirname(absTarget));
-      const canonicalTarget = join(parentCanonical, basename(absTarget));
-      return tryRemoveLinkedWorktreeSync(cwd, canonicalTarget, { force }) ? '' : undefined;
+      canonicalTarget = join(realpathSync(dirname(absTarget)), basename(absTarget));
     } catch {
       return undefined;
     }
+    return tryRemoveLinkedWorktreeSync(cwd, canonicalTarget, { force }) ? '' : undefined;
   }
 
   if (sub === 'worktree' && rest.length === 2 && rest[1] === 'list') {
@@ -8176,7 +8228,7 @@ const readOnlySyncGitSubcommands: ReadonlySet<string> = new Set([
   'rev-parse', 'status', 'merge-base', 'diff', 'cat-file', 'show', 'ls-tree', 'rev-list', 'log', 'for-each-ref', 'fsck',
 ]);
 
-function isReadOnlyGitCall(callerArgs: readonly string[]): boolean {
+function gitCommandIndex(callerArgs: readonly string[]): number {
   let idx = 0;
   while (
     callerArgs[idx] === '--no-replace-objects'
@@ -8186,6 +8238,11 @@ function isReadOnlyGitCall(callerArgs: readonly string[]): boolean {
   ) {
     idx += callerArgs[idx] === '-c' || callerArgs[idx] === '-C' ? 2 : 1;
   }
+  return idx;
+}
+
+function isReadOnlyGitCall(callerArgs: readonly string[]): boolean {
+  const idx = gitCommandIndex(callerArgs);
   const sub = callerArgs[idx];
   if (sub === undefined) return false;
   if (readOnlySyncGitSubcommands.has(sub)) return true;
@@ -8204,11 +8261,13 @@ export function tryExecGitSyncInProcess(
   const readOnly = isReadOnlyGitCall(callerArgs);
   if (!readOnly) invalidateMutableSyncTurnGitState(callerArgs);
   else scheduleSyncTurnGitCacheClear();
-  const out = envOverride !== undefined
-    ? withAmbientEnv(envOverride, () => tryExecGitSyncBody(cwd, callerArgs))
-    : tryExecGitSyncBody(cwd, callerArgs);
-  if (!readOnly) invalidateMutableSyncTurnGitState(callerArgs);
-  return out;
+  try {
+    return envOverride !== undefined
+      ? withAmbientEnv(envOverride, () => tryExecGitSyncBody(cwd, callerArgs))
+      : tryExecGitSyncBody(cwd, callerArgs);
+  } finally {
+    if (!readOnly) invalidateMutableSyncTurnGitState(callerArgs);
+  }
 }
 
 
@@ -8292,7 +8351,7 @@ function writeGeneralDircV2Index(
   const sorted = [...entries].sort((a, b) => Buffer.compare(a.pathBuf, b.pathBuf) || (a.stage - b.stage));
   const entryBuffers: Buffer[] = [];
   for (const item of sorted) {
-    if (item.oid.length !== oidByteLen) return false;
+    if (item.oid.length !== oidByteLen) throw new Error(`Invalid ${repoFmt} object ID length in index entry`);
     const entryLen = (nameOffset + item.pathBuf.length + 8) & ~7;
     const buf = Buffer.alloc(entryLen);
     const statBuf = item.rawStat !== undefined && item.rawStat.length === 40
@@ -8307,12 +8366,8 @@ function writeGeneralDircV2Index(
     entryBuffers.push(buf);
   }
   const serialized = serializeIndexV2(entryBuffers, repoFmt);
-  try {
-    writeFileSync(indexPath, Buffer.concat(serialized));
-    return true;
-  } catch {
-    return false;
-  }
+  writeFileSync(indexPath, Buffer.concat(serialized));
+  return true;
 }
 
 function buildGeneralTreePayloadsSync(
@@ -8386,6 +8441,7 @@ function tryCommitGeneralStagedIndexSync(
     readonly message: string;
     readonly allowEmpty: boolean;
     readonly amend: boolean;
+    readonly pending?: { readonly entries: GeneralIndexEntry[]; readonly payloads: readonly Buffer[]; readonly worktreeRoot: string };
     readonly authorName: string;
     readonly authorEmail: string;
     readonly committerName: string;
@@ -8439,13 +8495,13 @@ function tryCommitGeneralStagedIndexSync(
   const indexPath = join(dirs.gitDir, 'index');
   let entries: GeneralIndexEntry[] = [];
   try {
-    const parsed = parseGeneralDircV2Index(readFileSync(indexPath), repoFmt);
+    const parsed = options.pending?.entries ?? parseGeneralDircV2Index(readFileSync(indexPath), repoFmt);
     if (parsed === undefined) return undefined;
     entries = parsed;
   } catch (error) {
     if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') return undefined;
   }
-  for (const entry of entries) {
+  for (const entry of options.pending === undefined ? entries : []) {
     if (entry.mode === 0o160000) continue;
     const hex = entry.oid.toString('hex');
     if (!objectsDirs.some((objDir) => existsSync(join(objDir, hex.slice(0, 2), hex.slice(2))))) {
@@ -8470,14 +8526,15 @@ function tryCommitGeneralStagedIndexSync(
   const commitPayload = Buffer.concat([Buffer.from(`commit ${commitBody.length}\0`, 'latin1'), commitBody]);
   const commitSha = createHash(repoFmt).update(commitPayload).digest('hex');
   try {
-    for (const payload of payloads) writeLooseSha1ObjectSync(dirs.commonDir, payload, repoFmt);
+    const { pending } = options;
+    for (const payload of [...(pending?.payloads ?? []), ...payloads]) writeLooseSha1ObjectSync(dirs.commonDir, payload, repoFmt);
+    if (pending !== undefined) writeGeneralDircV2Index(indexPath, pending.entries, repoFmt, pending.worktreeRoot);
     writeLooseSha1ObjectSync(dirs.commonDir, commitPayload, repoFmt);
     mkdirSync(dirname(targetRefFile), { recursive: true });
     writeFileSync(targetRefFile, `${commitSha}\n`);
-    invalidateMutableSyncTurnGitState();
     return commitSha;
-  } catch {
-    return undefined;
+  } finally {
+    invalidateMutableSyncTurnGitState();
   }
 }
 
@@ -8543,13 +8600,9 @@ function tryCommitAllTrackedGeneralSync(
       oid: hashed.oid,
     });
   }
-  try {
-    for (const p of payloads) writeLooseSha1ObjectSync(dirs.commonDir, p, repoFmt);
-  } catch {
-    return undefined;
-  }
-  if (!writeGeneralDircV2Index(indexPath, nextEntries, repoFmt, worktreeRoot)) return undefined;
-  return tryCommitGeneralStagedIndexSync(dirs, repoFmt, { ...options, amend: false });
+  return tryCommitGeneralStagedIndexSync(dirs, repoFmt, {
+    ...options, amend: false, pending: { entries: nextEntries, payloads, worktreeRoot },
+  });
 }
 
 function canChangeEntries(directory: string): boolean {
@@ -8876,8 +8929,8 @@ function tryWriteExtendedSnapshotTreeAndIndexSync(
       if (!writeGeneralDircV2Index(indexOutPath, finalEntries, 'sha1', worktreeRoot)) return undefined;
     }
     return rootOid.toString('hex');
-  } catch {
-    return undefined;
+  } finally {
+    invalidateMutableSyncTurnGitState();
   }
 }
 
@@ -9552,11 +9605,7 @@ function tryExtendedAddSync(
         byPath.set(relPath, { path: relPath, pathBuf: entry.pathBuf, mode: hashed.mode, stage: 0, oid: hashed.oid });
       }
     }
-    try {
-      for (const p of payloads) writeLooseSha1ObjectSync(dirs.commonDir, p, repoFmt);
-    } catch {
-      return undefined;
-    }
+    for (const p of payloads) writeLooseSha1ObjectSync(dirs.commonDir, p, repoFmt);
     return writeGeneralDircV2Index(indexPath, [...byPath.values()], repoFmt, worktreeRoot) ? '' : undefined;
   }
 
@@ -9733,11 +9782,7 @@ function tryExtendedAddSync(
     stageTarget(cleaned, cleaned !== rawSpec);
     if (aborted) return undefined;
   }
-  try {
-    for (const p of payloads) writeLooseSha1ObjectSync(dirs.commonDir, p, repoFmt);
-  } catch {
-    return undefined;
-  }
+  for (const p of payloads) writeLooseSha1ObjectSync(dirs.commonDir, p, repoFmt);
   return writeGeneralDircV2Index(indexPath, [...byPath.values()], repoFmt, worktreeRoot) ? '' : undefined;
 }
 
@@ -11296,6 +11341,7 @@ export function tryExecGitResultInProcess(
     if (rest[0] === 'merge-base') {
       return tryExecMergeBaseSync(curCwd, rest.slice(1));
     }
+    if (rest[0] !== 'status' && rest[0] !== 'rev-parse') return undefined;
     const okOut = tryExecGitSyncBody(cwd, callerArgs);
     if (okOut !== undefined) {
       return { exitCode: 0, stdout: okOut, stderr: '' };
@@ -11326,7 +11372,7 @@ export function tryExecGitResultInProcess(
   const readOnly = isReadOnlyGitCall(callerArgs);
   if (!readOnly) invalidateMutableSyncTurnGitState(callerArgs);
   else scheduleSyncTurnGitCacheClear();
-  const out = envOverride !== undefined ? withAmbientEnv(envOverride, run) : run();
+  const out = prefersNativeGit() ? undefined : envOverride !== undefined ? withAmbientEnv(envOverride, run) : run();
   if (!readOnly) invalidateMutableSyncTurnGitState(callerArgs);
   return out;
 }

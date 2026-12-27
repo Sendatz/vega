@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
 import type { AgentRoutingConfig } from '../core/agent-router.js';
 import { copyTemplateDirSync } from '../core/cache.js';
+import { execFixtureGit } from '../core/git-setup.test.fixture.js';
 import { execGit, tryExecGitSyncInProcess } from '../core/git.js';
 import { runMission } from './mission.js';
 import type { MissionReport, MissionScopeBudget } from './mission.js';
@@ -133,8 +134,8 @@ export const reported = (path: string) => process.platform === 'darwin' ? path.n
 
 export async function stage(cwd: string, file: string): Promise<void> {
   await write(cwd, file, 'tracked.txt\n');
-  const blob = (await execGit(cwd, ['hash-object', '-w', '--no-filters', 'tracked.txt'])).trim();
-  await execGit(cwd, ['-c', 'core.precomposeunicode=false', 'update-index', '--add', '--cacheinfo', `100644,${blob},${file}`]);
+  const blob = execFixtureGit(cwd, ['hash-object', '-w', '--no-filters', 'tracked.txt']).trim();
+  execFixtureGit(cwd, ['-c', 'core.precomposeunicode=false', 'update-index', '--add', '--cacheinfo', `100644,${blob},${file}`]);
 }
 
 export function tracking(...files: readonly string[]) {

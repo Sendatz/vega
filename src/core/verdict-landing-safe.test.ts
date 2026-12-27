@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { execFixtureGit } from './git-setup.test.fixture.js';
 import { execGit } from './git.js';
 import { evaluateTrunkImpact, executeSafeLanding, type LandingExecutor } from './landing.js';
 import { isLandingPrView, isLandingRepoView } from './landing-view.test.fixture.js';
@@ -64,7 +65,7 @@ test('detects weakening a different rule while re-enabling another', async (t) =
 
 test('treats a trunk gitlink as an impact path without reading it as a caller', async (t) => {
   const input = await diverged(t, { 'lib.ts': 'export const value = 2;\n' }, { 'docs.md': 'Trunk moved\n' });
-  await execGit(input.worktreeRoot, ['update-index', '--add', '--cacheinfo', '160000,' + '1'.repeat(40) + ',vendor/lib']);
+  execFixtureGit(input.worktreeRoot, ['update-index', '--add', '--cacheinfo', '160000,' + '1'.repeat(40) + ',vendor/lib']);
   await execGit(input.worktreeRoot, ['commit', '-m', 'update gitlink']);
   const impact = await evaluateTrunkImpact({ ...input, trunkRef: 'HEAD' });
   assert.equal(impact.action, 'merge');

@@ -4,11 +4,13 @@ import { tryExecGitSyncInProcess } from './git.js';
 
 const setupCommands: ReadonlySet<string> = new Set([
   'checkout', 'switch', 'restore', 'rebase', 'mv', 'merge', 'reset', 'cherry-pick', 'clean', 'rm',
+  'init', 'config', 'update-index', 'hash-object', 'tag',
 ]);
 
 export function isFixtureSetupCommand(args: readonly string[]): boolean {
   const [command] = args;
-  return command !== undefined && setupCommands.has(command);
+  return command !== undefined
+    && (setupCommands.has(command) || (command === 'branch' && args[1]?.startsWith('--set-upstream-to') === true));
 }
 
 export function execFixtureGit(cwd: string, args: readonly string[]): string {

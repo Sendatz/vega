@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
-import { execGit, tryAddLinkedWorktreeInProcess, tryExecGitSyncInProcess } from './core/git.js';
+import { tryAddLinkedWorktreeInProcess, tryExecGitSyncInProcess, tryExecGitWriteInProcess } from './core/git.js';
 import { parsePackSource, tryUnpackSimpleTarGzInProcess } from './core/pack-sources.js';
 import { withAmbientEnv } from './core/signing-env.js';
 import { tryMaterializeSmallCandidate } from './runners/candidate.js';
@@ -32,7 +32,7 @@ test('file URLs keep POSIX pack paths and reject invalid escapes on Windows', (t
 test('in-process init disables core.filemode on Windows', async (t) => {
   const { root, git } = windowsFixture(t);
   assert.equal(git('init -qb main sync'), '');
-  await withAmbientEnv(env, () => execGit(root, ['init', '-qb', 'main', 'async']));
+  await withAmbientEnv(env, () => tryExecGitWriteInProcess(root, ['init', '-qb', 'main', 'async']));
   for (const repo of ['sync', 'async']) assert.match(readFileSync(join(root, repo, '.git/config'), 'utf8'), /^\tfilemode = false$/m);
 });
 

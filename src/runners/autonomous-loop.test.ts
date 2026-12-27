@@ -8,6 +8,7 @@ import { delimiter, join } from 'node:path';
 
 import test, { after, before } from 'node:test';
 
+import { execFixtureGit } from '../core/git-setup.test.fixture.js';
 import { execGit } from '../core/git.js';
 
 import { recordAlarms } from '../core/lock-queue.test.fixture.js';
@@ -139,7 +140,7 @@ test('gates and commits same-size changes even when Git stat metadata matches th
   const { repoRoot, cacheRoot } = await fixture(t);
   const { runId, jobs: [job] } = await prepareMission({ repoRoot, cacheRoot, routing, jobs: missionJobs });
   assert.ok(job);
-  await execGit(repoRoot, ['config', 'core.trustctime', 'false']);
+  execFixtureGit(repoRoot, ['config', 'core.trustctime', 'false']);
   const file = join(job.worktreePath, 'tracked.txt');
   const timestamp = new Date(Math.floor(Date.now() / 1000 - 10) * 1000);
   await utimes(file, timestamp, timestamp);

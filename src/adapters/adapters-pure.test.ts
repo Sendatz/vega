@@ -6,6 +6,7 @@ import { join } from 'node:path';
 
 import { after, before, test } from 'node:test';
 
+import { execFixtureGit } from '../core/git-setup.test.fixture.js';
 import { execGit } from '../core/git.js';
 
 import { fixture } from './adapters.test.fixture.js';
@@ -48,7 +49,7 @@ test('rejects worktree cache paths inside linked worktrees or symlinked locks wi
   const linked = join(root, 'linked-wt');
   const escapedCache = join(root, 'escaped-cache');
   await mkdir(repoRoot);
-  await execGit(repoRoot, ['init', '-b', 'main']);
+  execFixtureGit(repoRoot, ['init', '-b', 'main']);
   await writeFile(join(repoRoot, 'example.txt'), 'base');
   await execGit(repoRoot, ['add', '.']);
   await execGit(repoRoot, ['-c', 'user.name=Svega', '-c', 'user.email=svega@example.test', 'commit', '-m', 'Base']);

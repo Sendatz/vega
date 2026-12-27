@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import test, { after, before } from 'node:test';
 import type { DoctorCheck } from '../types.js';
 import { runDoctor } from './doctor.js';
-import { execGit } from './git.js';
+import { execFixtureGit } from './git-setup.test.fixture.js';
 
 let minimalSvegaRoot = '';
 let minimalSvegaBin = '';
@@ -64,7 +64,7 @@ async function doctorChecksFor(
   try {
     const homeDir = join(directory, 'home');
     await Promise.all([mkdir(repo), mkdir(homeDir)]);
-    await execGit(repo, ['init']);
+    execFixtureGit(repo, ['init']);
     await writeFile(join(repo, 'package.json'), JSON.stringify({ name: 'fixture' }));
     await Promise.all(Object.entries(files).map(([name, content]) => writeFile(join(repo, name), content)));
     await Promise.all(unreadableFiles.map((name) => chmod(join(repo, name), 0o000)));

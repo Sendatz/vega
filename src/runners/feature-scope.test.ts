@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, symlink, write
 import { delimiter, dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { execFixtureGit } from '../core/git-setup.test.fixture.js';
 import { execGit } from '../core/git.js';
 import { withAmbientEnv } from '../core/signing-env.js';
 import type { FeatureMapEntry } from '../types.js';
@@ -31,7 +32,7 @@ async function fixture(t: TestContext) {
   const repoRoot = join(dir, 'target repo');
   const cacheRoot = join(dir, 'target repo cache');
   await mkdir(repoRoot);
-  await execGit(repoRoot, ['init', '-q', '-b', 'main']);
+  execFixtureGit(repoRoot, ['init', '-q', '-b', 'main']);
   const git = (...args: string[]) => execGit(repoRoot, args);
   const commit = async (msg: string): Promise<string> => {
     await git('add', '--all');
