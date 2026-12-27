@@ -117,4 +117,28 @@ test('automatic merge subjects match Git, and uncertain ones reach native Git wi
     assertMerged(tipFile, tree, subject);
     assert.equal(existsSync(join(repo, '.git', 'MERGE_HEAD')), false, subject);
   }
+
+  write('config', `${localConfig}[remote "team"]\n\turl = ../team.git\n\tfetch = +refs/heads/*:refs/remotes/team/*\n`);
+  write('refs/remotes/team/feature', `${feature}\n`);
+  write('refs/remotes/team/HEAD', 'ref: refs/remotes/team/feature\n');
+  place('topic');
+  const unmerged = state();
+  for (const target of ['team/HEAD', 'origin/feature']) {
+    assert.equal(git(automatic(target)), undefined, target);
+    assert.deepEqual(state(), unmerged, target);
+  }
+  for (const [destination, target, subject] of [
+    ['topic', 'team/feature', "Merge remote-tracking branch 'team/feature' into topic"],
+    ['main', 'refs/remotes/team/feature', "Merge remote-tracking branch 'refs/remotes/team/feature'"],
+  ] as const) {
+    const tipFile = place(destination);
+    assert.equal(git(automatic(target)), '', subject);
+    assertMerged(tipFile, tree, subject);
+    assert.equal(git(['status', '--porcelain']), '', subject);
+  }
+
+  write('refs/heads/team/feature', `${feature}\n`);
+  const shadowedTip = place('topic');
+  assert.equal(git(automatic('team/feature')), '');
+  assertMerged(shadowedTip, tree, "Merge branch 'team/feature' into topic");
 });

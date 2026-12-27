@@ -1940,6 +1940,12 @@ function textMaySetMergeSubject(text: string): boolean {
   return /\[(?:merge|include(?:if)?)\b|\bmergeoptions\b/i.test(text);
 }
 
+function isConfiguredRemoteBranch(commonDir: string, name: string): boolean {
+  const config = readFileSync(join(commonDir, 'config'), 'utf8');
+  const remotes = [...config.matchAll(/^[ \t]*\[remote[ \t]+"([^"\\\r\n]+)"\][ \t]*\r?$/gim)];
+  return remotes.some(([, remote]) => remote !== undefined && name.startsWith(`${remote}/`));
+}
+
 function tryDefaultMergeSubjectSync(
   worktreeRoot: string,
   { gitDir, commonDir }: LocalGitDirs,
@@ -1948,24 +1954,32 @@ function tryDefaultMergeSubjectSync(
   headSha: string,
   otherSha: string,
 ): string | undefined {
-  const pointsTo = (branch: string, sha: string): boolean =>
-    readFileSync(join(commonDir, 'refs', 'heads', branch), 'utf8').trim() === sha;
+  const pointsTo = (ref: string, sha: string): boolean =>
+    readFileSync(join(commonDir, ref), 'utf8').trim() === sha;
+  const targetExistsIn = (dirs: readonly string[]): boolean =>
+    dirs.some((dir) => existsSync(join(commonDir, dir, target)));
   try {
     const configs = [join(commonDir, 'config'), ...userConfigPaths(worktreeRoot, env).configs];
     if (configs.some((path) => configMayMatch(path, textMaySetMergeSubject))) return undefined;
-    const isCommitId = target === otherSha;
-    if (isCommitId) {
-      const refDirs = ['', 'refs', 'refs/tags', 'refs/heads', 'refs/remotes'];
-      if (refDirs.some((dir) => existsSync(join(commonDir, dir, target)))) return undefined;
+    let kind = 'commit';
+    if (target === otherSha) {
+      if (targetExistsIn(['', 'refs', 'refs/tags', 'refs/heads', 'refs/remotes'])) return undefined;
     } else {
-      const branch = /^(?:refs\/heads\/)?(?!refs\/)(.+)$/.exec(target)?.[1];
-      if (branch === undefined || !isSimpleValidBranchName(branch) || !pointsTo(branch, otherSha)) return undefined;
+      const [, namespace, name] = /^(?:refs\/(heads|remotes)\/)?(?!refs\/)(.+)$/.exec(target) ?? [];
+      if (name === undefined || !isSimpleValidBranchName(name)) return undefined;
+      const isRemote = namespace === 'remotes' || (namespace === undefined && !targetExistsIn(['refs/heads']));
+      if (isRemote) {
+        if (!isConfiguredRemoteBranch(commonDir, name)) return undefined;
+        if (namespace === undefined && targetExistsIn(['', 'refs', 'refs/tags'])) return undefined;
+      }
+      if (!pointsTo(`refs/${isRemote ? 'remotes' : 'heads'}/${name}`, otherSha)) return undefined;
+      kind = isRemote ? 'remote-tracking branch' : 'branch';
     }
     const head = readFileSync(join(gitDir, 'HEAD'), 'utf8').trim();
     const destination = head === headSha ? 'HEAD' : head.replace(/^ref: refs\/heads\//, '');
-    if (head !== headSha && !pointsTo(destination, headSha)) return undefined;
+    if (head !== headSha && !pointsTo(`refs/heads/${destination}`, headSha)) return undefined;
     const suffix = destination === 'main' || destination === 'master' ? '' : ` into ${destination}`;
-    return `Merge ${isCommitId ? 'commit' : 'branch'} '${target}'${suffix}`;
+    return `Merge ${kind} '${target}'${suffix}`;
   } catch {
     return undefined;
   }
