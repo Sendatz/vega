@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { tryExecGitSyncInProcess } from './git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-operations.test.fixture.js';
 
 const identity = ['-c', 'user.name=test', '-c', 'user.email=test@example.invalid'];
 const tracked = ['keep.txt', 'a/b/keep.txt'];

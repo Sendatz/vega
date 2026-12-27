@@ -5,7 +5,8 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { tryExecGitSyncInProcess, tryListWorktreeFilesFast } from './git.js';
+import { tryListWorktreeFilesFast } from './git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-operations.test.fixture.js';
 import { withAmbientEnv } from './signing-env.js';
 
 const tracked = 'tmp/tracked.txt';

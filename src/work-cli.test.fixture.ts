@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync }
 import { delimiter, join, dirname } from 'node:path';
 import type test from 'node:test';
 import { resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
-import { tryExecGitSyncInProcess } from './core/git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-operations.test.fixture.js';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { cachedRealGitPath } from './host-tools.test.fixture.js';
 import type { WorkExecutor } from './runners/work.js';

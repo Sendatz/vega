@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { tryExecGitSyncInProcess } from '../core/git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from '../core/git-operations.test.fixture.js';
 import { withoutReceiptSigningKeys } from '../core/signing-env.js';
 import type { PackOrigin } from '../types.js';
 import type { VerifiedCandidateOptions } from './candidate-evaluation.js';

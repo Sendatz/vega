@@ -6,7 +6,8 @@ import { delimiter, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import type { VerdictAuthPolicy, VerdictRecord } from './types.js';
 import { copyDirSync } from './core/cache.js';
-import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './core/git.js';
+import { tryCommitAllLooseSync } from './core/git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-operations.test.fixture.js';
 import { withAmbientEnv } from './core/signing-env.js';
 import {
   computeDeltaFingerprint, computeGitPatchId, computeVerdictReceiptDigest, signReceiptDigest,

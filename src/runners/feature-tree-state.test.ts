@@ -3,7 +3,8 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node
 import { delimiter, dirname, join } from 'node:path';
 import { after, before, describe, test } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { execGit, tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseHeadSync } from '../core/git.js';
+import { execGit, tryCommitAllLooseSync, tryResolveLooseHeadSync } from '../core/git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from '../core/git-operations.test.fixture.js';
 import { withAmbientEnv } from '../core/signing-env.js';
 import { testedTreeChanged, worktreeState } from './feature-tree-state.js';
 

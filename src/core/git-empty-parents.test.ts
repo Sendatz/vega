@@ -3,7 +3,8 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readF
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import test, { after, before, type TestContext } from 'node:test';
-import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './git.js';
+import { tryCommitAllLooseSync } from './git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-operations.test.fixture.js';
 import { withAmbientEnv } from './signing-env.js';
 
 const removedFiles = ['deep/a/b/last.txt', 'deep/two.txt', 'holds/last.txt', 'pair/gone/last.txt'];

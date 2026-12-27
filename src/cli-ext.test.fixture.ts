@@ -12,7 +12,7 @@ import type { TestContext } from 'node:test';
 
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 
-import { tryExecGitSyncInProcess } from './core/git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-operations.test.fixture.js';
 
 import type { PreparedMissionRun } from './runners/mission.js';
 

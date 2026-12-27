@@ -6,7 +6,8 @@ import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { deflateSync } from 'node:zlib';
-import { execGit, tryCommitAllLooseSync, tryExecGitSyncInProcess } from '../core/git.js';
+import { execGit, tryCommitAllLooseSync } from '../core/git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from '../core/git-operations.test.fixture.js';
 import { withAmbientEnv } from '../core/signing-env.js';
 import { resolveArchitectureCommit } from './architecture-revision.js';
 

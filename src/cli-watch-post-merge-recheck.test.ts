@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, delimiter } from 'node:path';
 import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
-import { tryExecGitSyncInProcess } from './core/git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-operations.test.fixture.js';
 
 const cleanGitEnv: NodeJS.ProcessEnv = {
   ...process.env,

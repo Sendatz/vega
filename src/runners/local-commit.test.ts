@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { after, before, describe, test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { tryExecGitSyncInProcess } from '../core/git.js';
+import { tryExecFixtureGitSync } from '../core/git-operations.test.fixture.js';
 import { localCommit } from './candidate.js';
 
 type ObjectFormat = 'sha1' | 'sha256';
@@ -38,11 +38,9 @@ function shellQuote(value: string): string {
 function git(cwd: string, ...args: string[]): string {
   const env = fixtureEnvironment();
   const full = ['-c', 'user.name=t', '-c', 'user.email=t@example.invalid', '-c', 'commit.gpgSign=false', '-c', 'gc.auto=0', ...args];
-  const fast = tryExecGitSyncInProcess(cwd, full, env);
-  if (fast !== undefined) return fast.trim();
-  return execFileSync('git', full, {
+  return (tryExecFixtureGitSync(cwd, full, env) ?? execFileSync('git', full, {
     cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], env,
-  }).trim();
+  })).trim();
 }
 
 const localCommitRemoteTpls = new Map<ObjectFormat, { readonly dir: string; readonly initial: string }>();
