@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
+import { accessSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -8560,6 +8560,15 @@ function tryCommitAllTrackedGeneralSync(
   return tryCommitGeneralStagedIndexSync(dirs, repoFmt, { ...options, amend: false });
 }
 
+function canChangeEntries(directory: string): boolean {
+  try {
+    accessSync(directory, constants.W_OK | constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function canReplacePaths(
   worktreeRoot: string,
   oldPaths: Iterable<string>,
@@ -8570,7 +8579,7 @@ function canReplacePaths(
   const inspect = (path: string): Stats | undefined => lstatSync(join(worktreeRoot, path), { throwIfNoEntry: false });
   const droppedParents = new Set([...dropped].flatMap((path) => parentsOf(path)));
   const willBeEmptied = (dir: string): boolean => {
-    if (!droppedParents.has(dir)) return false;
+    if (!droppedParents.has(dir) || !canChangeEntries(join(worktreeRoot, dir))) return false;
     const entries = readdirSync(join(worktreeRoot, dir), { withFileTypes: true });
     return entries.length > 0 && entries.every((entry) => {
       const path = `${dir}/${entry.name}`;
@@ -8587,7 +8596,8 @@ function canReplacePaths(
     }
     if (dropped.has(path)) return true;
     const st = inspect(path);
-    return st === undefined || st.isFile() || (st.isDirectory() && willBeEmptied(path));
+    return st === undefined || st.isFile()
+      || (st.isDirectory() && canChangeEntries(join(worktreeRoot, dirname(path))) && willBeEmptied(path));
   };
   return [...dropped, ...nextPaths.keys()].every((path) => isSafe(path));
 }
