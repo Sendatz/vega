@@ -828,9 +828,11 @@ export function resolveLocalGitDirs(
   return Promise.resolve(resolveLocalGitDirsSync(worktreeRoot));
 }
 
+type LocalGitDirs = NonNullable<Awaited<ReturnType<typeof resolveLocalGitDirs>>>;
+
 function resolveLocalGitDirsFromCwdSync(
   cwd: string,
-): { readonly gitDir: string; readonly commonDir: string } | undefined {
+): LocalGitDirs | undefined {
   const direct = resolveLocalGitDirsSync(cwd);
   if (direct !== undefined || hasGitEnvOverride()) return direct;
   let cur: string;
@@ -851,7 +853,7 @@ function resolveLocalGitDirsFromCwdSync(
 
 function resolveLocalGitDirsFromCwd(
   cwd: string,
-): Promise<{ readonly gitDir: string; readonly commonDir: string } | undefined> {
+): Promise<LocalGitDirs | undefined> {
   return Promise.resolve(resolveLocalGitDirsFromCwdSync(cwd));
 }
 
@@ -888,7 +890,7 @@ function hasBenignGitConfigEnv(env: NodeJS.ProcessEnv = ambientEnv()): boolean {
   return true;
 }
 
-const syncTurnCommonDirState = new Map<string, {
+interface GitCommonDirState {
   readonly objectsDirs: readonly string[] | undefined;
   readonly hasReplaceRefs: boolean;
   readonly objectFormat: 'sha1' | 'sha256' | undefined;
@@ -898,7 +900,9 @@ const syncTurnCommonDirState = new Map<string, {
   hasPackedRefs?: boolean;
   hasShallow?: boolean;
   hasRemotesDir?: boolean;
-}>();
+}
+
+const syncTurnCommonDirState = new Map<string, GitCommonDirState>();
 let syncTurnClearScheduled = false;
 let cliTurnScopeDepth = 0;
 let gitWorktreeMutationEpoch = 0;
@@ -957,17 +961,7 @@ function scheduleSyncTurnGitCacheClear(): void {
   }).unref();
 }
 
-function getSyncTurnCommonDirState(commonDir: string): {
-  readonly objectsDirs: readonly string[] | undefined;
-  readonly hasReplaceRefs: boolean;
-  readonly objectFormat: 'sha1' | 'sha256' | undefined;
-  readonly rawConfig: string;
-  readonly hasInfoDir: boolean;
-  readonly excludeIsBlank: boolean;
-  hasPackedRefs?: boolean;
-  hasShallow?: boolean;
-  hasRemotesDir?: boolean;
-} {
+function getSyncTurnCommonDirState(commonDir: string): GitCommonDirState {
   const existing = syncTurnCommonDirState.get(commonDir);
   if (existing !== undefined) return existing;
   scheduleSyncTurnGitCacheClear();
@@ -1984,7 +1978,7 @@ function hasAttributesAbove(worktreeRoot: string, relPath: string): boolean {
   return relPath.split('/').some((_, depth, parts) => existsSync(join(worktreeRoot, ...parts.slice(0, depth), '.gitattributes')));
 }
 
-function needsWindowsAttributes(dirs: { readonly gitDir: string; readonly commonDir: string }, worktreeRoot: string, targets: readonly string[], tracked: readonly string[] = []): boolean {
+function needsWindowsAttributes(dirs: LocalGitDirs, worktreeRoot: string, targets: readonly string[], tracked: readonly string[] = []): boolean {
   return process.platform === 'win32' && (!inspectWorktreeConfigSafetySync(dirs, ambientEnv(), true).safeForCleanCheck
     || tracked.some((path) => basename(path) === '.gitattributes') || targets.some((path) => hasAttributesAbove(worktreeRoot, path)));
 }
@@ -2094,14 +2088,14 @@ function parseDircV2RegularEntries(source: Buffer): Map<string, DiskFileEntry> |
 }
 
 function inspectWorktreeConfigSafety(
-  dirs: { readonly gitDir: string; readonly commonDir: string },
+  dirs: LocalGitDirs,
   env: NodeJS.ProcessEnv,
 ): Promise<{ readonly safeForCleanCheck: boolean; readonly safeForUntrackedList: boolean }> {
   return Promise.resolve(inspectWorktreeConfigSafetySync(dirs, env));
 }
 
 function inspectSmallWorktreeDiskAndIndexSync(worktreeRoot: string): {
-  readonly dirs: { readonly gitDir: string; readonly commonDir: string };
+  readonly dirs: LocalGitDirs;
   readonly diskTreeHex: string;
   readonly diskFiles: ReadonlyMap<string, DiskFileEntry>;
   readonly indexEntries: ReadonlyMap<string, DiskFileEntry>;
@@ -3867,15 +3861,15 @@ interface CachedLocalGitDirs {
   readonly mtimeNs: bigint;
   readonly size: bigint;
   readonly isLinkedFile: boolean;
-  readonly dirs: { readonly gitDir: string; readonly commonDir: string };
+  readonly dirs: LocalGitDirs;
 }
 
 const localGitDirsCache = new Map<string, CachedLocalGitDirs>();
-const syncTurnLocalDirsCache = new Map<string, { readonly gitDir: string; readonly commonDir: string } | null>();
+const syncTurnLocalDirsCache = new Map<string, LocalGitDirs | null>();
 
 function resolveLocalGitDirsSync(
   worktreeRoot: string,
-): { readonly gitDir: string; readonly commonDir: string } | undefined {
+): LocalGitDirs | undefined {
   if (hasGitEnvOverride()) return undefined;
   const turnHit = syncTurnLocalDirsCache.get(worktreeRoot);
   if (turnHit !== undefined) return turnHit ?? undefined;
@@ -4910,7 +4904,7 @@ function parseDircV2RawEntrySlices(source: Buffer): Map<string, Buffer> | undefi
 
 async function tryStageRegularFilesInProcess(
   worktreeRoot: string,
-  dirs: { readonly gitDir: string; readonly commonDir: string },
+  dirs: LocalGitDirs,
   relPaths: readonly string[],
 ): Promise<boolean> {
   const localCfg = await readFile(join(dirs.commonDir, 'config'), 'utf8').catch(() => '');
@@ -5042,7 +5036,7 @@ function buildTreePayloadsFromEntries(
 }
 
 function tryCommitStagedIndexLooseSync(
-  dirs: { readonly gitDir: string; readonly commonDir: string },
+  dirs: LocalGitDirs,
   options: {
     readonly message: string;
     readonly allowEmpty: boolean;
@@ -5715,7 +5709,7 @@ function inspectUserIgnoreSync(env: NodeJS.ProcessEnv, allowPlainInclude = false
 }
 
 function inspectWorktreeConfigSafetySync(
-  dirs: { readonly gitDir: string; readonly commonDir: string },
+  dirs: LocalGitDirs,
   env: NodeJS.ProcessEnv,
   allowSha256 = false,
   ignoreContentFilters = false,
@@ -5767,7 +5761,7 @@ function inspectWorktreeConfigSafetySync(
   };
 }
 
-function tryStageAllSync(worktreeRoot: string, dirs: { readonly gitDir: string; readonly commonDir: string }, env: NodeJS.ProcessEnv): boolean {
+function tryStageAllSync(worktreeRoot: string, dirs: LocalGitDirs, env: NodeJS.ProcessEnv): boolean {
   let localCfg = '';
   try {
     localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8');
@@ -5817,7 +5811,7 @@ function tryStageAllSync(worktreeRoot: string, dirs: { readonly gitDir: string; 
 
 function tryStageRegularFilesSync(
   worktreeRoot: string,
-  dirs: { readonly gitDir: string; readonly commonDir: string },
+  dirs: LocalGitDirs,
   relPaths: readonly string[],
   env: NodeJS.ProcessEnv,
   listings: DirListings,
@@ -5934,7 +5928,7 @@ function isSafeLocalConfigMutation(key: string, value: string): boolean {
 
 function isCleanWorktreeAtHeadSync(
   worktreeRoot: string,
-  dirs: { readonly gitDir: string; readonly commonDir: string },
+  dirs: LocalGitDirs,
   headSha: string,
   env: NodeJS.ProcessEnv,
 ): { readonly headTree: string; readonly diskFiles: ReadonlyMap<string, DiskFileEntry> } | undefined {
@@ -5963,7 +5957,7 @@ function isCleanWorktreeAtHeadSync(
 }
 
 function mayBeHeldByAnotherWorktree(
-  dirs: { readonly gitDir: string; readonly commonDir: string },
+  dirs: LocalGitDirs,
   branch: string,
 ): boolean {
   const otherGitDirs = dirs.gitDir === dirs.commonDir ? [] : [dirs.commonDir];
@@ -6219,7 +6213,7 @@ function tryFastCheckoutOrSwitchSync(
 
 function applyCleanTreeTransitionSync(
   canonicalCwd: string,
-  dirs: { readonly gitDir: string; readonly commonDir: string },
+  dirs: LocalGitDirs,
   objectsDirs: readonly string[],
   targetTree: string,
   cleanInfo: { readonly diskFiles: ReadonlyMap<string, DiskFileEntry> },
@@ -8286,7 +8280,7 @@ function buildGeneralTreePayloadsSync(
 }
 
 function tryCommitGeneralStagedIndexSync(
-  dirs: { readonly gitDir: string; readonly commonDir: string },
+  dirs: LocalGitDirs,
   repoFmt: 'sha1' | 'sha256',
   options: {
     readonly message: string;
@@ -8414,7 +8408,7 @@ function hashDiskItemSync(
 
 function tryCommitAllTrackedGeneralSync(
   worktreeRoot: string,
-  dirs: { readonly gitDir: string; readonly commonDir: string },
+  dirs: LocalGitDirs,
   repoFmt: 'sha1' | 'sha256',
   options: {
     readonly message: string;
@@ -8462,8 +8456,8 @@ function flattenLooseGeneralTreeSync(
   objectsDirs: readonly string[],
   treeOid: string,
   _repoFmt: 'sha1' | 'sha256',
-): Map<string, { readonly mode: number; readonly oid: Buffer }> | undefined {
-  const out = new Map<string, { readonly mode: number; readonly oid: Buffer }>();
+): Map<string, DiskFileEntry> | undefined {
+  const out = new Map<string, DiskFileEntry>();
   let visited = 0;
   const walk = (oid: string, prefix: string): boolean => {
     visited += 1;
@@ -8493,7 +8487,7 @@ function flattenLooseGeneralTreeSync(
 
 function trySwitchCleanLooseTreeGeneralSync(
   canonicalCwd: string,
-  dirs: { readonly gitDir: string; readonly commonDir: string },
+  dirs: LocalGitDirs,
   currentHeadSha: string,
   detach: boolean,
   targetArg: string | undefined,
@@ -8607,7 +8601,7 @@ function trySwitchCleanLooseTreeGeneralSync(
 
 function tryWriteExtendedSnapshotTreeAndIndexSync(
   worktreeRoot: string,
-  dirs: { readonly gitDir: string; readonly commonDir: string },
+  dirs: LocalGitDirs,
   localCfg: string,
   rawIndex: Buffer | null,
   indexOutPath: string | undefined,
@@ -9069,7 +9063,7 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
     return undefined;
   }
 
-  let headFiles = new Map<string, { readonly mode: number; readonly oid: Buffer }>();
+  let headFiles = new Map<string, DiskFileEntry>();
   if (headSha !== null) {
     const headTree = readLooseCommitTreeInDirs(objectsDirs, headSha);
     if (headTree === undefined) return undefined;
@@ -9108,7 +9102,7 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
     }
   }
 
-  const diskFiles = new Map<string, { readonly mode: number; readonly oid: Buffer }>();
+  const diskFiles = new Map<string, DiskFileEntry>();
   let visited = 0;
   let aborted = false;
   const walkDisk = (dirPath: string, prefix: string, isRoot: boolean): void => {
@@ -9166,8 +9160,8 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
     return '100644';
   };
   const sameItem = (
-    a: { readonly mode: number; readonly oid: Buffer } | undefined,
-    b: { readonly mode: number; readonly oid: Buffer } | undefined,
+    a: DiskFileEntry | undefined,
+    b: DiskFileEntry | undefined,
   ): boolean => a !== undefined && b !== undefined && a.mode === b.mode && a.oid.equals(b.oid);
 
   const allPaths = [...new Set([...headFiles.keys(), ...stageZero.keys(), ...conflictStages.keys(), ...diskFiles.keys()])]
@@ -9299,7 +9293,7 @@ function tryRevParseColonTargetSync(cwd: string, target: string): string | undef
 
 function tryExtendedAddSync(
   worktreeRoot: string,
-  dirs: { readonly gitDir: string; readonly commonDir: string },
+  dirs: LocalGitDirs,
   addArgs: readonly string[],
   env: NodeJS.ProcessEnv,
   listings: DirListings,
@@ -9547,8 +9541,8 @@ function tryMergeTwoLooseFlatTreesSync(
   shaA: string,
   shaB: string,
   explicitBaseSha?: string,
-): { readonly kind: 'clean'; readonly treeSha: string; readonly flat: ReadonlyMap<string, { readonly mode: number; readonly oid: Buffer }> }
-  | { readonly kind: 'conflict'; readonly path: string; readonly base: { readonly mode: number; readonly oid: Buffer }; readonly ours: { readonly mode: number; readonly oid: Buffer }; readonly theirs: { readonly mode: number; readonly oid: Buffer } }
+): { readonly kind: 'clean'; readonly treeSha: string; readonly flat: ReadonlyMap<string, DiskFileEntry> }
+  | { readonly kind: 'conflict'; readonly path: string; readonly base: DiskFileEntry; readonly ours: DiskFileEntry; readonly theirs: DiskFileEntry }
   | undefined {
   let baseSha: string | undefined = explicitBaseSha;
   if (baseSha === undefined) {
@@ -9600,12 +9594,12 @@ function tryMergeTwoLooseFlatTreesSync(
   }
 
   const same = (
-    x: { readonly mode: number; readonly oid: Buffer } | undefined,
-    y: { readonly mode: number; readonly oid: Buffer } | undefined,
+    x: DiskFileEntry | undefined,
+    y: DiskFileEntry | undefined,
   ): boolean => x !== undefined && y !== undefined && x.mode === y.mode && x.oid.equals(y.oid);
 
   const pairRenames = (
-    side: ReadonlyMap<string, { readonly mode: number; readonly oid: Buffer }>,
+    side: ReadonlyMap<string, DiskFileEntry>,
   ): { readonly baseToSide: Map<string, string>; readonly usedAdds: Set<string> } | undefined => {
     const delByKey = new Map<string, string[]>();
     for (const [p, e] of mapBase) {
@@ -9637,7 +9631,7 @@ function tryMergeTwoLooseFlatTreesSync(
   const renB = pairRenames(mapB);
   if (renA === undefined || renB === undefined) return undefined;
 
-  const merged = new Map<string, { readonly mode: number; readonly oid: Buffer }>();
+  const merged = new Map<string, DiskFileEntry>();
   for (const [basePath, baseEntry] of mapBase) {
     const pA = mapA.has(basePath) ? basePath : renA.baseToSide.get(basePath);
     const pB = mapB.has(basePath) ? basePath : renB.baseToSide.get(basePath);
@@ -9655,7 +9649,7 @@ function tryMergeTwoLooseFlatTreesSync(
     else if (pB === basePath) finalPath = pA;
     else return undefined;
 
-    let finalEntry: { readonly mode: number; readonly oid: Buffer } | undefined;
+    let finalEntry: DiskFileEntry | undefined;
     if (!same(eA, eB) && !same(eA, baseEntry) && !same(eB, baseEntry)) {
       if (eA.mode === baseEntry.mode && eB.mode === baseEntry.mode) {
         const baseBytes = readLooseBlobBytesInDirs(objectsDirs, baseEntry.oid.toString('hex'));
@@ -10329,7 +10323,7 @@ function tryExecExtendedWave8GitSubcommandSync(
       }
     }
     if (targetEntries.length > 64) return undefined;
-    let headFlat: ReadonlyMap<string, { readonly mode: number; readonly oid: Buffer }> | undefined;
+    let headFlat: ReadonlyMap<string, DiskFileEntry> | undefined;
     if (!force) {
       const headSha = tryResolveLooseCommitSync(canonicalCwd, 'HEAD');
       const headTree = headSha === undefined ? undefined : readLooseCommitTreeInDirs(objectsDirs, headSha);
@@ -11027,7 +11021,7 @@ function findAllLooseMergeBasesInDirsSync(
 
 function classifySimpleRefSync(
   cwd: string,
-  dirs: { readonly gitDir: string; readonly commonDir: string },
+  dirs: LocalGitDirs,
   ref: string,
 ): { readonly kind: 'resolved'; readonly sha: string } | { readonly kind: 'missing' } | undefined {
   if (!ref || ref.includes(':') || ref.includes('^') || ref.includes('~') || ref.includes('@{') || ref.includes('..')) {
