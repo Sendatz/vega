@@ -1329,6 +1329,11 @@ function localExcludesMayApply(dirs: LocalGitDirs, freshConfig: string | undefin
   }
 }
 
+function once(check: () => boolean): () => boolean {
+  let result: boolean | undefined;
+  return () => (result ??= check());
+}
+
 function detectRepoObjectFormatSync(commonDir: string): 'sha1' | 'sha256' | undefined {
   return getSyncTurnCommonDirState(commonDir).objectFormat;
 }
@@ -1930,6 +1935,7 @@ interface DiskTreeWalkState {
   aborted: boolean;
   readonly files: Map<string, DiskFileEntry>;
   readonly tracked: ReadonlyMap<string, DiskFileEntry>;
+  readonly rejectsUntracked: () => boolean;
 }
 
 const realpath = async (path: string): Promise<string> => realpathSync(path);
@@ -2051,7 +2057,7 @@ function computeDiskTreeOid(dirPath: string, prefix: string, isRoot: boolean, st
         return null;
       }
       state.filesSeen += 1;
-      if (state.filesSeen > 64 || st.size > 524_288) {
+      if (state.filesSeen > 64 || st.size > 524_288 || (!state.tracked.has(relPath) && state.rejectsUntracked())) {
         state.aborted = true;
         return null;
       }
@@ -2141,7 +2147,13 @@ function inspectSmallWorktreeDiskAndIndexSync(worktreeRoot: string): {
   }
   const indexEntries = rawIndex === null ? new Map<string, DiskFileEntry>() : parseDircV2RegularEntries(rawIndex);
   if (indexEntries === undefined) return undefined;
-  const state: DiskTreeWalkState = { filesSeen: 0, aborted: false, files: new Map(), tracked: indexEntries };
+  const state: DiskTreeWalkState = {
+    filesSeen: 0,
+    aborted: false,
+    files: new Map(),
+    tracked: indexEntries,
+    rejectsUntracked: once(() => !safety.safeForUntrackedList || localExcludesMayApply(dirs, freshConfig())),
+  };
   const diskOid = computeDiskTreeOid(worktreeRoot, '', true, state);
   if (state.aborted || diskOid === null) return undefined;
   let indexMatchesDisk = indexEntries.size === state.files.size;
@@ -2156,8 +2168,6 @@ function inspectSmallWorktreeDiskAndIndexSync(worktreeRoot: string): {
   }
   if (env.GIT_INDEX_FILE !== undefined && !indexMatchesDisk) return undefined;
   if (!indexMatchesDisk && !safety.safeForUntrackedList) return undefined;
-  const hasUntracked = !indexMatchesDisk && [...state.files.keys()].some((relPath) => !indexEntries.has(relPath));
-  if (hasUntracked && localExcludesMayApply(dirs, freshConfig())) return undefined;
   return {
     dirs,
     diskTreeHex: diskOid.toString('hex'),
@@ -5972,7 +5982,9 @@ function isCleanWorktreeAtHeadSync(
     indexEntries = new Map();
   }
   if (indexEntries === undefined) return undefined;
-  const state: DiskTreeWalkState = { filesSeen: 0, aborted: false, files: new Map(), tracked: indexEntries };
+  const state: DiskTreeWalkState = {
+    filesSeen: 0, aborted: false, files: new Map(), tracked: indexEntries, rejectsUntracked: () => true,
+  };
   const diskOid = computeDiskTreeOid(worktreeRoot, '', true, state);
   if (state.aborted || diskOid === null || diskOid.toString('hex') !== headTree || indexEntries.size !== state.files.size) {
     return undefined;
@@ -8834,6 +8846,7 @@ function tryComputeSimpleFilteredDirtyScopeSync(
   const baseFiles = flattenLooseRegularTreeInDirs(objectsDirs, baseTree);
   if (baseFiles === undefined) return undefined;
   const diskFiles = new Map<string, { readonly mode: number; readonly bytes: Buffer }>();
+  const rejectsUntracked = once(() => localExcludesMayApply(dirs, localCfg));
   let filesSeen = 0;
   let aborted = false;
   const isIgnored = (rel: string, isDir: boolean): boolean => {
@@ -8870,12 +8883,15 @@ function tryComputeSimpleFilteredDirtyScopeSync(
         try {
           st = lstatSync(full);
           if (!st.isFile() || st.size > 16_384) { aborted = true; return; }
+          if (!cachedPaths.has(rel)) {
+            if (isIgnored(rel, false)) continue;
+            if (rejectsUntracked()) { aborted = true; return; }
+          }
           bytes = readFileSync(full);
         } catch {
           aborted = true;
           return;
         }
-        if (!cachedPaths.has(rel) && isIgnored(rel, false)) continue;
         diskFiles.set(rel, { mode: isDiskExecutable(st.mode, cachedModes.get(rel)) ? 0o100755 : 0o100644, bytes });
       } else {
         aborted = true;
@@ -8885,7 +8901,6 @@ function tryComputeSimpleFilteredDirtyScopeSync(
   };
   walk(canonicalRoot, '', true);
   if (aborted) return undefined;
-  if ([...diskFiles.keys()].some((relPath) => !cachedPaths.has(relPath)) && localExcludesMayApply(dirs, localCfg)) return undefined;
   const allPaths = [...new Set([...baseFiles.keys(), ...diskFiles.keys()])].sort();
   const changedFiles: string[] = [];
   const changedLines = new Map<string, LineRange[]>();
@@ -9151,6 +9166,7 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
   }
 
   const diskFiles = new Map<string, DiskFileEntry>();
+  const rejectsUntracked = once(() => inspectUserIgnoreSync(env) !== 'absent' || localExcludesMayApply(dirs, freshConfig()));
   let visited = 0;
   let aborted = false;
   const walkDisk = (dirPath: string, prefix: string, isRoot: boolean): void => {
@@ -9179,6 +9195,7 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
         walkDisk(full, rel, false);
         if (aborted) return;
       } else if (st.isFile() || st.isSymbolicLink()) {
+        if (!stageZero.has(rel) && !conflictStages.has(rel) && rejectsUntracked()) { aborted = true; return; }
         const hashed = hashDiskItemSync(full, repoFmt, (stageZero.get(rel) ?? conflictStages.get(rel)?.get(2))?.mode, st);
         if (hashed === undefined) { aborted = true; return; }
         diskFiles.set(rel, { mode: hashed.mode, oid: hashed.oid });
@@ -9261,9 +9278,6 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
       untrackedRecords.push(`? ${relPath}\0`);
     }
   }
-
-  if (untrackedRecords.length > 0
-    && (inspectUserIgnoreSync(env) !== 'absent' || localExcludesMayApply(dirs, freshConfig()))) return undefined;
 
   const headOidHeader = headSha ?? '(initial)';
   return `# branch.oid ${headOidHeader}\0# branch.head ${branchHeader}\0${trackedRecords.join('')}${untrackedRecords.join('')}`;
