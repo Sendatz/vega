@@ -1,5 +1,6 @@
 import { lstatSync, opendirSync, readlinkSync, realpathSync, type Stats } from 'node:fs';
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from 'node:path';
+import { isFileFallbackName } from '../core/report-file-name.js';
 import { matchesPrintedLabel } from './printed-label.js';
 
 export interface TestWorkspace {
@@ -100,9 +101,7 @@ function isFileWithin(roots: Roots, path: string): boolean {
   return stats?.isFile() ?? false;
 }
 
-export function isFileFallbackName(name: string): boolean {
-  return /\.(?:cjs|mjs|js|cts|mts|ts|jsx|tsx)$/i.test(name.trim());
-}
+export { isFileFallbackName };
 
 function isDirectoryWithoutLinks(root: string, directory: string): boolean {
   if (!isInside(root, directory)) return false;

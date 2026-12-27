@@ -149,3 +149,41 @@ test('keeps the separate result reasons for callers without a manifest', () => {
   }
   assert.equal(reasonFor({ regression: other, acceptance: other }), 'invalid test names');
 });
+
+test('holds a file-shaped test name in either role before reading sources', async () => {
+  const extensions = ['cjs', 'mjs', 'js', 'cts', 'mts', 'ts', 'jsx', 'tsx'];
+  const titles = [
+    ...extensions.flatMap((extension) => [`spec/calc.test.${extension}`, `adds numbers in calc.${extension}`]),
+    'calc.MJS',
+    'Calc.Test.TsX',
+    '.js',
+    '保存した値.ts',
+  ];
+  for (const title of titles) {
+    for (const role of roles) await holdsUnread('test-names-ambiguous', manifestFor(namesFor(role, title)));
+  }
+  await holdsUnread('test-names-ambiguous', manifestFor({ regression: 'calc.mjs', acceptance: 'signed.ts' }));
+});
+
+test('keeps near-miss file names ready and earlier problems first', async () => {
+  const titles = [
+    'calc.jsx:4', 'calc.ts.bak', 'calc.json', 'calc.js#123', 'calc.js #123',
+    'calc.mjs adds numbers', 'calcjs', 'calc.js.', 'calc.mtsx', 'calc. ts',
+  ];
+  for (const role of roles) {
+    for (const title of titles) {
+      const { result, reads } = await prepare(manifestFor(namesFor(role, title)));
+      assert.equal(result.kind === 'ready' ? result.plan[role].name : result.reason, title);
+      assert.equal(reads, 2);
+    }
+    const manifest = manifestFor(namesFor(role, 'calc.mjs'));
+    await holdsUnread('manifest-malformed', { ...manifest, version: 2 });
+    await holdsUnread('identity-mismatch', { ...manifest, headSha: 'd'.repeat(40) });
+    await holdsUnread('command-mismatch', { ...manifest, command: ['node'] });
+    await holdsUnread('isolation-mismatch', { ...manifest, isolated: false });
+    await holdsUnread('paths-ambiguous', { ...manifest, helper: { ...manifest.helper, path: 'CALC.mjs' } });
+    for (const title of ['calc\t.mjs', 'calc.mjs ', ' calc.mjs']) {
+      await holdsUnread('file-invalid', manifestFor(namesFor(role, title)));
+    }
+  }
+});
