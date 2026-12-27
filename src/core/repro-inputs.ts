@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { parseUniqueObservationJson } from './observation-json.js';
+import { isFileFallbackName } from './report-file-name.js';
 
 export interface ReproTarget {
   readonly baseSha: string;
@@ -140,7 +141,9 @@ export function planReproInputs(
   const acceptance = readTest(manifest.acceptance);
   if (!implementation || !helper || !regression || !acceptance) return hold('file-invalid');
   if (isAmbiguous([implementation, helper, regression, acceptance].map((file) => file.path))) return hold('paths-ambiguous');
-  if (regression.name === acceptance.name || isAmbiguousTapName(regression.name) || isAmbiguousTapName(acceptance.name)) {
+  const names = [regression.name, acceptance.name];
+  if (regression.name === acceptance.name
+    || names.some((name) => isAmbiguousTapName(name) || isFileFallbackName(name))) {
     return hold('test-names-ambiguous');
   }
 
