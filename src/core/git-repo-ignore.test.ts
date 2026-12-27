@@ -109,6 +109,35 @@ test('repository exclusions added within one turn leave untracked work to native
   assert.equal(existsSync(indexOut), false);
 });
 
+test('explicit nested tracked edits are left to native Git when repository exclusions change within one turn', (t) => {
+  const { root, repo, config, base, run } = makeFixture(t);
+  const add = (...args: string[]) => run((path) => tryExecGitSyncInProcess(path, ['add', ...args]));
+  for (const path of [ignored, visible]) rmSync(join(repo, path));
+  place(join(root, 'rules'), 'a/\n');
+  place(join(repo, tracked), 'two\n');
+  place(join(repo, '.git', 'config.worktree'), excluding);
+  const before = stored(repo);
+  enterGitCliTurnScope();
+  try {
+    for (const edit of ['[core] excludesFile = ../rules\n', excluding, perWorktree]) {
+      place(config, `${base}#${'x'.repeat(edit.length - 2)}\n`);
+      assert.equal(run(status), ` M ${tracked}\n`, edit);
+      place(config, `${base}${edit}`);
+      assert.equal(add('--', tracked), undefined, edit);
+      assert.deepEqual(stored(repo), before, edit);
+    }
+    assert.equal(add('--', 'a'), undefined, 'folder');
+    assert.deepEqual(stored(repo), before, 'folder');
+    assert.equal(add('-f', '--', tracked), '', 'force');
+    place(join(repo, tracked), 'three\n');
+    place(config, base);
+    assert.equal(add('-A', '--', tracked), '', 'ordinary settings');
+    assert.equal(run(status), `M  ${tracked}\n`);
+  } finally {
+    leaveGitCliTurnScope();
+  }
+});
+
 test('tracked edits stay visible in process under repository exclusions', async (t) => {
   const { repo, config, base, run } = makeFixture(t);
   for (const path of [ignored, visible]) rmSync(join(repo, path));

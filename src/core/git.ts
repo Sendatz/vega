@@ -9559,8 +9559,11 @@ function tryExtendedAddSync(
     stageTarget(cleaned, cleaned !== rawSpec);
     if (aborted) return undefined;
   }
-  const addsUntracked = !force && [...byPath.keys()].some((path) => !trackedFiles.has(path) && !gitlinks.has(path));
-  if (addsUntracked && mayExcludeUntracked(dirs)) return undefined;
+  const needsExclusions = !force && (
+    specs.some((spec) => spec !== '.' && (spec.includes('/') || !trackedFiles.has(spec)))
+    || [...byPath.keys()].some((path) => !trackedFiles.has(path) && !gitlinks.has(path))
+  );
+  if (needsExclusions && mayExcludeUntracked(dirs)) return undefined;
   try {
     for (const p of payloads) writeLooseSha1ObjectSync(dirs.commonDir, p, repoFmt);
   } catch {
