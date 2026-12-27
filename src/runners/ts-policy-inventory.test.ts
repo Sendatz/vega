@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { resolveCachePaths } from '../core/cache.js';
+import { execFixtureGit } from '../core/git-setup.test.fixture.js';
 import { execGit } from '../core/git.js';
 import { detectWorkspaceRoots } from '../core/stack-detector.js';
 import { runTsJsPolicyAudit } from './ts-js.js';
@@ -29,7 +30,7 @@ async function project(context: TestContext, git = true): Promise<string> {
   context.after(() => rm(directory, { recursive: true, force: true }));
   const root = join(directory, 'target project é');
   await mkdir(root);
-  if (git) await execGit(root, ['init', '--quiet']);
+  if (git) execFixtureGit(root, ['init', '--quiet']);
   return root;
 }
 
@@ -94,7 +95,7 @@ test('inferred roots include files of a checked out submodule', async (context) 
   const root = await project(context);
   const nested = join(root, 'src', 'shared');
   await mkdir(nested, { recursive: true });
-  await execGit(nested, ['init', '--quiet']);
+  execFixtureGit(nested, ['init', '--quiet']);
   await put(nested, 'library.ts');
   await execGit(nested, ['add', '.']);
   await execGit(nested, ['-c', 'user.name=fixture', '-c', 'user.email=fixture@invalid', 'commit', '--quiet', '-m', 'fixture']);
@@ -139,7 +140,7 @@ test('a submodule reached through a linked parent directory is skipped unread', 
   await mkdir(join(outside, 'shared', '.git'), { recursive: true });
   await put(root, 'src/main.ts');
   const commit = '1'.repeat(40);
-  await execGit(root, ['update-index', '--add', '--cacheinfo', `160000,${commit},vendor/shared`]);
+  execFixtureGit(root, ['update-index', '--add', '--cacheinfo', `160000,${commit},vendor/shared`]);
   await symlink(outside, join(root, 'vendor'));
   assert.deepEqual(await audit(root), ['src/main.ts']);
 });

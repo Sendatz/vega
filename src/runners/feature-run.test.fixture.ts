@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { execFixtureGit } from '../core/git-setup.test.fixture.js';
 import { execGit } from '../core/git.js';
 import type { FeatureMapEntry, VerifyDriverSpec } from '../types.js';
 
@@ -32,7 +33,7 @@ export async function fixture(t: TestContext, commands: Partial<VerifyDriverSpec
   const repoRoot = join(root, 'caller');
   const calls = join(root, 'calls');
   await mkdir(repoRoot);
-  await execGit(repoRoot, ['init', '--template=', '-b', 'main']);
+  execFixtureGit(repoRoot, ['init', '--template=', '-b', 'main']);
   await writeFile(join(repoRoot, 'exercise.cjs'), `
     const fs = require('node:fs');
     const env = process.env;

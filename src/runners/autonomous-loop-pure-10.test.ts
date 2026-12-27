@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import test, { after, before } from 'node:test';
 import { checkOutLinkCommit } from '../cli-test-runner.test.fixture.js';
 import { loadExtensionsConfig, resolveRepoExtensions } from '../core/extensions.js';
+import { execFixtureGit } from '../core/git-setup.test.fixture.js';
 import { execGit } from '../core/git.js';
 import { mergePolicyPacks } from '../core/policy-pack.js';
 import { prepareMission, runMission } from './mission.js';
@@ -21,7 +22,7 @@ test('reports required mission procedures missing when their files are unavailab
   const outside = join(cacheRoot, 'outside.md');
   await mkdir(packDir, { recursive: true });
   await writeFile(outside, 'Content outside both procedure roots.\n');
-  await execGit(repoRoot, ['config', 'core.symlinks', 'true']);
+  execFixtureGit(repoRoot, ['config', 'core.symlinks', 'true']);
   await symlink(outside, join(repoRoot, 'BUILD.md'));
   await symlink('..', join(packDir, 'redirect'));
   await execGit(repoRoot, ['add', 'BUILD.md']);

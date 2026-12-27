@@ -46,7 +46,8 @@ function contents(root: string): Map<string, string> {
   }));
 }
 
-async function withHooks(t: TestContext, hooks: readonly Hook[], run: () => Promise<boolean>): Promise<boolean> {
+async function assertHooksAbort(t: TestContext, hooks: readonly Hook[], run: () => Promise<boolean>): Promise<void> {
+  const reason = hooks.some((hook) => hook.interrupts) ? /^Interrupted write$/ : /^EEXIST\b/;
   const pending = new Set(hooks);
   const failures: unknown[] = [];
   const mocks = hooks.map((hook) => {
@@ -66,16 +67,15 @@ async function withHooks(t: TestContext, hooks: readonly Hook[], run: () => Prom
     });
   });
   syncBuiltinESMExports();
-  let added: boolean;
   try {
-    added = await run();
+    await assert.rejects(run, (error: unknown) => error instanceof Error && error.name === 'LinkedWorktreeWriteError'
+      && error.cause instanceof Error && reason.test(error.cause.message));
   } finally {
     for (const mocked of mocks) mocked.mock.restore();
     syncBuiltinESMExports();
   }
   assert.deepEqual(failures, []);
   assert.equal(pending.size, 0, 'every planned interruption must happen');
-  return added;
 }
 
 async function assertOnlyPeersRemain(t: TestContext, plan: (site: Site) => readonly Hook[]): Promise<void> {
@@ -100,7 +100,7 @@ async function assertOnlyPeersRemain(t: TestContext, plan: (site: Site) => reado
       inodes.set(path, inode(path));
     };
     const hooks = plan({ root, dest, branch: branchFile(topic), keep });
-    assert.equal(await withHooks(t, hooks, () => add(repo, dest, topic, sha)), false, name);
+    await assertHooksAbort(t, hooks, () => add(repo, dest, topic, sha));
     assert.deepEqual(contents(root), expected);
     for (const [path, original] of inodes) assert.equal(inode(path), original, path);
   }

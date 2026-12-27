@@ -18,11 +18,11 @@ test('creates Git worktrees under the cache and preserves dirty job files', asyn
   const repoRoot = join(root, 'repo');
   const cacheRoot = join(root, 'cache');
   await mkdir(repoRoot);
-  await execGit(repoRoot, ['init', '-b', 'main']);
+  execFixtureGit(repoRoot, ['init', '-b', 'main']);
   await writeFile(join(repoRoot, 'example.txt'), 'base');
   await execGit(repoRoot, ['add', '.']);
   await execGit(repoRoot, ['-c', 'user.name=Svega', '-c', 'user.email=svega@example.test', 'commit', '-m', 'Base']);
-  await execGit(repoRoot, ['tag', 'baseline']);
+  execFixtureGit(repoRoot, ['tag', 'baseline']);
   await writeFile(join(repoRoot, 'example.txt'), 'dirty source');
 
   await assert.rejects(createIsolatedWorktree({ repoRoot, cacheRoot, jobId: '../escape' }), /job ID/i);

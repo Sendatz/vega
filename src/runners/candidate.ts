@@ -7,7 +7,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { copyTemplateDirSync } from '../core/cache.js';
-import { isSystemGitActive, isUnsafeWindowsEntry } from '../core/git.js';
+import { isSystemGitActive, isUnsafeWindowsEntry, prefersNativeGit } from '../core/git.js';
 import { ambientEnv, withoutReceiptSigningKeys } from '../core/signing-env.js';
 
 export interface Candidate {
@@ -172,7 +172,7 @@ export async function matchesMergeGroup(input: {
 const candidateLooseObjectCache = new Map<string, { readonly size: number; readonly mtimeMs: number; readonly data: Buffer }>();
 
 function tryInflateLooseObject(objectsDirs: readonly string[], sha: string, expectedLen = 40): Buffer | undefined {
-  if (sha.length !== expectedLen || !/^[0-9a-f]+$/.test(sha)) return undefined;
+  if (prefersNativeGit() || sha.length !== expectedLen || !/^[0-9a-f]+$/.test(sha)) return undefined;
   for (const dir of objectsDirs) {
     const objPath = join(dir, sha.slice(0, 2), sha.slice(2));
     const st = statSync(objPath, { throwIfNoEntry: false });
@@ -582,7 +582,7 @@ function getSharedGitSkeleton(objectFormat: string): string | undefined {
 }
 
 async function createSharedRepository(directory: string, source: Source): Promise<void> {
-  const skeleton = getSharedGitSkeleton(source.objectFormat);
+  const skeleton = prefersNativeGit() ? undefined : getSharedGitSkeleton(source.objectFormat);
   if (skeleton !== undefined) {
     copyTemplateDirSync(skeleton, join(directory, '.git'));
   } else {
@@ -1289,7 +1289,7 @@ async function checkout(
   }
   const env = isolatedEnvironment();
   await git(directory, env, ['reset', '--hard', '--quiet']);
-  if (objectFormat === 'sha1') {
+  if (objectFormat === 'sha1' && !prefersNativeGit()) {
     const rawIndex = await readFile(join(directory, '.git', 'index')).catch(() => undefined);
     const fast = rawIndex === undefined ? undefined : tryParseCleanMaterializedCheckout(directory, rawIndex);
     if (fast !== undefined && fast.clean) {

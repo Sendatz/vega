@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { execGit, tryExecGitSyncInProcess } from './git.js';
+import { tryExecGitSyncInProcess, tryExecGitWriteInProcess } from './git.js';
 import { withAmbientEnv } from './signing-env.js';
 
 const env: NodeJS.ProcessEnv = {
@@ -17,7 +17,7 @@ test('local git config reads and appends match across entrypoints and refusals w
   const repo = realpathSync(mkdtempSync(join(tmpdir(), 'svega-local-config-')));
   t.after(() => rmSync(repo, { recursive: true, force: true }));
   const git = (...args: string[]) => tryExecGitSyncInProcess(repo, args, env);
-  const gitAsync = (...args: string[]) => withAmbientEnv(env, () => execGit(repo, args));
+  const gitAsync = (...args: string[]) => withAmbientEnv(env, () => tryExecGitWriteInProcess(repo, args));
   assert.notEqual(git('init', '-q', '-b', 'main'), undefined);
   const path = join(repo, '.git', 'config');
   const stored = () => readFileSync(path, 'utf8');
