@@ -33,7 +33,162 @@ const commandGroupOrder: readonly { readonly id: CommandGroup; readonly heading:
   { id: 'advanced', heading: 'Advanced' },
 ];
 
-const taskCommands = {
+const commands = {
+  init: {
+    usage: '[--pstack | --no-pstack] [--preset <strict|standard|off>] [--svega-bin <path>] [--dry-run] [--yes]',
+    options: { ...pstackOptions, preset: option, 'svega-bin': option, 'dry-run': flag, yes: flag },
+    summary: 'Set up Vega and install its integration in detected coding tools.',
+    group: 'setup',
+    primary: true,
+  },
+  doctor: {
+    usage: '[--pstack | --no-pstack] [--svega-bin <path>] [--base <ref>]',
+    options: { ...pstackOptions, 'svega-bin': option, base: option },
+    summary: 'Find problems with the installation or this repository’s settings.',
+    group: 'setup',
+    primary: true,
+  },
+  integrations: {
+    usage: '[install | remove] [--tool <name|all>] [--svega-bin <path>] [--dry-run]',
+    options: { tool: repeated, harness: repeated, uninstall: flag, 'svega-bin': option, 'dry-run': flag },
+    summary: 'Install or remove integrations for chosen coding tools.',
+    group: 'setup',
+  },
+  config: {
+    usage: 'show | set pstack <auto|on|off> | set policy-preset <strict|standard|off> | add-resolver <scheme> --command <cmd...> | remove-resolver <scheme>',
+    options: {},
+    summary: 'Show or change user settings.',
+    group: 'setup',
+  },
+  upgrade: {
+    usage: '[--apply] [--all-packs] [--skip-generated-rules] [--skip-integrations] [--svega-bin <path>] [--check-remote [--channel <github-main|npm-latest>]]',
+    options: {
+      apply: flag, 'all-packs': flag, 'skip-generated-rules': flag, 'no-bootstrap': flag,
+      'skip-integrations': flag, 'no-harnesses': flag, 'svega-bin': option,
+      'check-remote': flag, channel: option,
+    },
+    summary: 'Preview or apply updates to installed integrations and rule files.',
+    group: 'setup',
+  },
+  help: {
+    usage: '[<command>] [--all]',
+    options: { all: flag },
+    summary: 'Show commands and options.',
+    group: 'setup',
+  },
+  status: {
+    usage: '',
+    options: {},
+    summary: 'Show check settings, open tasks and the next step.',
+    group: 'repository',
+    primary: true,
+  },
+  context: {
+    usage: '[--pstack | --no-pstack] [--worker-launch <auto|direct|orca>]',
+    options: { ...pstackOptions, 'worker-launch': repeated },
+    summary: 'Print machine-readable repository settings and execution route.',
+    group: 'repository',
+  },
+  repositories: {
+    usage: 'show | init | add-org <org> | add-dir <dir> | exclude-dir <dir>',
+    options: {},
+    summary: 'Choose which organizations and folders Vega applies to.',
+    group: 'repository',
+  },
+  extensions: {
+    usage: 'list | suggest [--apply | --print-repo-config] | init | add-skill <id> <path> | add-workflow <id> --command <cmd> | add-convention <id> <path> | remove <id>',
+    options: {
+      apply: flag, 'print-repo-config': flag, 'emit-overlay': flag, command: option, path: option,
+      stage: option, description: option, 'repo-match': option, required: flag,
+    },
+    summary: 'Register repository instructions, procedures and conventions.',
+    group: 'repository',
+  },
+  check: {
+    usage: '[--base <ref>] [--files <file...>] [--full] [--preset <strict|standard|off>] [--agent-feedback]',
+    options: { base: option, files: repeated, full: flag, preset: option, 'agent-feedback': flag },
+    summary: 'Run static checks on the current changes.',
+    group: 'checks',
+    primary: true,
+  },
+  'audit-architecture': {
+    usage: '--policy <json-file> --base <rev> [--head <rev>]',
+    options: { policy: option, base: option, head: option },
+    summary: 'Audit architecture rules between two committed revisions.',
+    group: 'checks',
+  },
+  pack: {
+    usage: 'list | generate [--apply] [--include <id,...>] [--exclude <id,...>] [--id <rule-set-id>] [--no-baseline] [--skip-history] [--model-hints]\n'
+      + '       svega pack create <id> --scope <scope> [--match-repo <pattern>] [--extends <id>] [--out <dir>]\n'
+      + '       svega pack register <source> [--id <id>] [--scope <scope>] [--sha256 <hash>] [--header <K=env:VAR>] [--trust]\n'
+      + '       svega pack unregister <id> | validate <path> | show-active | bundle <dir> --out <file.tgz>\n'
+      + '       svega pack sync [<pack-id>] [--update-checksum] [--update-all-checksums] [--ttl-seconds <n>]\n'
+      + '       svega pack update <id-or-dir> --from <file|-> [--dry-run] [--force]\n'
+      + '       svega pack migrate [<id-or-dir>] [--apply] [--match-repo <org/name>] [--all]\n'
+      + '       svega pack add-pattern-check <id> --id <rule-id> --pattern <text> [--regex] [--files <glob>] --reason <text> [--fix <hint>] [--severity <error|warn>] [--finding-scope <mode>] [--locked]\n'
+      + '       svega pack synth-rule --id <rule-id> --pattern <text> --reason <text> [--regex] [--files <glob>] [--suggested-fix <hint>] [--severity <error|warn>] [--ratchet-mode <diff-lines|diff-files|baseline-fingerprint>] [--samples <path> [--promote <pack-dir>] [--cause <cause-id>] [--at <UTC>] [--no-record]]\n'
+      + '       svega pack backtests [--rule <rule-id>] [--cause <cause-id>]\n'
+      + '       svega pack record-fix --cause <cause-id> --layer <design|types|static-rules|runtime-checks|formal-models|review> --by <operator> --summary <text> [--rule <rule-id>] [--pr <n>] [--commit <sha>] [--at <UTC>]\n'
+      + '       svega pack fixes [--cause <cause-id>] [--layer <layer>]\n'
+      + '       svega pack test-restriction <path> (--command <cmd> | --write <file>)\n'
+      + '       svega pack export-shared <id> --to <team|org> [--out <dir-or-tgz>] [--id <new-id>] [--match-org <org>] [--match-repo <org/name>] [--include-checks-tests-and-verify]\n'
+      + '       svega pack find-recurring-issues [--lookback <n>] [--min-occurrences <n>] [--format <text|markdown>]\n'
+      + '       svega pack add-suggestions --rules-file <dir-or-file> [--ids <id1,id2>] [--lookback <n>] [--min-occurrences <n>] [--dry-run]\n'
+      + '       svega pack find-covered-instructions',
+    options: {
+      scope: option, extends: repeated, out: option, id: option, sha256: option, header: repeated,
+      'match-repo': repeated, 'match-org': repeated, trust: flag,
+      'update-all-checksums': flag, 'update-checksum': flag, from: option, force: flag, 'ttl-seconds': option, command: option, write: option,
+      apply: flag, all: flag, include: repeated, exclude: repeated, 'no-baseline': flag, 'skip-history': flag, 'no-mine': flag,
+      'model-hints': flag,
+      to: option, 'include-checks-tests-and-verify': flag, 'keep-executables': flag,
+      pattern: option, regex: flag, files: repeated, reason: option, message: option, fix: option,
+      'finding-scope': option, ratchet: option, severity: option, locked: flag,
+      lookback: option, 'min-occurrences': option, format: option, 'rules-file': option, pack: option, ids: option, 'dry-run': flag,
+      samples: option, promote: option, 'suggested-fix': option, 'ratchet-mode': option,
+      'no-record': flag, cause: option, rule: option, layer: option, by: option, at: option, summary: option, pr: option, commit: option,
+    },
+    summary: 'Create and manage rule packs for checks, tests and restricted operations.',
+    group: 'checks',
+    primary: true,
+  },
+  trust: {
+    usage: 'status | approve | revoke | add-source <pattern> | remove-source <pattern>',
+    options: {},
+    summary: 'Manage approvals to run commands from this repository or a rule source.',
+    group: 'checks',
+    primary: true,
+  },
+  test: {
+    usage: '--mode <name> [--isolated] [--file <file> | --affected [--base <ref>]] [--dry-run]',
+    options: { mode: option, isolated: flag, file: option, affected: flag, base: option, 'dry-run': flag },
+    summary: 'Run a configured test suite.',
+    group: 'checks',
+  },
+  'test-ui': {
+    usage: '[--config <path>] [--spec <filter>] [--dry-run]',
+    options: { config: option, spec: option, 'dry-run': flag },
+    summary: 'Run configured UI or custom verification.',
+    group: 'checks',
+  },
+  'check-api': {
+    usage: '[--spec <path>] [--api-cwd <dir>] [--route-extractor <cmd>] [--client-root <dir>] [--base <ref>] [--changed]',
+    options: { spec: option, 'api-cwd': option, 'route-extractor': option, 'client-root': option, base: option, changed: flag },
+    summary: 'Check API clients against OpenAPI and server routes.',
+    group: 'checks',
+  },
+  'check-model': {
+    usage: '[--dir <path>] [--spec <id> | --all] [--verify-mutants]',
+    options: { dir: repeated, spec: option, all: flag, 'verify-mutants': flag },
+    summary: 'Verify Quint models.',
+    group: 'checks',
+  },
+  baseline: {
+    usage: '[show | record] [--dry-run] [--base <ref>]',
+    options: { update: flag, 'dry-run': flag, base: option },
+    summary: 'Show or record saved existing findings.',
+    group: 'checks',
+  },
   task: {
     usage: 'add "<title>" [--bug | --change] [--expected-result <text>] [--owner <id>] [--harness <id>] [--model <full-id>] [--branch <name>] [--worktree <path>] [--base <ref>]\n'
       + '       svega task reproduce <id> [--accept-passing-base] [--timeout-ms <n>] -- <command...>\n'
@@ -191,4 +346,4 @@ const taskCommands = {
   },
 } satisfies Record<string, CommandDefinition>;
 
-export { commandGroupOrder, flag, globalOptions, option, pstackOptions, repeated, taskCommands, type CommandDefinition };
+export { commandGroupOrder, commands, globalOptions, option, type CommandDefinition };
