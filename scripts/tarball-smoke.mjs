@@ -7,6 +7,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { checkInstalledGit } from './git-contract.mjs';
 import { execNpm } from './npm-exec.mjs';
 import { superviseSmoke } from './smoke-process.mjs';
 
@@ -48,7 +49,9 @@ export async function runSmokeChecks(temp, explicitTarball) {
   });
 
   const installed = join(temp, 'installed');
-  const cli = join(installed, 'node_modules', '@sendatz', 'vega', 'bin', 'svega');
+  const packageRoot = join(installed, 'node_modules', '@sendatz', 'vega');
+  await checkInstalledGit(temp, packageRoot);
+  const cli = join(packageRoot, 'bin', 'svega');
   const sample = join(temp, 'sample');
   const cache = join(temp, 'cache');
   const home = join(temp, 'home');
