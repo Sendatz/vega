@@ -24,11 +24,6 @@ const cherryPick = ['cherry-pick'];
 const rebase = ['rebase', '-q'];
 const reset = ['reset', '-q', '--hard'];
 
-function assertSuccess(command: readonly string[], branch: string, result: string | undefined, label: string): void {
-  if (command === cherryPick) assert.match(result ?? '', new RegExp(`^\\[detached [0-9a-f]{7}\\] ${branch}\\n$`), label);
-  else assert.equal(result, '', label);
-}
-
 function makeFixture(t: TestContext, branches: readonly (keyof typeof targets)[]) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-worktree-mode-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -94,11 +89,23 @@ function makeFixture(t: TestContext, branches: readonly (keyof typeof targets)[]
       if (posix) assert.equal((lstatSync(full).mode & 0o100) !== 0, mode === '100755', `${label} ${name}`);
     }
   };
-  return { repo, git, base, topic, state, assertFiles };
+  const assertSuccess = (command: readonly string[], branch: string, result: string | undefined, label: string): void => {
+    if (command !== cherryPick) {
+      assert.equal(result, '', label);
+      return;
+    }
+    const [, id = '', subject] = /^\[.+ ([0-9a-f]{7,40})\] (.+)\n/.exec(result ?? '') ?? [];
+    assert.equal(subject, branch, label);
+    const tip = readFileSync(join(repo, '.git', 'refs', 'heads', 'topic'), 'utf8').trim();
+    assert.notEqual(tip, topic, label);
+    assert.equal(tip.slice(0, id.length), id, label);
+    assert.equal(readFileSync(join(repo, '.git', 'HEAD'), 'utf8'), 'ref: refs/heads/topic\n', label);
+  };
+  return { repo, git, base, topic, state, assertFiles, assertSuccess };
 }
 
 test('tree updates that flip an executable bit go to native Git unchanged where the disk stores that bit', (t) => {
-  const { git, topic, state, assertFiles } = makeFixture(t, ['gainMode', 'gainEdit', 'loseMode', 'loseEdit']);
+  const { git, topic, state, assertFiles, assertSuccess } = makeFixture(t, ['gainMode', 'gainEdit', 'loseMode', 'loseEdit']);
   const before = state();
   const cases = [
     [merge, 'gainMode'], [merge, 'loseEdit'],
@@ -121,7 +128,7 @@ test('tree updates that flip an executable bit go to native Git unchanged where 
 });
 
 test('tree updates that keep every executable bit still finish in process', (t) => {
-  const { repo, git, topic, assertFiles } = makeFixture(t, ['keep']);
+  const { repo, git, topic, assertFiles, assertSuccess } = makeFixture(t, ['keep']);
   for (const command of [merge, cherryPick, rebase]) {
     const label = `${command[0]} keep`;
     assertSuccess(command, 'keep', git(...command, 'keep'), label);
