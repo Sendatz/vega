@@ -277,7 +277,7 @@ async function tryExecGitReadOnlyInProcess(initialCwd: string, callerArgs: reado
   }
   if (sub === 'config' && args.length === 3 && args[1] === '--get-all' && args[2] === 'remote.origin.url') {
     const env = ambientEnv();
-    if (!hasGitEnvOverride() && hasBenignGitConfigEnv(env) && (env.GIT_CONFIG_NOSYSTEM === '1' || env.GIT_CONFIG_NOSYSTEM === 'true')) {
+    if (!hasGitEnvOverride() && hasBenignGitConfigEnv(env) && isSystemConfigDisabled(env)) {
       const dirs = resolveLocalGitDirsSync(cwd);
       if (dirs !== undefined && (dirs.gitDir === dirs.commonDir || statSync(join(dirs.gitDir, 'config.worktree'), { throwIfNoEntry: false }) === undefined)) {
         const home = env.HOME ?? homedir();
@@ -874,8 +874,19 @@ const benignConfigKeys: ReadonlySet<string> = new Set([
   'core.excludesfile', 'core.attributesfile', 'core.hookspath', 'commit.gpgsign', 'user.name', 'user.email',
 ]);
 
+function isSystemConfigDisabled(env: NodeJS.ProcessEnv): boolean {
+  return /^(?:1|true|yes|on)$/i.test(env.GIT_CONFIG_NOSYSTEM ?? '');
+}
+
+function isSystemConfigAmbiguous(env: NodeJS.ProcessEnv): boolean {
+  if (isSystemConfigDisabled(env)) return false;
+  if (!/^(?:0|false|no|off)?$/i.test(env.GIT_CONFIG_NOSYSTEM ?? '')) return true;
+  const path = env.GIT_CONFIG_SYSTEM ?? '';
+  return !isDisabledConfigPath(path) && (!isAbsolute(path) || /[\\/]\.\.(?:[\\/]|$)/.test(path));
+}
+
 function hasBenignGitConfigEnv(env: NodeJS.ProcessEnv = ambientEnv()): boolean {
-  if (env.GIT_CONFIG_PARAMETERS) return false;
+  if (env.GIT_CONFIG_PARAMETERS || isSystemConfigAmbiguous(env)) return false;
   if (!env.GIT_CONFIG_COUNT || env.GIT_CONFIG_COUNT === '0') return true;
   const count = Number(env.GIT_CONFIG_COUNT);
   if (!Number.isInteger(count) || count < 0 || count > 16) return false;
@@ -1666,7 +1677,7 @@ function configMayAffectOrigin(path: string): boolean {
 
 function sharedConfigMayAffectOrigin(env: NodeJS.ProcessEnv, homeDir: string): boolean {
   if (env.GIT_CONFIG) return true;
-  const systemPaths = /^(?:1|true|yes|on)$/i.test(env.GIT_CONFIG_NOSYSTEM ?? '')
+  const systemPaths = isSystemConfigDisabled(env)
     ? []
     : env.GIT_CONFIG_SYSTEM !== undefined
       ? [env.GIT_CONFIG_SYSTEM]
@@ -1901,7 +1912,7 @@ function userConfigPaths(
   worktreeRoot: string,
   env: NodeJS.ProcessEnv,
 ): { readonly userDir: string | undefined; readonly configs: readonly string[] } {
-  const systemDisabled = /^(?:1|true|yes|on)$/i.test(env.GIT_CONFIG_NOSYSTEM ?? '');
+  const systemDisabled = isSystemConfigDisabled(env);
   const home = attributesHome(env, systemDisabled);
   const userDir = env.XDG_CONFIG_HOME || (home === undefined ? undefined : `${home}/.config`);
   const configs: string[] = [];
@@ -4856,7 +4867,7 @@ const globalHooksOrGpgCache = new Map<string, { readonly mtimeMs: number; readon
 function inspectGlobalHooksOrGpgSync(env: NodeJS.ProcessEnv): { readonly hasHooksPath: boolean; readonly hasGpgSign: boolean } {
   const home = env.HOME ?? homedir();
   const files: string[] = [];
-  if (!env.GIT_CONFIG_NOSYSTEM || env.GIT_CONFIG_NOSYSTEM === '0' || env.GIT_CONFIG_NOSYSTEM === 'false') {
+  if (!isSystemConfigDisabled(env)) {
     const sysPath = env.GIT_CONFIG_SYSTEM ?? systemGitConfigPath();
     if (sysPath !== '/dev/null' && sysPath !== '') files.push(sysPath);
   }
@@ -5778,7 +5789,7 @@ function inspectUserIgnoreSync(env: NodeJS.ProcessEnv, allowPlainInclude = false
   if (!hasBenignGitConfigEnv(env) || (onWindows && hasMixedCaseConfigEnv(env))) return 'unsafe';
   const home = env.HOME ?? homedir();
   const configs: string[] = [];
-  if (!env.GIT_CONFIG_NOSYSTEM || env.GIT_CONFIG_NOSYSTEM === '0' || env.GIT_CONFIG_NOSYSTEM === 'false') {
+  if (!isSystemConfigDisabled(env)) {
     const systemConfig = env.GIT_CONFIG_SYSTEM ?? systemGitConfigPath();
     if (!isDisabledConfigPath(systemConfig)) configs.push(systemConfig);
   }
@@ -5949,7 +5960,7 @@ function inspectGlobalInitDefaultBranchSync(env: NodeJS.ProcessEnv): string | un
   if (env.GIT_CONFIG_GLOBAL === '/dev/null' && env.GIT_CONFIG_NOSYSTEM === '1') return 'master';
   const home = env.HOME ?? homedir();
   const files: string[] = [];
-  if (!env.GIT_CONFIG_NOSYSTEM || env.GIT_CONFIG_NOSYSTEM === '0' || env.GIT_CONFIG_NOSYSTEM === 'false') {
+  if (!isSystemConfigDisabled(env)) {
     const sysPath = env.GIT_CONFIG_SYSTEM ?? systemGitConfigPath();
     if (sysPath !== '/dev/null' && sysPath !== '') files.push(sysPath);
   }
