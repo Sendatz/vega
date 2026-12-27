@@ -347,7 +347,7 @@ Give the task ID to both `--run-id` and `--job-id`. `--attempt` is the number of
 
 </details>
 
-The implementer fixes the bug and commits the change on the printed branch (`svega/task-1`) in its worktree. Next, run the task checks:
+The implementer fixes the bug and commits the change on the printed branch (`svega/task-1`) in its worktree. Run the task checks in the same worktree.
 
 ```sh
 svega task run-checks task-1
