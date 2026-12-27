@@ -121,3 +121,49 @@ test('merges and replays store nothing before an oversized blob goes to native G
     assert.equal(git('reset', '-q', '--hard', topic), '', name);
   }
 });
+
+test('rebase stores nothing when a tree between two replayed commits passes 128 directories', (t) => {
+  const { repo, git, read, topic, objectPath, parentOf, state } = makeFixture(t);
+  const store = (type: string, body: Buffer): string => {
+    const payload = Buffer.concat([Buffer.from(`${type} ${body.length}\0`), body]);
+    const oid = createHash('sha1').update(payload).digest('hex');
+    mkdirSync(dirname(objectPath(oid)), { recursive: true });
+    writeFileSync(objectPath(oid), deflateSync(payload));
+    return oid;
+  };
+  const entry = (label: string, oid: string): Buffer => Buffer.concat([Buffer.from(`${label}\0`), Buffer.from(oid, 'hex')]);
+  const commitTree = (tree: string, parent: string): string => store('commit', Buffer.from(
+    `tree ${tree}\nparent ${parent}\nauthor test <test@example.invalid> 1 +0000\ncommitter test <test@example.invalid> 1 +0000\n\nstep\n`,
+  ));
+  const setBranch = (name: string, sha: string): void => writeFileSync(join(repo, '.git', 'refs', 'heads', name), `${sha}\n`);
+
+  const topicTree = /tree ([0-9a-f]{40})\n/.exec(inflateSync(readFileSync(objectPath(topic))).toString('utf8'))?.[1];
+  assert.ok(topicTree !== undefined);
+  const rawTree = inflateSync(readFileSync(objectPath(topicTree)));
+  const topicEntries = rawTree.subarray(rawTree.indexOf(0) + 1);
+  const withDirectory = (name: string, oid: string): string => store('tree', Buffer.concat([topicEntries, entry(`40000 ${name}`, oid)]));
+
+  let dirs63 = store('tree', entry('100644 f', createHash('sha1').update(blobPayload(localText)).digest('hex')));
+  for (let depth = 0; depth < 5; depth++) {
+    dirs63 = store('tree', Buffer.concat([entry('40000 a', dirs63), entry('40000 b', dirs63)]));
+  }
+  const dirs64 = store('tree', entry('40000 a', dirs63));
+  const upstream = commitTree(withDirectory('upstream', dirs63), topic);
+  setBranch('main', upstream);
+
+  for (const [total, localDirs] of [[129, dirs64], [128, dirs63]] as const) {
+    const added = commitTree(withDirectory('wide', localDirs), topic);
+    setBranch('topic', commitTree(topicTree, added));
+    clearSyncTurnGitCache();
+    const before = state();
+    const result = git('rebase', '-q', 'main');
+    if (total > 128) {
+      assert.equal(result, undefined);
+      assert.deepEqual(state(), before);
+    } else {
+      assert.equal(result, '');
+      assert.equal(parentOf(parentOf(read('.git/refs/heads/topic').trim())), upstream);
+      assert.equal(read('upstream/a/a/a/a/a/f'), localText);
+    }
+  }
+});

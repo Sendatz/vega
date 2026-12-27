@@ -2411,8 +2411,9 @@ function parseLooseTreeMapInDirs(
   treeOid: string,
   allowControlChars = false,
   allowGitlinks = false,
+  pendingTree?: Buffer,
 ): Map<string, { readonly mode: string; readonly oid: string }> | undefined {
-  const raw = tryReadLooseObjectFromDirs(objectsDirs, treeOid, 262_144);
+  const raw = pendingTree ?? tryReadLooseObjectFromDirs(objectsDirs, treeOid, 262_144);
   if (raw === undefined) return undefined;
   const nul = raw.indexOf(0);
   if (nul < 5 || raw.subarray(0, 5).toString('latin1') !== 'tree ') return undefined;
@@ -8529,13 +8530,16 @@ function flattenLooseGeneralTreeSync(
   objectsDirs: readonly string[],
   treeOid: string,
   _repoFmt: 'sha1' | 'sha256',
+  pending?: ReadonlyMap<string, Buffer>,
 ): Map<string, DiskFileEntry> | undefined {
   const out = new Map<string, DiskFileEntry>();
   let visited = 0;
   const walk = (oid: string, prefix: string): boolean => {
     visited += 1;
     if (visited > 128 || out.size > 128) return false;
-    const map = parseLooseTreeMapInDirs(objectsDirs, oid, true, true);
+    const pendingTree = pending?.get(oid);
+    if (pendingTree !== undefined && pendingTree.length > 262_144 && deflateSync(pendingTree).length > 262_144) return false;
+    const map = parseLooseTreeMapInDirs(objectsDirs, oid, true, true, pendingTree);
     if (map === undefined) return false;
     for (const [name, entry] of map) {
       if (isUnsafeWindowsEntry(name) || (process.platform === 'win32' && name === '.gitattributes')) return false;
@@ -10761,7 +10765,9 @@ function tryExecExtendedWave8GitSubcommandSync(
 
     const ts = Math.floor(Date.now() / 1000);
     let curParentSha = upstreamSha;
+    let replayedTreeSha: string | undefined;
     for (const step of toReplay) {
+      if (replayedTreeSha !== undefined && flattenLooseGeneralTreeSync(objectsDirs, replayedTreeSha, 'sha1', pending) === undefined) return undefined;
       const commitRaw = tryReadLooseObjectFromDirs(objectsDirs, step.sha);
       if (commitRaw === undefined) return undefined;
       const nul = commitRaw.indexOf(0);
@@ -10773,6 +10779,7 @@ function tryExecExtendedWave8GitSubcommandSync(
       const outcome = tryMergeTwoLooseFlatTreesSync(objectsDirs, 'sha1', curParentSha, step.sha, pending, step.parentSha, finalFlat);
       if (outcome?.kind !== 'clean') return undefined;
       finalFlat = outcome.flat;
+      replayedTreeSha = outcome.treeSha;
       let nextSha = step.sha;
       for (let bump = 0; bump < 2; bump++) {
         const commitBody = Buffer.from(
