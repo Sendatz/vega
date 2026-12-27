@@ -353,7 +353,7 @@ The implementer fixes the bug and commits the change on the printed branch (`sve
 svega task run-checks task-1
 ```
 
-Give the printed reviewer instructions to someone who did not write the fix. In that worktree, the reviewer confirms that the commit matches the printed `Head` and reads the whole change. Replace `BASE_COMMIT` with the printed `Base`.
+Give the printed reviewer instructions to someone who did not write the fix. Before testing, the reviewer confirms in that worktree that `git status --short` prints nothing and the commit matches the printed `Head`. They also read the whole change. Replace `BASE_COMMIT` with the printed `Base`.
 
 ```sh
 git status --short
@@ -362,30 +362,30 @@ git diff BASE_COMMIT HEAD
 node --test test/search.test.js
 ```
 
-The implementer can edit this test, so a passing run alone is not enough. A person must confirm that the test that failed before, including its helpers, still checks the empty search. The reviewer also uses a check that a person approved and the fix cannot change, such as trying two searches in the app. A search with no matches should work, and a search for `apple` should still list an existing `apple` item.
+The fix can change this test, so a pass is not enough. The reviewer reruns the original test and checks that it and its helpers still exercise the empty search. Keep a separate approved check where the fix cannot edit it. This check searches for `apple`, which has one known match. A person can verify both searches in the app. The empty search should show no results without an error, and `apple` should list its one match.
 
-Open a pull request from that branch if one does not exist. Before recording a pass, replace `123` with its number.
+If the branch has no pull request, open one. Replace `123` with its number and run these commands before recording.
 
 ```sh
 svega task status --json
 gh pr view 123 --json headRefOid
 ```
 
-For the item with `.id` `task-1`, `.pr` must be that number. Both `.gate.headSha` and `headRefOid` must be the tested commit. If anything differs or cannot be read, sort it out before recording.
+For the item with `.id` `task-1`, `.pr` must be that number. Both `.gate.headSha` and `headRefOid` must be the tested commit. If anything differs or cannot be read, stop and reconcile it before recording.
 
-If every check passed, record what you actually saw. The text below is only an example.
+Record a pass only after every check passes. Replace both quoted placeholders with what you observed.
 
 ```sh
-svega task record-review task-1 --pass --by reviewer --evidence "node --test test/search.test.js passed. In the app, a search with no matches worked and apple still listed apple." --summary "Empty and matching searches work."
+svega task record-review task-1 --pass --by reviewer --evidence "<what you ran and saw>" --summary "<your conclusion>"
 ```
 
-If a check failed, use `--fail` instead and describe the problem in `--evidence` and `--summary`. After recording a pass, inspect merge eligibility:
+If a check fails, use `--fail` instead and describe the problem in `--evidence` and `--summary`. After recording a pass, check whether the pull request can merge.
 
 ```sh
 svega task check-merge task-1
 ```
 
-For an optional example you can run from a source checkout, see [nine synthetic bug-fix cases](https://github.com/Sendatz/vega/blob/main/examples/repro-verification/USAGE.md) (not bundled with the package). In its results, `taskPassed` shows whether `svega task run-checks` passed, while `kind` is that example's own verdict from extra tests that `run-checks` does not run by default.
+From a source checkout, you can try [nine synthetic bug-fix cases](https://github.com/Sendatz/vega/blob/main/examples/repro-verification/USAGE.md) (not in the package), where `taskPassed` reports the `svega task run-checks` result and `kind` is the example's own verdict using extra tests.
 
 When the pull request is eligible and you explicitly choose to merge it, request the squash merge and inspect final task status:
 
