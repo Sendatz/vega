@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { accessSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
+import { closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, rmdirSync, statSync, symlinkSync, unlinkSync, writeFileSync, type BigIntStats, type Stats } from 'node:fs';
 import { lstat, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from 'node:path';
@@ -6034,101 +6034,6 @@ export function isCleanWorktreeAtHeadSync(
   return { headTree, diskFiles: state.files };
 }
 
-export function applyCleanTreeTransitionSync(
-  canonicalCwd: string,
-  dirs: LocalGitDirs,
-  objectsDirs: readonly string[],
-  targetTree: string,
-  cleanInfo: { readonly diskFiles: ReadonlyMap<string, DiskFileEntry> },
-  allowControlChars: boolean,
-): boolean {
-  if (userAttributesMayApply(canonicalCwd, dirs.commonDir)) return false;
-  const nextFiles: {
-    readonly relPath: string;
-    readonly pathBuf: Buffer;
-    readonly exec: boolean;
-    readonly oidBuf: Buffer;
-    readonly bytes: Buffer;
-  }[] = [];
-  const dirsToCreate: string[] = [];
-  let visited = 0;
-  const walk = (oid: string, prefix: string): boolean => {
-    visited += 1;
-    if (visited > 128 || nextFiles.length > 64) return false;
-    const map = parseLooseTreeMapInDirs(objectsDirs, oid, allowControlChars);
-    if (map === undefined) return false;
-    const seenLower = new Set<string>();
-    for (const [name, entry] of map) {
-      if (name === '.' || name === '..' || name === '.git' || name === '.gitignore' || name === '.gitattributes') return false;
-      if (isUnsafeWindowsEntry(name)) return false;
-      const lower = name.toLowerCase();
-      if (seenLower.has(lower)) return false;
-      seenLower.add(lower);
-      const rel = prefix === '' ? name : `${prefix}/${name}`;
-      if (entry.mode === '040000') {
-        dirsToCreate.push(rel);
-        if (!walk(entry.oid, rel)) return false;
-      } else if (entry.mode === '100644' || entry.mode === '100755') {
-        if (nextFiles.length >= 64) return false;
-        const bytes = readLooseBlobBytesInDirs(objectsDirs, entry.oid, 262_144);
-        if (bytes === undefined || bytes.length > 524_288) return false;
-        nextFiles.push({
-          relPath: rel,
-          pathBuf: Buffer.from(rel, 'utf8'),
-          exec: entry.mode === '100755',
-          oidBuf: Buffer.from(entry.oid, 'hex'),
-          bytes,
-        });
-      } else {
-        return false;
-      }
-    }
-    return true;
-  };
-  if (!walk(targetTree, '')) return false;
-  const nextPathSet = new Set(nextFiles.map((f) => f.relPath));
-  const nextDirSet = new Set(dirsToCreate);
-  for (const oldPath of cleanInfo.diskFiles.keys()) {
-    if (nextDirSet.has(oldPath)) return false;
-  }
-  for (const f of nextFiles) {
-    let p = dirname(f.relPath);
-    while (p !== '.' && p !== '') {
-      if (cleanInfo.diskFiles.has(p) && nextPathSet.has(p)) return false;
-      p = dirname(p);
-    }
-  }
-  nextFiles.sort((a, b) => Buffer.compare(a.pathBuf, b.pathBuf));
-  try {
-    if (!canReplacePaths(canonicalCwd, cleanInfo.diskFiles.keys(), nextPathSet)) return false;
-    for (const oldPath of cleanInfo.diskFiles.keys()) {
-      if (!nextPathSet.has(oldPath)) {
-        unlinkSync(join(canonicalCwd, oldPath));
-        removeEmptyParentsSync(canonicalCwd, oldPath);
-      }
-    }
-    for (const d of dirsToCreate) {
-      mkdirSync(join(canonicalCwd, d), { recursive: true });
-    }
-    const entryBuffers: Buffer[] = [];
-    for (const file of nextFiles) {
-      const fullPath = join(canonicalCwd, file.relPath);
-      const prev = cleanInfo.diskFiles.get(file.relPath);
-      const targetMode = file.exec ? 0o100755 : 0o100644;
-      if (prev === undefined || prev.mode !== targetMode || !prev.oid.equals(file.oidBuf)) {
-        if (prev !== undefined && prev.mode !== targetMode) unlinkSync(fullPath);
-        writeFileSync(fullPath, file.bytes, { mode: file.exec ? 0o755 : 0o644 });
-      }
-      const st = lstatSync(fullPath, { bigint: true });
-      entryBuffers.push(encodeStattedIndexEntry(st, targetMode, file.oidBuf, file.pathBuf, 20));
-    }
-    writeFileSync(join(dirs.gitDir, 'index'), Buffer.concat(serializeIndexV2(entryBuffers, 'sha1')));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 function tryAddLinkedWorktreeSync(
   repoRoot: string,
   worktreePath: string,
@@ -8081,81 +7986,6 @@ function tryCommitAllTrackedGeneralSync(
   return tryCommitGeneralStagedIndexSync(dirs, repoFmt, {
     ...options, amend: false, pending: { entries: nextEntries, payloads, worktreeRoot },
   });
-}
-
-function canChangeEntries(directory: string): boolean {
-  try {
-    accessSync(directory, constants.W_OK | constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function canReplacePaths(
-  worktreeRoot: string,
-  oldPaths: Iterable<string>,
-  nextPaths: { has(path: string): boolean; keys(): Iterable<string> },
-): boolean {
-  const dropped = new Set([...oldPaths].filter((path) => !nextPaths.has(path)));
-  const directories = new Set<string>();
-  const inspect = (path: string): Stats | undefined => lstatSync(join(worktreeRoot, path), { throwIfNoEntry: false });
-  const droppedParents = new Set([...dropped].flatMap((path) => parentsOf(path)));
-  const willBeEmptied = (dir: string): boolean => {
-    if (!droppedParents.has(dir) || !canChangeEntries(join(worktreeRoot, dir))) return false;
-    const entries = readdirSync(join(worktreeRoot, dir), { withFileTypes: true });
-    return entries.length > 0 && entries.every((entry) => {
-      const path = `${dir}/${entry.name}`;
-      return entry.isDirectory() ? willBeEmptied(path) : dropped.has(path);
-    });
-  };
-  const isSafe = (path: string): boolean => {
-    for (const parent of parentsOf(path)) {
-      if (directories.has(parent)) continue;
-      const st = inspect(parent);
-      if (st === undefined) return true;
-      if (!st.isDirectory()) return st.isFile() && dropped.has(parent) && !dropped.has(path);
-      directories.add(parent);
-    }
-    if (dropped.has(path)) return true;
-    const st = inspect(path);
-    return st === undefined || st.isFile()
-      || (st.isDirectory() && canChangeEntries(join(worktreeRoot, dirname(path))) && willBeEmptied(path));
-  };
-  return [...dropped, ...nextPaths.keys()].every((path) => isSafe(path));
-}
-
-export function canUpdateLooseFiles(
-  worktreeRoot: string,
-  objectsDirs: readonly string[],
-  oldPaths: Iterable<string>,
-  files: ReadonlyMap<string, DiskFileEntry>,
-  pending: ReadonlyMap<string, Buffer> = new Map(),
-): boolean {
-  if (!canReplacePaths(worktreeRoot, oldPaths, files)) return false;
-  for (const [relPath, entry] of files) {
-    const st = process.platform === 'win32' ? undefined : lstatSync(join(worktreeRoot, relPath), { throwIfNoEntry: false });
-    if (st?.isFile() && ((st.mode & 0o100) !== 0) !== (entry.mode === 0o100755)) return false;
-    const hex = entry.oid.toString('hex');
-    if (readLooseBlobBytesInDirs(objectsDirs, hex, 262_144) !== undefined) continue;
-    if (!pending.has(hex) || objectsDirs.some((dir) => existsSync(join(dir, hex.slice(0, 2), hex.slice(2))))) return false;
-  }
-  return true;
-}
-
-export function removeEmptyParentsSync(worktreeRoot: string, relPath: string): void {
-  let parentRel = dirname(relPath);
-  while (parentRel !== '.' && parentRel !== '') {
-    const absParent = join(worktreeRoot, parentRel);
-    if (lstatSync(absParent).isSymbolicLink()) return;
-    try {
-      rmdirSync(absParent);
-    } catch (error) {
-      if (/^(?:EACCES|EBUSY|EEXIST|ENOTEMPTY|EPERM)$/.test((error as NodeJS.ErrnoException | undefined)?.code ?? '')) return;
-      throw error;
-    }
-    parentRel = dirname(parentRel);
-  }
 }
 
 export function flattenLooseGeneralTreeSync(
