@@ -8452,6 +8452,25 @@ function tryCommitAllTrackedGeneralSync(
   return tryCommitGeneralStagedIndexSync(dirs, repoFmt, { ...options, amend: false });
 }
 
+function writeLooseTreeFilesAndIndexSync(
+  worktreeRoot: string,
+  objectsDirs: readonly string[],
+  files: ReadonlyMap<string, DiskFileEntry>,
+  indexPath: string,
+  repoFmt: 'sha1' | 'sha256',
+): boolean {
+  const nextIdx: GeneralIndexEntry[] = [];
+  for (const [relPath, entry] of files) {
+    const fullPath = join(worktreeRoot, relPath);
+    mkdirSync(dirname(fullPath), { recursive: true });
+    const bytes = readLooseBlobBytesInDirs(objectsDirs, entry.oid.toString('hex'), 262_144);
+    if (bytes === undefined) return false;
+    writeFileSync(fullPath, bytes, { mode: entry.mode === 0o100755 ? 0o755 : 0o644 });
+    nextIdx.push({ path: relPath, pathBuf: Buffer.from(relPath, 'utf8'), mode: entry.mode, stage: 0, oid: entry.oid });
+  }
+  return writeGeneralDircV2Index(indexPath, nextIdx, repoFmt, worktreeRoot);
+}
+
 function flattenLooseGeneralTreeSync(
   objectsDirs: readonly string[],
   treeOid: string,
@@ -8582,16 +8601,7 @@ function trySwitchCleanLooseTreeGeneralSync(
         }
       }
     }
-    const nextIdx: GeneralIndexEntry[] = [];
-    for (const [relPath, entry] of targetFlat) {
-      const fullPath = join(canonicalCwd, relPath);
-      mkdirSync(dirname(fullPath), { recursive: true });
-      const bytes = readLooseBlobBytesInDirs(objectsDirs, entry.oid.toString('hex'), 262_144);
-      if (bytes === undefined) return undefined;
-      writeFileSync(fullPath, bytes, { mode: entry.mode === 0o100755 ? 0o755 : 0o644 });
-      nextIdx.push({ path: relPath, pathBuf: Buffer.from(relPath, 'utf8'), mode: entry.mode, stage: 0, oid: entry.oid });
-    }
-    if (!writeGeneralDircV2Index(indexPath, nextIdx, repoFmt, canonicalCwd)) return undefined;
+    if (!writeLooseTreeFilesAndIndexSync(canonicalCwd, objectsDirs, targetFlat, indexPath, repoFmt)) return undefined;
     writeFileSync(join(dirs.gitDir, 'HEAD'), nextHeadContent);
     return '';
   } catch {
@@ -10106,16 +10116,7 @@ function tryExecExtendedWave8GitSubcommandSync(
               if (lstatSync(fullOld, { throwIfNoEntry: false }) !== undefined) unlinkSync(fullOld);
             }
           }
-          const nextIdx: GeneralIndexEntry[] = [];
-          for (const [relPath, entry] of otherFlat) {
-            const full = join(canonicalCwd, relPath);
-            mkdirSync(dirname(full), { recursive: true });
-            const bytes = readLooseBlobBytesInDirs(objectsDirs, entry.oid.toString('hex'), 262_144);
-            if (bytes === undefined) return undefined;
-            writeFileSync(full, bytes, { mode: entry.mode === 0o100755 ? 0o755 : 0o644 });
-            nextIdx.push({ path: relPath, pathBuf: Buffer.from(relPath, 'utf8'), mode: entry.mode, stage: 0, oid: entry.oid });
-          }
-          if (!writeGeneralDircV2Index(join(dirs.gitDir, 'index'), nextIdx, repoFmt, canonicalCwd)) return undefined;
+          if (!writeLooseTreeFilesAndIndexSync(canonicalCwd, objectsDirs, otherFlat, join(dirs.gitDir, 'index'), repoFmt)) return undefined;
           mkdirSync(dirname(refFile), { recursive: true });
           writeFileSync(refFile, `${otherSha}\n`);
           return quiet ? '' : 'Fast-forward\n';
@@ -10166,16 +10167,7 @@ function tryExecExtendedWave8GitSubcommandSync(
           if (lstatSync(fullOld, { throwIfNoEntry: false }) !== undefined) unlinkSync(fullOld);
         }
       }
-      const nextIdx: GeneralIndexEntry[] = [];
-      for (const [relPath, entry] of outcome.flat) {
-        const full = join(canonicalCwd, relPath);
-        mkdirSync(dirname(full), { recursive: true });
-        const bytes = readLooseBlobBytesInDirs(objectsDirs, entry.oid.toString('hex'), 262_144);
-        if (bytes === undefined) return undefined;
-        writeFileSync(full, bytes, { mode: entry.mode === 0o100755 ? 0o755 : 0o644 });
-        nextIdx.push({ path: relPath, pathBuf: Buffer.from(relPath, 'utf8'), mode: entry.mode, stage: 0, oid: entry.oid });
-      }
-      if (!writeGeneralDircV2Index(join(dirs.gitDir, 'index'), nextIdx, repoFmt, canonicalCwd)) return undefined;
+      if (!writeLooseTreeFilesAndIndexSync(canonicalCwd, objectsDirs, outcome.flat, join(dirs.gitDir, 'index'), repoFmt)) return undefined;
       mkdirSync(dirname(refFile), { recursive: true });
       writeFileSync(refFile, `${commitSha}\n`);
       return quiet ? '' : 'Merge made by the \'ort\' strategy.\n';
@@ -10249,16 +10241,7 @@ function tryExecExtendedWave8GitSubcommandSync(
           if (lstatSync(fullOld, { throwIfNoEntry: false }) !== undefined) unlinkSync(fullOld);
         }
       }
-      const nextIdx: GeneralIndexEntry[] = [];
-      for (const [relPath, entry] of outcome.flat) {
-        const full = join(canonicalCwd, relPath);
-        mkdirSync(dirname(full), { recursive: true });
-        const bytes = readLooseBlobBytesInDirs(objectsDirs, entry.oid.toString('hex'), 262_144);
-        if (bytes === undefined) return undefined;
-        writeFileSync(full, bytes, { mode: entry.mode === 0o100755 ? 0o755 : 0o644 });
-        nextIdx.push({ path: relPath, pathBuf: Buffer.from(relPath, 'utf8'), mode: entry.mode, stage: 0, oid: entry.oid });
-      }
-      if (!writeGeneralDircV2Index(join(dirs.gitDir, 'index'), nextIdx, 'sha1', canonicalCwd)) return undefined;
+      if (!writeLooseTreeFilesAndIndexSync(canonicalCwd, objectsDirs, outcome.flat, join(dirs.gitDir, 'index'), 'sha1')) return undefined;
       mkdirSync(dirname(refFile), { recursive: true });
       writeFileSync(refFile, `${commitSha}\n`);
       return quiet ? '' : `[detached ${commitSha.slice(0, 7)}] ${msg.split('\n')[0] ?? ''}\n`;
@@ -10620,16 +10603,7 @@ function tryExecExtendedWave8GitSubcommandSync(
           }
         }
       }
-      const nextIdx: GeneralIndexEntry[] = [];
-      for (const [relPath, entry] of targetFlat) {
-        const full = join(canonicalCwd, relPath);
-        mkdirSync(dirname(full), { recursive: true });
-        const bytes = readLooseBlobBytesInDirs(objectsDirs, entry.oid.toString('hex'), 262_144);
-        if (bytes === undefined) return undefined;
-        writeFileSync(full, bytes, { mode: entry.mode === 0o100755 ? 0o755 : 0o644 });
-        nextIdx.push({ path: relPath, pathBuf: Buffer.from(relPath, 'utf8'), mode: entry.mode, stage: 0, oid: entry.oid });
-      }
-      if (!writeGeneralDircV2Index(indexPath, nextIdx, repoFmt, canonicalCwd)) return undefined;
+      if (!writeLooseTreeFilesAndIndexSync(canonicalCwd, objectsDirs, targetFlat, indexPath, repoFmt)) return undefined;
       if (statSync(join(dirs.gitDir, 'MERGE_HEAD'), { throwIfNoEntry: false }) !== undefined) {
         unlinkSync(join(dirs.gitDir, 'MERGE_HEAD'));
       }
@@ -10736,16 +10710,7 @@ function tryExecExtendedWave8GitSubcommandSync(
           unlinkSync(join(canonicalCwd, oldPath));
         }
       }
-      const nextIdx: GeneralIndexEntry[] = [];
-      for (const [relPath, entry] of finalFlat) {
-        const full = join(canonicalCwd, relPath);
-        mkdirSync(dirname(full), { recursive: true });
-        const bytes = readLooseBlobBytesInDirs(objectsDirs, entry.oid.toString('hex'), 262_144);
-        if (bytes === undefined) return undefined;
-        writeFileSync(full, bytes, { mode: entry.mode === 0o100755 ? 0o755 : 0o644 });
-        nextIdx.push({ path: relPath, pathBuf: Buffer.from(relPath, 'utf8'), mode: entry.mode, stage: 0, oid: entry.oid });
-      }
-      if (!writeGeneralDircV2Index(join(dirs.gitDir, 'index'), nextIdx, 'sha1', canonicalCwd)) return undefined;
+      if (!writeLooseTreeFilesAndIndexSync(canonicalCwd, objectsDirs, finalFlat, join(dirs.gitDir, 'index'), 'sha1')) return undefined;
       writeFileSync(refFile, `${curParentSha}\n`);
       return '';
     } catch {
