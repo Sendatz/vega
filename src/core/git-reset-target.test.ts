@@ -94,6 +94,13 @@ test('a hard reset with no target or an unambiguous one still finishes beside a 
     assert.equal(read('HEAD'), 'kept\n', label);
     assert.equal(read('topic.txt'), 'kept\n', label);
   }
+  const besideFile = 'reset nested/branch beside a file named nested';
+  write('nested', 'kept\n');
+  write('.git/refs/heads/topic', `${tip}\n`);
+  editLocally();
+  assert.equal(git(...reset, 'nested/branch'), '', besideFile);
+  assertAt(base, besideFile);
+  assert.equal(read('nested'), 'kept\n', besideFile);
 });
 
 test('a hard reset with a separator goes to native Git unchanged', (t) => {

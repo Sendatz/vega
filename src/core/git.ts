@@ -10698,7 +10698,9 @@ function tryExecExtendedWave8GitSubcommandSync(
     if (targetArg !== undefined) {
       try {
         if (lstatSync(join(canonicalCwd, targetArg), { throwIfNoEntry: false }) !== undefined) return undefined;
-      } catch { return undefined; }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOTDIR') return undefined;
+      }
     }
     const currentTree = readLooseCommitTreeInDirs(objectsDirs, currentHeadSha);
     const targetTree = readLooseCommitTreeInDirs(objectsDirs, resolvedTarget);
