@@ -15,7 +15,7 @@ The example refuses arguments, and it refuses a Vega cache inside this checkout.
 
 ## Read the result
 
-The command prints one JSON document. It exits 0 only when `matched` is true, 1 when an observation differs, and 2 when it refuses to start. If SIGINT or SIGTERM stops it during a case, it prints no JSON and exits 130 or 143.
+The command prints one JSON document. It exits 0 only when `matched` is true, 1 when an observation differs, and 2 when it refuses to start. If SIGINT or SIGTERM stops it during a case, it prints no JSON and exits 130 or 143. If it cannot remove a case directory, it prints no JSON and exits 1, or 130 or 143 if one of those signals also arrived.
 
 | Cases | Expected `kind` | Expected `failed` |
 | --- | --- | --- |
@@ -33,7 +33,7 @@ The command prints one JSON document. It exits 0 only when `matched` is true, 1 
 
 The cases come from [cases.mjs](cases.mjs) and the reviewed outcomes from [expected.json](expected.json). The expected outcomes are read only after all cases have run. The test command, file paths, Git identity and dates are also fixed.
 
-Each case uses a new private directory under the Vega cache, with its own repository, home, configuration and cache. The directory is removed when the case ends.
+Each case uses a new private directory under the Vega cache, with its own repository, home, configuration and cache. The directory is removed when the case ends. If that removal fails, the example starts no other case and names the directory on stderr. It does not retry, so fix the cause and delete that directory yourself.
 
 After Ctrl-C (SIGINT) or SIGTERM, the example finishes the current case, removes that case's directory and starts no other case. This can take a while if a child process is slow, and repeating the signal does not speed it up. It never touches directories from other runs.
 

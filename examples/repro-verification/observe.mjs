@@ -249,18 +249,32 @@ async function observeCase(entry, root) {
   };
 }
 
+function removeCaseDirectory(root) {
+  try {
+    rmSync(root, { recursive: true, force: true });
+    return true;
+  } catch (error) {
+    const code = error?.code ?? 'unknown error';
+    process.stderr.write(`Could not remove this case directory (${code}). Delete it yourself: ${root}\n`);
+    return false;
+  }
+}
+
 async function exercise(entry, cacheRoot) {
+  let row;
+  let removed = true;
   try {
     const root = mkdtempSync(join(cacheRoot, 'repro-example-'));
     try {
-      return await observeCase(entry, root);
+      row = await observeCase(entry, root);
     } finally {
-      rmSync(root, { recursive: true, force: true });
+      removed = removeCaseDirectory(root);
     }
   } catch (error) {
     const reason = error instanceof Error ? error.message : String(error);
-    return { id: entry.id, label: entry.label, taskPassed: null, kind: 'hold', failed: [], reason };
+    row = { id: entry.id, label: entry.label, taskPassed: null, kind: 'hold', failed: [], reason };
   }
+  return { row, removed };
 }
 
 function matchesReview(rows) {
@@ -290,9 +304,11 @@ async function main() {
   for (const signal of Object.keys(interruptStatus)) process.on(signal, recordInterrupt);
   const rows = [];
   for (const entry of cases) {
-    rows.push(await exercise(entry, cacheRoot));
+    const { row, removed } = await exercise(entry, cacheRoot);
     await deliverPendingSignals();
     if (interrupted !== undefined) return interruptStatus[interrupted];
+    if (!removed) return 1;
+    rows.push(row);
   }
   for (const signal of Object.keys(interruptStatus)) process.off(signal, recordInterrupt);
   const matched = matchesReview(rows);
