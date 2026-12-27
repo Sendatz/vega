@@ -247,3 +247,30 @@ test('a cache root inside the project is refused, directly or through a link', a
   assert.deepEqual(readdirSync(inside), []);
   assert.deepEqual(signals.eventNames(), []);
 });
+
+test('a terminal hangup stops queued work and removes the run cache after active workers finish', async (t) => {
+  const { cacheRoot, signals, run } = fixture(t);
+  const holds = { a: gate(), b: gate() };
+  const kills: string[] = [];
+  const started: string[] = [];
+  let runCache = '';
+  const pending = run(['a', 'b', 'queued'], 2, async (item, cacheDir, track) => {
+    started.push(item);
+    runCache = cacheDir;
+    track({ kill: (signal) => { kills.push(`${item} ${signal}`); } });
+    await (item === 'a' ? holds.a : holds.b).opened;
+    return item;
+  });
+  signals.emit('SIGHUP', 'SIGHUP');
+  assert.deepEqual(kills, ['a SIGHUP', 'b SIGHUP']);
+  holds.a.open();
+  await drainPromises();
+  assert.equal(existsSync(runCache), true);
+  signals.emit('SIGINT', 'SIGINT');
+  assert.deepEqual(kills.slice(2), ['b SIGINT']);
+  holds.b.open();
+  assert.deepEqual(await pending, { results: ['a', 'b', undefined], interrupted: 'SIGHUP', failures: [] });
+  assert.deepEqual(started, ['a', 'b']);
+  assert.deepEqual(readdirSync(cacheRoot).sort(), callerEntries);
+  assert.deepEqual(signals.eventNames(), []);
+});

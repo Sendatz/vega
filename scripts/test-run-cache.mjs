@@ -2,7 +2,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { acquireTemporaryDirectory, errorText } from './temporary-directory.mjs';
 
-const INTERRUPTS = ['SIGINT', 'SIGTERM'];
+const INTERRUPTS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 
 function contains(parent, child) {
   const path = relative(parent, child);
