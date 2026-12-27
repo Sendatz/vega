@@ -15,7 +15,7 @@ The example refuses arguments, and it refuses a Vega cache inside this checkout.
 
 ## Read the result
 
-The command prints one JSON document. It exits 0 only when `matched` is true, 1 when an observation differs, and 2 when it refuses to start.
+The command prints one JSON document. It exits 0 only when `matched` is true, 1 when an observation differs, and 2 when it refuses to start. If SIGINT or SIGTERM stops it during a case, it prints no JSON and exits 130 or 143.
 
 | Cases | Expected `kind` | Expected `failed` |
 | --- | --- | --- |
@@ -33,7 +33,11 @@ The command prints one JSON document. It exits 0 only when `matched` is true, 1 
 
 The cases come from [cases.mjs](cases.mjs) and the reviewed outcomes from [expected.json](expected.json). The expected outcomes are read only after all cases have run. The test command, file paths, Git identity and dates are also fixed.
 
-Each case uses a new private directory under the Vega cache, with its own repository, home, configuration and cache. The directory is removed when the case ends. An interrupted run can leave a `repro-example-*` directory behind, which you can delete.
+Each case uses a new private directory under the Vega cache, with its own repository, home, configuration and cache. The directory is removed when the case ends.
+
+After Ctrl-C (SIGINT) or SIGTERM, the example finishes the current case, removes that case's directory and starts no other case. This can take a while if a child process is slow, and repeating the signal does not speed it up. It never touches directories from other runs.
+
+A hard stop, such as SIGKILL, a crash or a power loss, skips this cleanup. So does any other signal that ends the process, such as SIGHUP from a closed terminal. The `repro-example-*` directory then stays under the Vega cache. Delete it yourself once no run is using it.
 
 The example sets npm to offline mode, installs no packages, adds no Git remote and passes no credentials. It grants no trust and changes no permissions.
 
