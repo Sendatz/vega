@@ -12,7 +12,7 @@ import { assessPatchRisk } from './cli-patch-risk.js';
 import { createHash } from 'node:crypto';
 import type { ResolvedPolicySet, VerdictRecord } from './types.js';
 import { testedTreeChanged } from './runners/feature-tree-state.js';
-import { checkCandidateTestBudget, issueCandidateTestBudget } from './runners/test-budget-candidate.js';
+import { checkCandidateTestBudget, issueCandidateTestBudget, type CandidateTestBudgetOptions } from './runners/test-budget-candidate.js';
 import { checkVerifiedCandidate, issueVerifiedCandidate, type VerifiedCandidateOptions, type VerifiedCandidateResult } from './runners/verified-candidate.js';
 
 export type IssueRequest = FeatureReviewInput & { readonly cacheRoot: string; readonly trunkSha: string; readonly holdDir: string };
@@ -74,6 +74,27 @@ async function prepareReviewedCandidate<TPatch extends FeaturePatch>(
   return { deployment, options, patch, budgetOnly, recoveryDigest: budgetRecoveryDigest(snapshot.resolved) };
 }
 
+function candidateBudgetOptions(
+  input: Pick<IssueRequest, 'env'>,
+  prepared: { readonly options: VerifiedCandidateOptions; readonly patch: FeaturePatch },
+  policy: TestBudgetCandidatePolicy,
+): CandidateTestBudgetOptions {
+  return {
+    repoRoot: prepared.options.repoRoot,
+    cacheRoot: prepared.options.cacheRoot,
+    baseSha: prepared.options.baseSha,
+    headSha: prepared.options.headSha,
+    trunkSha: prepared.options.trunkSha,
+    ownerId: prepared.options.ownerId,
+    verifierId: prepared.options.verifierId,
+    ...(prepared.options.signingKey === undefined ? {} : { signingKey: prepared.options.signingKey }),
+    requireSignature: true,
+    policy,
+    isTrusted: prepared.patch.isTrusted,
+    env: input.env,
+  };
+}
+
 export async function issueReviewedCandidate(
   input: IssueRequest,
   loadPatch: (record: VerdictRecord) => Promise<FeaturePatch>,
@@ -83,18 +104,7 @@ export async function issueReviewedCandidate(
   if (prepared.budgetOnly && budgetPolicy !== undefined) {
     const budgetRes = await issueCandidateTestBudget({
       ...(prepared.recoveryDigest === undefined ? {} : { recoveryDigest: prepared.recoveryDigest }),
-      repoRoot: prepared.options.repoRoot,
-      cacheRoot: prepared.options.cacheRoot,
-      baseSha: prepared.options.baseSha,
-      headSha: prepared.options.headSha,
-      trunkSha: prepared.options.trunkSha,
-      ownerId: prepared.options.ownerId,
-      verifierId: prepared.options.verifierId,
-      ...(prepared.options.signingKey === undefined ? {} : { signingKey: prepared.options.signingKey }),
-      requireSignature: true,
-      policy: budgetPolicy,
-      isTrusted: prepared.patch.isTrusted,
-      env: input.env,
+      ...candidateBudgetOptions(input, prepared, budgetPolicy),
     });
     return {
       valid: budgetRes.valid,
@@ -113,20 +123,7 @@ export async function issueReviewedCandidate(
     return featureResult;
   }
 
-  const budgetRes = await issueCandidateTestBudget({
-    repoRoot: prepared.options.repoRoot,
-    cacheRoot: prepared.options.cacheRoot,
-    baseSha: prepared.options.baseSha,
-    headSha: prepared.options.headSha,
-    trunkSha: prepared.options.trunkSha,
-    ownerId: prepared.options.ownerId,
-    verifierId: prepared.options.verifierId,
-    ...(prepared.options.signingKey === undefined ? {} : { signingKey: prepared.options.signingKey }),
-    requireSignature: true,
-    policy: budgetPolicy,
-    isTrusted: prepared.patch.isTrusted,
-    env: input.env,
-  });
+  const budgetRes = await issueCandidateTestBudget(candidateBudgetOptions(input, prepared, budgetPolicy));
   if (!budgetRes.valid) {
     return {
       ...featureResult,
@@ -182,20 +179,7 @@ export async function checkReviewedCandidate(
 
   let verification: ReviewedCandidateOutcome;
   if (prepared.budgetOnly && budgetPolicy !== undefined) {
-    const budgetCheck = await checkCandidateTestBudget({
-      repoRoot: prepared.options.repoRoot,
-      cacheRoot: prepared.options.cacheRoot,
-      baseSha: prepared.options.baseSha,
-      headSha: prepared.options.headSha,
-      trunkSha: prepared.options.trunkSha,
-      ownerId: prepared.options.ownerId,
-      verifierId: prepared.options.verifierId,
-      ...(prepared.options.signingKey === undefined ? {} : { signingKey: prepared.options.signingKey }),
-      requireSignature: true,
-      policy: budgetPolicy,
-      isTrusted: prepared.patch.isTrusted,
-      env: input.env,
-    });
+    const budgetCheck = await checkCandidateTestBudget(candidateBudgetOptions(input, prepared, budgetPolicy));
     const recoveryCurrent = budgetCheck.receipt?.recoveryDigest === prepared.recoveryDigest;
     verification = {
       valid: budgetCheck.valid && recoveryCurrent,
@@ -216,20 +200,7 @@ export async function checkReviewedCandidate(
   } else {
     const featureVerification = await checkVerifiedCandidate(prepared.options, 'throw');
     if (budgetPolicy?.testBudget !== undefined) {
-      const budgetCheck = await checkCandidateTestBudget({
-        repoRoot: prepared.options.repoRoot,
-        cacheRoot: prepared.options.cacheRoot,
-        baseSha: prepared.options.baseSha,
-        headSha: prepared.options.headSha,
-        trunkSha: prepared.options.trunkSha,
-        ownerId: prepared.options.ownerId,
-        verifierId: prepared.options.verifierId,
-        ...(prepared.options.signingKey === undefined ? {} : { signingKey: prepared.options.signingKey }),
-        requireSignature: true,
-        policy: budgetPolicy,
-        isTrusted: prepared.patch.isTrusted,
-        env: input.env,
-      });
+      const budgetCheck = await checkCandidateTestBudget(candidateBudgetOptions(input, prepared, budgetPolicy));
       verification = budgetCheck.valid
         ? {
             ...featureVerification,
