@@ -2401,6 +2401,7 @@ function readinessFor(
   resolved: PolicyResolution,
   explicitPreset?: PolicyPreset,
   changedFiles?: readonly string[],
+  workspaceRoots?: readonly string[],
 ) {
   const effectivePreset = explicitPreset ?? resolved.policy.policyPreset;
   const packs: ReadinessPack[] = resolved.entries.map((entry) => ({
@@ -2414,7 +2415,7 @@ function readinessFor(
   return inspectReadiness({
     worktreeRoot: repo.root,
     stack: repo.stack,
-    workspaceRoots: detectWorkspaceRoots(repo.root),
+    workspaceRoots: workspaceRoots ?? detectWorkspaceRoots(repo.root),
     policyPreset: effectivePreset,
     executables: readinessExecutables(repo, resolved),
     packs,
@@ -2657,7 +2658,7 @@ async function runGate(args: Invocation, cwd: string, base: string, full = false
   }
 
   await appendGateLog(cachePaths.evidenceDir, { ...report, timestamp: new Date().toISOString() });
-  return { report, repo, resolved, effectivePreset, changedFiles: scope.changedFiles };
+  return { report, repo, resolved, effectivePreset, changedFiles: scope.changedFiles, workspaceRoots: profile.workspaceRoots };
 }
 
 async function gate(args: Invocation, cwd: string, base: string, full = false, files: readonly string[] = [], policyPreset?: PolicyPreset, approvalRoot?: string) {
@@ -2690,12 +2691,12 @@ async function auditArchitecture(args: Invocation): Promise<number> {
 
 async function check(args: Invocation, full = args.flag('full')): Promise<number> {
   const explicitPreset = args.value('preset');
-  const { report, repo, resolved, effectivePreset, changedFiles } = await runGate(
+  const { report, repo, resolved, effectivePreset, changedFiles, workspaceRoots } = await runGate(
     args, args.cwd, args.value('base') ?? 'HEAD', full,
     args.list('files').map((file) => resolve(args.cwd, file)),
     explicitPreset === undefined ? undefined : preset(explicitPreset),
   );
-  const readiness = readinessFor(repo, resolved, effectivePreset, changedFiles);
+  const readiness = readinessFor(repo, resolved, effectivePreset, changedFiles, workspaceRoots);
   const architectureAdvisoryCount = report.checks.find(({ tool }) => tool === 'architecture')?.advisoryFindings?.length ?? 0;
   const advisories = [
     ...uiChangeAdvisories(changedFiles),

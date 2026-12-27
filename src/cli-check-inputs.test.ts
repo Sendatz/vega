@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
-import type { GateReport } from './types.js';
+import type { GateReport, ReadinessReport } from './types.js';
 
 const asserted = 'export const size = (value?: string): number => value!.length;\n';
 
@@ -25,11 +25,13 @@ test('check reuses one root listing and manifest per call and reads them again o
     GIT_CONFIG_GLOBAL: '/dev/null',
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_ATTR_NOSYSTEM: '1',
+    NODE_OPTIONS: '',
   };
   initCommittedGitRepo(repo, {
     'package.json': '{"private":true,"workspaces":["first"],"devDependencies":{"typescript":"6.0.0"}}\n',
     'first/size.ts': asserted,
     'second/size.ts': asserted,
+    'second/tsconfig.json': '{"compilerOptions":{"lib":["es5"],"types":[]},"files":["size.ts"]}\n',
     'third/size.ts': asserted,
   }, 'Add workspaces');
 
@@ -64,13 +66,15 @@ test('check reuses one root listing and manifest per call and reads them again o
       ['check', '--full', '--base', 'HEAD', '--json', '--cwd', repo, '--home', home],
       { cwd: repo, env },
     );
-    const report: GateReport = JSON.parse(result.stdout);
+    const report: GateReport & { readonly readiness: ReadinessReport } = JSON.parse(result.stdout);
     return {
       stack: report.stack,
+      typecheck: report.checks.find(({ tool }) => tool === 'tsc')?.status,
+      typecheckEffective: report.readiness.gate.effective.includes('tsc'),
       files: report.checks.filter(({ tool }) => tool === 'policy').flatMap(({ blocking }) => blocking.map(({ file }) => file)),
     };
   };
 
-  assert.deepEqual(await check(), { stack: 'node-ts', files: ['first/size.ts'] });
-  assert.deepEqual(await check(), { stack: 'mcp', files: ['second/size.ts'] });
+  assert.deepEqual(await check(), { stack: 'node-ts', typecheck: 'skip', typecheckEffective: false, files: ['first/size.ts'] });
+  assert.deepEqual(await check(), { stack: 'mcp', typecheck: 'pass', typecheckEffective: true, files: ['second/size.ts'] });
 });
