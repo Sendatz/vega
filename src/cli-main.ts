@@ -473,7 +473,7 @@ async function repositoryConfigHash(root: string, raw: string | undefined, preRe
 
 async function repositoryTrust(root: string, inputs: Awaited<ReturnType<typeof repositoryConfigHash>>,
   store: Awaited<ReturnType<typeof loadTrustStore>>, identityRoot = root) {
-  const primaryRoot = await gitPrimaryRepoRoot(identityRoot);
+  const primaryRoot = Object.keys(store.repos).length === 0 ? undefined : await gitPrimaryRepoRoot(identityRoot);
   const fallbackRepoRoots = primaryRoot === undefined ? [] : [primaryRoot];
   const hasRecordedTrust = [root, ...fallbackRepoRoots].some((candidate) => Object.hasOwn(store.repos, resolve(candidate)));
   return evaluateRepoTrust({
