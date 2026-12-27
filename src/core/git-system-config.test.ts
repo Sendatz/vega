@@ -97,7 +97,7 @@ test('true spellings ignore the system file and keep work in process', async (t)
     assert.deepEqual(init(root, isolated), { result: '', head: 'ref: refs/heads/master\n' }, flag);
     assert.deepEqual(await list(repo, isolated), untracked, flag);
   }
-  const unusedPath = { ...env, GIT_CONFIG_SYSTEM: `${root}/home/../system` };
+  const unusedPath = { ...env, GIT_CONFIG_SYSTEM: `${root}/repo/../system` };
   assert.equal(git(repo, unusedPath, 'clean', '-qfd'), '');
   for (const path of untracked) assert.equal(existsSync(join(repo, path)), false, path);
   assert.equal(readFileSync(join(repo, tracked), 'utf8'), 'one\ntwo\n');
