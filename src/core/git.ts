@@ -2131,6 +2131,7 @@ function inspectSmallWorktreeDiskAndIndexSync(worktreeRoot: string): {
   }
   if (env.GIT_INDEX_FILE !== undefined && !indexMatchesDisk) return undefined;
   if (!indexMatchesDisk && !safety.safeForUntrackedList) return undefined;
+  if ([...state.files.keys()].some((path) => !indexEntries.has(path)) && mayExcludeUntracked(dirs)) return undefined;
   return {
     dirs,
     diskTreeHex: diskOid.toString('hex'),
@@ -4251,6 +4252,7 @@ export function tryCommitAllLooseSync(worktreeRoot: string, options: FastCommitO
   const rootTreeHex = rootOid.toString('hex');
   if (options.expectedTreeSha !== undefined && rootTreeHex !== options.expectedTreeSha) return undefined;
   if (parentTreeSha !== undefined && rootTreeHex === parentTreeSha && options.allowEmpty !== true) return undefined;
+  if (options.onlyTracked !== true && mayExcludeUntracked(dirs)) return undefined;
   state.indexFiles.sort((a, b) => Buffer.compare(a.pathBuf, b.pathBuf));
   const entryBuffers: Buffer[] = [];
   for (const file of state.indexFiles) {
@@ -4911,7 +4913,7 @@ async function tryStageRegularFilesInProcess(
   if (localCfg === '' || !/^\s*bare\s*=\s*false\s*$/im.test(localCfg) || unsafeLocalTreeConfig.test(localCfg)) {
     return false;
   }
-  if (userAttributesMayApply(worktreeRoot, dirs.commonDir, ambientEnv())) return false;
+  if (mayExcludeUntracked(dirs, localCfg) || userAttributesMayApply(worktreeRoot, dirs.commonDir, ambientEnv())) return false;
   const safety = await inspectWorktreeConfigSafety(dirs, ambientEnv());
   if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return false;
   if (statSync(join(worktreeRoot, '.gitignore'), { throwIfNoEntry: false }) !== undefined) return false;
@@ -5761,6 +5763,21 @@ function inspectWorktreeConfigSafetySync(
   };
 }
 
+const excludeSetting = /\[include|excludesfile/i;
+
+function mayExcludeUntracked(dirs: LocalGitDirs, freshCfg?: string): boolean {
+  try {
+    const localCfg = freshCfg ?? readFileSync(join(dirs.commonDir, 'config'), 'utf8');
+    if (excludeSetting.test(localCfg)) return true;
+    if (!/worktreeConfig/i.test(localCfg)) return false;
+    const path = join(dirs.gitDir, 'config.worktree');
+    const st = statSync(path, { throwIfNoEntry: false });
+    return st !== undefined && (!st.isFile() || excludeSetting.test(readFileSync(path, 'utf8')));
+  } catch {
+    return true;
+  }
+}
+
 function tryStageAllSync(worktreeRoot: string, dirs: LocalGitDirs, env: NodeJS.ProcessEnv): boolean {
   let localCfg = '';
   try {
@@ -5769,6 +5786,7 @@ function tryStageAllSync(worktreeRoot: string, dirs: LocalGitDirs, env: NodeJS.P
     return false;
   }
   if (localCfg === '' || /^\s*objectformat\s*=\s*(?!sha1\s*$)/im.test(localCfg)) return false;
+  if (mayExcludeUntracked(dirs, localCfg)) return false;
   const safety = inspectWorktreeConfigSafetySync(dirs, env);
   if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return false;
   const indexPath = join(dirs.gitDir, 'index');
@@ -5825,6 +5843,7 @@ function tryStageRegularFilesSync(
   if (localCfg === '' || !/^\s*bare\s*=\s*false\s*$/im.test(localCfg) || unsafeLocalTreeConfig.test(localCfg)) {
     return false;
   }
+  if (mayExcludeUntracked(dirs, localCfg)) return false;
   const safety = inspectWorktreeConfigSafetySync(dirs, env);
   if (!safety.safeForCleanCheck || !safety.safeForUntrackedList) return false;
   if (statSync(join(worktreeRoot, '.gitignore'), { throwIfNoEntry: false }) !== undefined) return false;
@@ -8679,6 +8698,8 @@ function tryWriteExtendedSnapshotTreeAndIndexSync(
   };
   walkDisk(worktreeRoot, '', true);
   if (aborted) return undefined;
+  const tracked = new Set(existing.map((e) => e.path));
+  if ([...entriesByPath.keys()].some((path) => !tracked.has(path)) && mayExcludeUntracked(dirs)) return undefined;
 
   const finalEntries = [...entriesByPath.values()];
   const rootOid = buildGeneralTreePayloadsSync(finalEntries, 'sha1', payloads);
@@ -8753,6 +8774,7 @@ function tryComputeSimpleFilteredDirtyScopeSync(
   let localCfg = '';
   try { localCfg = readFileSync(join(dirs.commonDir, 'config'), 'utf8'); } catch { return undefined; }
   if (/\[filter\b|^\s*(?:eol|attributesfile|filemode\s*=\s*false)\s*=/im.test(localCfg)) return undefined;
+  if (mayExcludeUntracked(dirs, localCfg)) return undefined;
   let autocrlf = false;
   const acMatch = /^\s*autocrlf\s*=\s*(\S+)\s*$/im.exec(localCfg);
   if (acMatch?.[1] !== undefined) {
@@ -9010,6 +9032,7 @@ function tryListCachedAndOthersFallbackSync(worktreeRoot: string, untrackedOnly 
   };
   walk(canonicalRoot, '', true);
   if (aborted) return undefined;
+  if ([...out].some((path) => !cachedPaths.has(path)) && mayExcludeUntracked(dirs)) return undefined;
   return [...out].sort((a, b) => Buffer.compare(Buffer.from(a, 'utf8'), Buffer.from(b, 'utf8')));
 }
 
@@ -9224,7 +9247,7 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
     }
   }
 
-  if (untrackedRecords.length > 0 && inspectUserIgnoreSync(env) !== 'absent') return undefined;
+  if (untrackedRecords.length > 0 && (inspectUserIgnoreSync(env) !== 'absent' || mayExcludeUntracked(dirs))) return undefined;
 
   const headOidHeader = headSha ?? '(initial)';
   return `# branch.oid ${headOidHeader}\0# branch.head ${branchHeader}\0${trackedRecords.join('')}${untrackedRecords.join('')}`;
@@ -9313,7 +9336,7 @@ function tryExtendedAddSync(
   if (repoFmt === undefined) return undefined;
   const localCfg = commonState.rawConfig;
   if (
-    localCfg === '' || !/^\s*bare\s*=\s*false\s*$/im.test(localCfg)
+    localCfg === '' || !/^\s*bare\s*=\s*false\s*$/im.test(localCfg) || excludeSetting.test(localCfg)
     || /\[(?:include|includeIf|filter|submodule)\b|^\s*(?:autocrlf|safecrlf|eol|excludesfile|attributesfile|worktree)\s*=/im.test(localCfg)
   ) {
     return undefined;
@@ -9536,6 +9559,8 @@ function tryExtendedAddSync(
     stageTarget(cleaned, cleaned !== rawSpec);
     if (aborted) return undefined;
   }
+  const addsUntracked = !force && [...byPath.keys()].some((path) => !trackedFiles.has(path) && !gitlinks.has(path));
+  if (addsUntracked && mayExcludeUntracked(dirs)) return undefined;
   try {
     for (const p of payloads) writeLooseSha1ObjectSync(dirs.commonDir, p, repoFmt);
   } catch {
