@@ -8493,6 +8493,13 @@ function tryCommitAllTrackedGeneralSync(
   return tryCommitGeneralStagedIndexSync(dirs, repoFmt, { ...options, amend: false });
 }
 
+function canReadLooseFiles(objectsDirs: readonly string[], files: ReadonlyMap<string, DiskFileEntry>): boolean {
+  for (const entry of files.values()) {
+    if (readLooseBlobBytesInDirs(objectsDirs, entry.oid.toString('hex'), 262_144) === undefined) return false;
+  }
+  return true;
+}
+
 function writeLooseTreeFilesAndIndexSync(
   worktreeRoot: string,
   objectsDirs: readonly string[],
@@ -8630,6 +8637,7 @@ function trySwitchCleanLooseTreeGeneralSync(
     return undefined;
   }
   try {
+    if (!canReadLooseFiles(objectsDirs, targetFlat)) return undefined;
     for (const oldPath of currentFlat.keys()) {
       if (!targetFlat.has(oldPath)) {
         unlinkSync(join(canonicalCwd, oldPath));
@@ -10165,6 +10173,7 @@ function tryExecExtendedWave8GitSubcommandSync(
         if (headFlat === undefined || otherFlat === undefined) return undefined;
         if (userAttributesMayApply(canonicalCwd, dirs.commonDir) || [...otherFlat.values()].some((e) => e.mode !== 0o100644 && e.mode !== 0o100755)) return undefined;
         try {
+          if (!canReadLooseFiles(objectsDirs, otherFlat)) return undefined;
           for (const oldPath of headFlat.keys()) {
             if (!otherFlat.has(oldPath)) {
               const fullOld = join(canonicalCwd, oldPath);
@@ -10215,6 +10224,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     const commitPayload = Buffer.concat([Buffer.from(`commit ${commitBody.length}\0`, 'latin1'), commitBody]);
     const commitSha = createHash(repoFmt).update(commitPayload).digest('hex');
     try {
+      if (!canReadLooseFiles(objectsDirs, outcome.flat)) return undefined;
       writeLooseSha1ObjectSync(dirs.commonDir, commitPayload, repoFmt);
       for (const oldPath of headFlat.keys()) {
         if (!outcome.flat.has(oldPath)) {
@@ -10289,6 +10299,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     const commitPayload = Buffer.concat([Buffer.from(`commit ${commitBody.length}\0`, 'latin1'), commitBody]);
     const commitSha = createHash('sha1').update(commitPayload).digest('hex');
     try {
+      if (!canReadLooseFiles(objectsDirs, outcome.flat)) return undefined;
       writeLooseSha1ObjectSync(dirs.commonDir, commitPayload, 'sha1');
       for (const oldPath of headFlat.keys()) {
         if (!outcome.flat.has(oldPath)) {
@@ -10641,6 +10652,7 @@ function tryExecExtendedWave8GitSubcommandSync(
       : join(dirs.gitDir, 'HEAD');
     if (statSync(`${targetRefPath}.lock`, { throwIfNoEntry: false }) !== undefined) return undefined;
     try {
+      if (!canReadLooseFiles(objectsDirs, targetFlat)) return undefined;
       const candidatesToDelete = new Set<string>([...currentFlat.keys(), ...existingIdx.map((e) => e.path)]);
       for (const oldPath of candidatesToDelete) {
         if (!targetFlat.has(oldPath)) {
@@ -10760,6 +10772,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     }
 
     try {
+      if (!canReadLooseFiles(objectsDirs, finalFlat)) return undefined;
       for (const oldPath of headFlat.keys()) {
         if (!finalFlat.has(oldPath) && lstatSync(join(canonicalCwd, oldPath), { throwIfNoEntry: false }) !== undefined) {
           unlinkSync(join(canonicalCwd, oldPath));
