@@ -347,20 +347,45 @@ svega agents record-cost --run-id task-1 --job-id task-1 --attempt 1 --cost-usd 
 
 </details>
 
-実装担当者は作成された作業ツリーとブランチ（`svega/task-1`）で不具合を修正してコミットします。続いてタスクのチェックを実行し、別の担当者がその作業ツリーでテストを実行して実際の結果を記録します。
+実装担当者は作成された作業ツリーとブランチ（`svega/task-1`）で不具合を修正してコミットします。続いてタスクのチェックを実行します。
 
 ```sh
 svega task run-checks task-1
-# 別の担当者が変更後の動作を確認する
-node --test test/search.test.js
-svega task record-review task-1 --pass --by reviewer --evidence "The empty search test passed."
 ```
 
-そのブランチから PR を作成したら、マージ条件を確認します。
+表示されたレビュー手順は、修正を書いていない人に渡します。担当者はテストの前に、その作業ツリーで `git status --short` に何も表示されないことと、コミットが表示された `Head` と一致することを確かめます。変更全体にも目を通します。`BASE_COMMIT` は表示された `Base` に置き換えます。
+
+```sh
+git status --short
+git rev-parse HEAD
+git diff BASE_COMMIT HEAD
+node --test test/search.test.js
+```
+
+このテストは修正の中で書き換えられるので、成功しただけでは足りません。担当者は元のテストを再実行し、補助コードを含めて今も0件の検索を確かめているかを調べます。これとは別に、人が承認した確認を、修正側が編集できない場所に置きます。この確認では、該当が1件とわかっている `apple` を検索します。2つの検索はどちらも、人がアプリで確かめられます。0件の検索ではエラーが出ずに結果が空になり、`apple` の検索では該当の1件が表示されれば正常です。
+
+そのブランチに PR がなければ作成します。記録の前に、`123` を PR 番号に置き換えて次を実行します。
+
+```sh
+svega task status --json
+gh pr view 123 --json headRefOid
+```
+
+`.id` が `task-1` の項目で、`.pr` がその番号であることを確かめます。`.gate.headSha` と `headRefOid` は、どちらもテストしたコミットと一致する必要があります。食い違う値や読み取れない値があれば、いったん止めて解消してから記録します。
+
+合格を記録するのは、すべての確認が通ったときだけです。引用符内の2つの仮の文は、実際に見た内容に置き換えます。
+
+```sh
+svega task record-review task-1 --pass --by reviewer --evidence "<実行した内容と見た結果>" --summary "<判断の要約>"
+```
+
+確認に失敗したら `--fail` に変え、`--evidence` と `--summary` に問題を書きます。合格を記録した後は、マージ条件を確認します。
 
 ```sh
 svega task check-merge task-1
 ```
+
+ソースのチェックアウトでは[架空の不具合修正9件](https://github.com/Sendatz/vega/blob/main/examples/repro-verification/USAGE.md)（英語、パッケージ外）も任意で試せて、`taskPassed` は `svega task run-checks` の合否を、`kind` は追加テストを使ったこの例独自の判定を示します。
 
 マージ可能と確認でき、マージを実行する判断を下したら、明示的にマージを依頼して最終状態を確認します。
 
