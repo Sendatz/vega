@@ -46,12 +46,14 @@ function readRootEntries(
   return { files, dirs };
 }
 
+interface PreloadedRootInputs {
+  readonly rootEntries?: readonly Dirent[] | undefined;
+  readonly manifest?: Record<string, unknown> | undefined;
+}
+
 export function detectPackageManager(
   worktreeRoot: string,
-  preloaded?: {
-    readonly rootEntries?: readonly Dirent[] | undefined;
-    readonly manifest?: Record<string, unknown> | undefined;
-  },
+  preloaded?: PreloadedRootInputs,
 ): PackageManager | undefined {
   const root = readRootEntries(worktreeRoot, preloaded?.rootEntries);
   for (const [file, manager] of lockfiles) {
@@ -67,10 +69,7 @@ export function detectPackageManager(
 
 export function detectWorkspaceRoots(
   worktreeRoot: string,
-  preloaded?: {
-    readonly rootEntries?: readonly Dirent[] | undefined;
-    readonly manifest?: Record<string, unknown> | undefined;
-  },
+  preloaded?: PreloadedRootInputs,
 ): readonly string[] {
   const root = readRootEntries(worktreeRoot, preloaded?.rootEntries);
   return declaredWorkspaceRoots(worktreeRoot, root, preloaded) ?? inferredSourceRoots(worktreeRoot, root);
@@ -111,9 +110,10 @@ function inferredSourceRoots(_worktreeRoot: string, root: { readonly dirs: Reado
   return root.dirs.has('src') ? ['src'] : [];
 }
 
-export function detectStack(worktreeRoot: string): StackId {
-  const root = readRootEntries(worktreeRoot);
-  const manifest = root.files.has('package.json') ? readManifest(worktreeRoot) : undefined;
+export function detectStack(worktreeRoot: string, preloaded?: PreloadedRootInputs): StackId {
+  const root = readRootEntries(worktreeRoot, preloaded?.rootEntries);
+  const manifest = !root.files.has('package.json') ? undefined
+    : preloaded !== undefined && 'manifest' in preloaded ? preloaded.manifest : readManifest(worktreeRoot);
   const dependencies = new Set(
     [manifest?.dependencies, manifest?.devDependencies, manifest?.peerDependencies, manifest?.optionalDependencies]
       .filter(isRecord)

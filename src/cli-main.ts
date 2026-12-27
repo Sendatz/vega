@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { access, chmod, cp, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
-import { constants, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import { constants, lstatSync, readdirSync, readFileSync, realpathSync, statSync, type Dirent } from 'node:fs';
 import { homedir, userInfo } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -441,9 +441,7 @@ async function configure(args: Invocation): Promise<number> {
   return 0;
 }
 
-type RootDirentLike = { readonly name: string; isFile(): boolean; isSymbolicLink(): boolean };
-
-function readRootEntriesSafe(root: string): readonly RootDirentLike[] | undefined {
+function readRootEntriesSafe(root: string): readonly Dirent[] | undefined {
   try {
     return readdirSync(root, { withFileTypes: true });
   } catch {
@@ -451,7 +449,7 @@ function readRootEntriesSafe(root: string): readonly RootDirentLike[] | undefine
   }
 }
 
-async function repositoryConfigHash(root: string, raw: string | undefined, preReadEntries?: readonly RootDirentLike[]) {
+async function repositoryConfigHash(root: string, raw: string | undefined, preReadEntries?: readonly Dirent[]) {
   const rootEntries = preReadEntries ?? readRootEntriesSafe(root) ?? [];
   const candidateNames = new Set<string>(
     rootEntries.filter((e) => e.isFile() || e.isSymbolicLink()).map((e) => e.name),
@@ -671,7 +669,10 @@ async function repository(
     cwd: identityBase, remoteUrl: remote, hasOverlayFile: overlay !== undefined, config: projects.config,
     ...(packageName === undefined ? {} : { packageName }),
   });
-  const stack = overlay?.stack ?? (scope.managed ? scope.stack : undefined) ?? detectStack(root);
+  const stack = overlay?.stack ?? (scope.managed ? scope.stack : undefined) ?? detectStack(
+    root,
+    rootEntries === undefined ? undefined : { rootEntries, manifest: isRecord(manifest) ? manifest : undefined },
+  );
   const dependencies = isRecord(manifest)
     ? ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']
       .flatMap((key) => isRecord(manifest[key]) ? Object.keys(manifest[key]) : [])
