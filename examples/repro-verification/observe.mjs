@@ -24,7 +24,7 @@ const fixedPaths = new Set([...Object.values(paths), 'package.json']);
 const gitSafety = ['core.hooksPath=/dev/null', 'commit.gpgSign=false', 'gc.auto=0', 'maintenance.auto=false']
   .flatMap((setting) => ['-c', setting]);
 
-const interruptStatus = { SIGINT: 130, SIGTERM: 143 };
+const interruptStatus = { SIGHUP: 129, SIGINT: 130, SIGTERM: 143 };
 
 const sha256 = (data) => createHash('sha256').update(data).digest('hex');
 

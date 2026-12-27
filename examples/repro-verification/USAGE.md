@@ -15,7 +15,7 @@ The example refuses arguments, and it refuses a Vega cache inside this checkout.
 
 ## Read the result
 
-The command prints one JSON document. It exits 0 only when `matched` is true, 1 when an observation differs, and 2 when it refuses to start. If SIGINT or SIGTERM stops it during a case, it prints no JSON and exits 130 or 143. If it cannot remove a case directory, it prints no JSON and exits 1, or 130 or 143 if one of those signals also arrived.
+The command prints one JSON document. It exits 0 only when `matched` is true, 1 when an observation differs, and 2 when it refuses to start. If SIGHUP, SIGINT or SIGTERM stops it during a case, it prints no JSON and exits 129, 130 or 143. If it cannot remove a case directory, it prints no JSON and exits 1, or 129, 130 or 143 if one of those signals also arrived. If more than one of these signals arrives, the first one delivered sets the status.
 
 | Cases | Expected `kind` | Expected `failed` |
 | --- | --- | --- |
@@ -35,9 +35,9 @@ The cases come from [cases.mjs](cases.mjs) and the reviewed outcomes from [expec
 
 Each case uses a new private directory under the Vega cache, with its own repository, home, configuration and cache. The directory is removed when the case ends. If that removal fails, the example starts no other case and names the directory on stderr. It does not retry, so fix the cause and delete that directory yourself.
 
-After Ctrl-C (SIGINT) or SIGTERM, the example finishes the current case, removes that case's directory and starts no other case. This can take a while if a child process is slow, and repeating the signal does not speed it up. It never touches directories from other runs.
+After a closed terminal (SIGHUP), Ctrl-C (SIGINT) or SIGTERM, the example finishes the current case, removes that case's directory and starts no other case. This can take a while if a child process is slow, and sending another of these signals does not speed it up. It never touches directories from other runs. If removal fails after the terminal has closed, you may not see the message that names the directory.
 
-A hard stop, such as SIGKILL, a crash or a power loss, skips this cleanup. So does any other signal that ends the process, such as SIGHUP from a closed terminal. The `repro-example-*` directory then stays under the Vega cache. Delete it yourself once no run is using it.
+A hard stop, such as SIGKILL, a crash or a power loss, skips this cleanup. So does any other signal that ends the process, such as SIGQUIT. The `repro-example-*` directory then stays under the Vega cache. Delete it yourself once no run is using it.
 
 The example sets npm to offline mode, installs no packages, adds no Git remote and passes no credentials. It grants no trust and changes no permissions.
 
