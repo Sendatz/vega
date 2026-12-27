@@ -969,12 +969,14 @@ export async function runFormalGateChecks(options: FormalGateRunOptions): Promis
     const { entry, matchedPaths, policy } = item;
     const drift = await evaluateModelDrift(root, entry, getWorkingFiles);
 
-    const entryErrors = entry.diagnostics.filter((diag) => diag.severity === 'error');
-    if (entryErrors.length > 0) {
-      const solverDetail = entryErrors.map((diag) => diag.message).join(' ');
+    const recordUnstarted = (
+      solverStatus: FormalSolverStatus,
+      solverDetail: string,
+      resolved?: Extract<ReturnType<typeof resolveAutomaticConfig>, { readonly ok: true }>,
+    ): void => {
       const { blocking, gateSeverity } = evaluateBlockingAndSeverity({
         policy,
-        solverStatus: policy === 'required' ? 'error' : 'inconclusive',
+        solverStatus,
         mutantStatus: 'not-run',
         witnessStatus: 'not-run',
         driftStatus: drift.driftStatus,
@@ -983,7 +985,7 @@ export async function runFormalGateChecks(options: FormalGateRunOptions): Promis
         id: entry.id,
         policy,
         blocking,
-        solverStatus: policy === 'required' ? 'error' : 'inconclusive',
+        solverStatus,
         solverDetail,
         mutantStatus: 'not-run',
         witnessStatus: 'not-run',
@@ -995,12 +997,16 @@ export async function runFormalGateChecks(options: FormalGateRunOptions): Promis
         origin: entry.origin,
         policy,
         blocking,
-        solverStatus: policy === 'required' ? 'error' : 'inconclusive',
+        solverStatus,
         mutantStatus: 'not-run',
         witnessStatus: 'not-run',
         driftStatus: drift.driftStatus,
-        ...(entry.invariant === undefined ? {} : { invariant: entry.invariant }),
-        ...(entry.bounds === undefined ? {} : { bounds: entry.bounds }),
+        ...(resolved === undefined
+          ? {
+            ...(entry.invariant === undefined ? {} : { invariant: entry.invariant }),
+            ...(entry.bounds === undefined ? {} : { bounds: entry.bounds }),
+          }
+          : { invariant: resolved.invariant, bounds: String(resolved.maxSteps) }),
         ...(entry.witnessTest === undefined ? {} : { witnessTest: entry.witnessTest }),
         ...(matchedPaths.length > 0 ? { matchedPaths } : {}),
         ...(drift.driftedFiles === undefined ? {} : { driftedFiles: drift.driftedFiles }),
@@ -1009,49 +1015,18 @@ export async function runFormalGateChecks(options: FormalGateRunOptions): Promis
       });
       if (text.warning !== undefined) warnings.push(text.warning);
       promoteStatus(gateSeverity);
+    };
+
+    const entryErrors = entry.diagnostics.filter((diag) => diag.severity === 'error');
+    if (entryErrors.length > 0) {
+      const solverDetail = entryErrors.map((diag) => diag.message).join(' ');
+      recordUnstarted(policy === 'required' ? 'error' : 'inconclusive', solverDetail);
       continue;
     }
 
     const config = resolveAutomaticConfig(entry);
     if (!config.ok) {
-      const solverStatus: FormalSolverStatus = policy === 'required' ? 'error' : 'inconclusive';
-      const { blocking, gateSeverity } = evaluateBlockingAndSeverity({
-        policy,
-        solverStatus,
-        mutantStatus: 'not-run',
-        witnessStatus: 'not-run',
-        driftStatus: drift.driftStatus,
-      });
-      const text = buildOutcomeDetailAndWarning({
-        id: entry.id,
-        policy,
-        blocking,
-        solverStatus,
-        solverDetail: config.error,
-        mutantStatus: 'not-run',
-        witnessStatus: 'not-run',
-        driftStatus: drift.driftStatus,
-        ...(drift.detail === undefined ? {} : { driftDetail: drift.detail }),
-      });
-      outcomes.push({
-        id: entry.id,
-        origin: entry.origin,
-        policy,
-        blocking,
-        solverStatus,
-        mutantStatus: 'not-run',
-        witnessStatus: 'not-run',
-        driftStatus: drift.driftStatus,
-        ...(entry.invariant === undefined ? {} : { invariant: entry.invariant }),
-        ...(entry.bounds === undefined ? {} : { bounds: entry.bounds }),
-        ...(entry.witnessTest === undefined ? {} : { witnessTest: entry.witnessTest }),
-        ...(matchedPaths.length > 0 ? { matchedPaths } : {}),
-        ...(drift.driftedFiles === undefined ? {} : { driftedFiles: drift.driftedFiles }),
-        ...(text.detail === undefined ? {} : { detail: text.detail }),
-        durationMs: Date.now() - entryStart,
-      });
-      if (text.warning !== undefined) warnings.push(text.warning);
-      promoteStatus(gateSeverity);
+      recordUnstarted(policy === 'required' ? 'error' : 'inconclusive', config.error);
       continue;
     }
 
@@ -1059,86 +1034,14 @@ export async function runFormalGateChecks(options: FormalGateRunOptions): Promis
       const missingDetail = resolvedQuint.skippedLocal.length > 0
         ? `Quint did not run: Quint CLI was not found on external PATH (skipped unapproved local binary: ${resolvedQuint.skippedLocal.join(', ')}).`
         : 'Quint did not run: Quint CLI was not found on PATH.';
-      const { blocking, gateSeverity } = evaluateBlockingAndSeverity({
-        policy,
-        solverStatus: 'inconclusive',
-        mutantStatus: 'not-run',
-        witnessStatus: 'not-run',
-        driftStatus: drift.driftStatus,
-      });
-      const text = buildOutcomeDetailAndWarning({
-        id: entry.id,
-        policy,
-        blocking,
-        solverStatus: 'inconclusive',
-        solverDetail: missingDetail,
-        mutantStatus: 'not-run',
-        witnessStatus: 'not-run',
-        driftStatus: drift.driftStatus,
-        ...(drift.detail === undefined ? {} : { driftDetail: drift.detail }),
-      });
-      outcomes.push({
-        id: entry.id,
-        origin: entry.origin,
-        policy,
-        blocking,
-        solverStatus: 'inconclusive',
-        mutantStatus: 'not-run',
-        witnessStatus: 'not-run',
-        driftStatus: drift.driftStatus,
-        invariant: config.invariant,
-        bounds: String(config.maxSteps),
-        ...(entry.witnessTest === undefined ? {} : { witnessTest: entry.witnessTest }),
-        ...(matchedPaths.length > 0 ? { matchedPaths } : {}),
-        ...(drift.driftedFiles === undefined ? {} : { driftedFiles: drift.driftedFiles }),
-        ...(text.detail === undefined ? {} : { detail: text.detail }),
-        durationMs: Date.now() - entryStart,
-      });
-      if (text.warning !== undefined) warnings.push(text.warning);
-      promoteStatus(gateSeverity);
+      recordUnstarted('inconclusive', missingDetail, config);
       continue;
     }
 
     const remainingForPositive = deadline - Date.now();
     if (remainingForPositive <= 0) {
       const budgetDetail = `Formal verification time budget (${budgetMs} ms) exhausted.`;
-      const { blocking, gateSeverity } = evaluateBlockingAndSeverity({
-        policy,
-        solverStatus: 'inconclusive',
-        mutantStatus: 'not-run',
-        witnessStatus: 'not-run',
-        driftStatus: drift.driftStatus,
-      });
-      const text = buildOutcomeDetailAndWarning({
-        id: entry.id,
-        policy,
-        blocking,
-        solverStatus: 'inconclusive',
-        solverDetail: budgetDetail,
-        mutantStatus: 'not-run',
-        witnessStatus: 'not-run',
-        driftStatus: drift.driftStatus,
-        ...(drift.detail === undefined ? {} : { driftDetail: drift.detail }),
-      });
-      outcomes.push({
-        id: entry.id,
-        origin: entry.origin,
-        policy,
-        blocking,
-        solverStatus: 'inconclusive',
-        mutantStatus: 'not-run',
-        witnessStatus: 'not-run',
-        driftStatus: drift.driftStatus,
-        invariant: config.invariant,
-        bounds: String(config.maxSteps),
-        ...(entry.witnessTest === undefined ? {} : { witnessTest: entry.witnessTest }),
-        ...(matchedPaths.length > 0 ? { matchedPaths } : {}),
-        ...(drift.driftedFiles === undefined ? {} : { driftedFiles: drift.driftedFiles }),
-        ...(text.detail === undefined ? {} : { detail: text.detail }),
-        durationMs: Date.now() - entryStart,
-      });
-      if (text.warning !== undefined) warnings.push(text.warning);
-      promoteStatus(gateSeverity);
+      recordUnstarted('inconclusive', budgetDetail, config);
       continue;
     }
 
