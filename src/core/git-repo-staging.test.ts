@@ -73,9 +73,9 @@ function makeFixture(t: TestContext, settings: NodeJS.ProcessEnv = {}) {
 }
 
 test('an exclusion setting added by an edit of equal length and time leaves staging and commits to native Git', (t) => {
-  const { config, base, worktreeConfig, git, assertDeferred } = makeFixture(t);
-  place(worktreeConfig, excluding);
   for (const edit of [excluding, '[user] [core] excludesFile = ../rules\n', '[include] path = ../../settings\n', extension]) {
+    const { config, base, worktreeConfig, git, assertDeferred } = makeFixture(t);
+    place(worktreeConfig, excluding);
     place(config, `${base}#${'x'.repeat(edit.length - 2)}\n`);
     assert.notEqual(git('status', '--porcelain', '-z', '--untracked-files=all'), undefined, edit);
     place(config, `${base}${edit}`);
