@@ -255,6 +255,8 @@ function removeCaseDirectory(root) {
     return true;
   } catch (error) {
     const code = error?.code ?? 'unknown error';
+    // A closed terminal fails this write in a later event, which would replace the signal exit status.
+    process.stderr.once('error', () => {});
     process.stderr.write(`Could not remove this case directory (${code}). Delete it yourself: ${root}\n`);
     return false;
   }
