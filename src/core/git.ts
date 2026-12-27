@@ -8554,12 +8554,15 @@ function tryCommitAllTrackedGeneralSync(
   return tryCommitGeneralStagedIndexSync(dirs, repoFmt, { ...options, amend: false });
 }
 
-function canReadLooseFiles(
+function canUpdateLooseFiles(
+  worktreeRoot: string,
   objectsDirs: readonly string[],
   files: ReadonlyMap<string, DiskFileEntry>,
   pending: ReadonlyMap<string, Buffer> = new Map(),
 ): boolean {
-  for (const entry of files.values()) {
+  for (const [relPath, entry] of files) {
+    const st = process.platform === 'win32' ? undefined : lstatSync(join(worktreeRoot, relPath), { throwIfNoEntry: false });
+    if (st?.isFile() && ((st.mode & 0o100) !== 0) !== (entry.mode === 0o100755)) return false;
     const hex = entry.oid.toString('hex');
     if (readLooseBlobBytesInDirs(objectsDirs, hex, 262_144) !== undefined) continue;
     if (!pending.has(hex) || objectsDirs.some((dir) => existsSync(join(dir, hex.slice(0, 2), hex.slice(2))))) return false;
@@ -8708,7 +8711,7 @@ function trySwitchCleanLooseTreeGeneralSync(
     return undefined;
   }
   try {
-    if (!canReadLooseFiles(objectsDirs, targetFlat)) return undefined;
+    if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, targetFlat)) return undefined;
     for (const oldPath of currentFlat.keys()) {
       if (!targetFlat.has(oldPath)) {
         unlinkSync(join(canonicalCwd, oldPath));
@@ -10243,7 +10246,7 @@ function tryExecExtendedWave8GitSubcommandSync(
         if (headFlat === undefined || otherFlat === undefined) return undefined;
         if (userAttributesMayApply(canonicalCwd, dirs.commonDir) || [...otherFlat.values()].some((e) => e.mode !== 0o100644 && e.mode !== 0o100755)) return undefined;
         try {
-          if (!canReadLooseFiles(objectsDirs, otherFlat)) return undefined;
+          if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, otherFlat)) return undefined;
           for (const oldPath of headFlat.keys()) {
             if (!otherFlat.has(oldPath)) {
               const fullOld = join(canonicalCwd, oldPath);
@@ -10286,7 +10289,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     const commitPayload = Buffer.concat([Buffer.from(`commit ${commitBody.length}\0`, 'latin1'), commitBody]);
     const commitSha = createHash(repoFmt).update(commitPayload).digest('hex');
     try {
-      if (!canReadLooseFiles(objectsDirs, outcome.flat, pending)) return undefined;
+      if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, outcome.flat, pending)) return undefined;
       for (const payload of pending.values()) writeLooseSha1ObjectSync(dirs.commonDir, payload, repoFmt);
       writeLooseSha1ObjectSync(dirs.commonDir, commitPayload, repoFmt);
       for (const oldPath of headFlat.keys()) {
@@ -10363,7 +10366,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     const commitPayload = Buffer.concat([Buffer.from(`commit ${commitBody.length}\0`, 'latin1'), commitBody]);
     const commitSha = createHash('sha1').update(commitPayload).digest('hex');
     try {
-      if (!canReadLooseFiles(objectsDirs, outcome.flat, pending)) return undefined;
+      if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, outcome.flat, pending)) return undefined;
       for (const payload of pending.values()) writeLooseSha1ObjectSync(dirs.commonDir, payload, 'sha1');
       writeLooseSha1ObjectSync(dirs.commonDir, commitPayload, 'sha1');
       for (const oldPath of headFlat.keys()) {
@@ -10717,7 +10720,7 @@ function tryExecExtendedWave8GitSubcommandSync(
       : join(dirs.gitDir, 'HEAD');
     if (statSync(`${targetRefPath}.lock`, { throwIfNoEntry: false }) !== undefined) return undefined;
     try {
-      if (!canReadLooseFiles(objectsDirs, targetFlat)) return undefined;
+      if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, targetFlat)) return undefined;
       const candidatesToDelete = new Set<string>([...currentFlat.keys(), ...existingIdx.map((e) => e.path)]);
       for (const oldPath of candidatesToDelete) {
         if (!targetFlat.has(oldPath)) {
@@ -10842,7 +10845,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     }
 
     try {
-      if (!canReadLooseFiles(objectsDirs, finalFlat, pending)) return undefined;
+      if (!canUpdateLooseFiles(canonicalCwd, objectsDirs, finalFlat, pending)) return undefined;
       for (const payload of pending.values()) writeLooseSha1ObjectSync(dirs.commonDir, payload, 'sha1');
       for (const oldPath of headFlat.keys()) {
         if (!finalFlat.has(oldPath) && lstatSync(join(canonicalCwd, oldPath), { throwIfNoEntry: false }) !== undefined) {
