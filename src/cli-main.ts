@@ -315,13 +315,13 @@ function detectedRouting(args: Invocation, harnesses = detectInstalledHarnesses(
 }
 
 function staticOptions(root: string, stack: StackId, scope: ChangedScope,
-  policyPreset: PolicyPreset, env: NodeJS.ProcessEnv) {
+  policyPreset: PolicyPreset, env: NodeJS.ProcessEnv, inputs: Parameters<typeof detectPackageManager>[1]) {
   const worktreeId = computeWorktreeId(root);
-  const packageManager = detectPackageManager(root);
+  const packageManager = detectPackageManager(root, inputs);
   return {
     profile: {
       stack, worktreeRoot: root, worktreeId, baseRef: scope.baseRef, baseSha: scope.baseSha, scope,
-      projectName: basename(root), workspaceRoots: detectWorkspaceRoots(root), policyPreset,
+      projectName: basename(root), workspaceRoots: detectWorkspaceRoots(root, inputs), policyPreset,
       ...(packageManager === undefined ? {} : { packageManager }),
     },
     cachePaths: resolveCachePaths(stack, worktreeId, env),
@@ -336,9 +336,9 @@ async function onboardBaseline(args: Invocation, policyPreset: PolicyPreset) {
   if (root === undefined) return undefined;
   const sha = await resolveCommit(root, 'HEAD').catch(() => undefined);
   if (sha === undefined) return undefined;
-  const { stack } = await repository(args, root);
+  const { stack, stackInputs } = await repository(args, root);
   const options = staticOptions(root, stack, { baseRef: 'HEAD', baseSha: sha, changedFiles: [], changedLines: new Map() },
-    policyPreset, args.env);
+    policyPreset, args.env, stackInputs);
   const path = join(options.cachePaths.baselineDir, `${sha}.json`);
   await assertOutsideWorktree(root, path);
   if (await loadBaseline(path) !== undefined) return path;
@@ -669,10 +669,8 @@ async function repository(
     cwd: identityBase, remoteUrl: remote, hasOverlayFile: overlay !== undefined, config: projects.config,
     ...(packageName === undefined ? {} : { packageName }),
   });
-  const stack = overlay?.stack ?? (scope.managed ? scope.stack : undefined) ?? detectStack(
-    root,
-    rootEntries === undefined ? undefined : { rootEntries, manifest: isRecord(manifest) ? manifest : undefined },
-  );
+  const stackInputs = rootEntries === undefined ? undefined : { rootEntries, manifest: isRecord(manifest) ? manifest : undefined };
+  const stack = overlay?.stack ?? (scope.managed ? scope.stack : undefined) ?? detectStack(root, stackInputs);
   const dependencies = isRecord(manifest)
     ? ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']
       .flatMap((key) => isRecord(manifest[key]) ? Object.keys(manifest[key]) : [])
@@ -680,7 +678,7 @@ async function repository(
   const inputs = await repositoryConfigHash(root, raw, rootEntries);
   return { root, ...(identityRoot === undefined ? {} : { identityRoot: identityBase }), global, overlay,
     trust: await repositoryTrust(approvalRoot ?? root, inputs, store, identityBase), store, projects, scope,
-    stack, name: identity.repoName, org: identity.org, dependencies, configDirPresent };
+    stack, stackInputs, name: identity.repoName, org: identity.org, dependencies, configDirPresent };
 }
 
 async function missionPackRegistration(registration: PackRegistration, repoRoot: string): Promise<PackRegistration> {
@@ -2403,6 +2401,7 @@ function readinessFor(
   resolved: PolicyResolution,
   explicitPreset?: PolicyPreset,
   changedFiles?: readonly string[],
+  workspaceRoots?: readonly string[],
 ) {
   const effectivePreset = explicitPreset ?? resolved.policy.policyPreset;
   const packs: ReadinessPack[] = resolved.entries.map((entry) => ({
@@ -2416,7 +2415,7 @@ function readinessFor(
   return inspectReadiness({
     worktreeRoot: repo.root,
     stack: repo.stack,
-    workspaceRoots: detectWorkspaceRoots(repo.root),
+    workspaceRoots: workspaceRoots ?? detectWorkspaceRoots(repo.root),
     policyPreset: effectivePreset,
     executables: readinessExecutables(repo, resolved),
     packs,
@@ -2480,7 +2479,7 @@ async function inspectChecks(args: Invocation, cwd: string, base: string, full: 
   const [scope, resolved] = await Promise.all([checkScope(root, base, files, full), resolvePolicy(args, repo)]);
   const { policy } = resolved;
   const options = {
-    ...staticOptions(root, stack, scope, policyPreset ?? policy.policyPreset, args.env),
+    ...staticOptions(root, stack, scope, policyPreset ?? policy.policyPreset, args.env, repo.stackInputs),
     policy: { ...policy, policyPreset: policyPreset ?? policy.policyPreset },
     env: args.env,
     ...(files.length || !full ? { targetFiles: scope.changedFiles } : {}),
@@ -2659,7 +2658,7 @@ async function runGate(args: Invocation, cwd: string, base: string, full = false
   }
 
   await appendGateLog(cachePaths.evidenceDir, { ...report, timestamp: new Date().toISOString() });
-  return { report, repo, resolved, effectivePreset, changedFiles: scope.changedFiles };
+  return { report, repo, resolved, effectivePreset, changedFiles: scope.changedFiles, workspaceRoots: profile.workspaceRoots };
 }
 
 async function gate(args: Invocation, cwd: string, base: string, full = false, files: readonly string[] = [], policyPreset?: PolicyPreset, approvalRoot?: string) {
@@ -2692,12 +2691,12 @@ async function auditArchitecture(args: Invocation): Promise<number> {
 
 async function check(args: Invocation, full = args.flag('full')): Promise<number> {
   const explicitPreset = args.value('preset');
-  const { report, repo, resolved, effectivePreset, changedFiles } = await runGate(
+  const { report, repo, resolved, effectivePreset, changedFiles, workspaceRoots } = await runGate(
     args, args.cwd, args.value('base') ?? 'HEAD', full,
     args.list('files').map((file) => resolve(args.cwd, file)),
     explicitPreset === undefined ? undefined : preset(explicitPreset),
   );
-  const readiness = readinessFor(repo, resolved, effectivePreset, changedFiles);
+  const readiness = readinessFor(repo, resolved, effectivePreset, changedFiles, workspaceRoots);
   const architectureAdvisoryCount = report.checks.find(({ tool }) => tool === 'architecture')?.advisoryFindings?.length ?? 0;
   const advisories = [
     ...uiChangeAdvisories(changedFiles),
