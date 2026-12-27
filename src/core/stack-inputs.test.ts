@@ -1,18 +1,9 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readdirSync, rmSync, writeFileSync, type Dirent } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import type { StackId } from '../types.js';
 import { detectStack } from './stack-detector.js';
-
-const detect: (
-  worktreeRoot: string,
-  preloaded?: {
-    readonly rootEntries?: readonly Dirent[] | undefined;
-    readonly manifest?: Record<string, unknown> | undefined;
-  },
-) => StackId = detectStack;
 
 function fixture(t: TestContext): string {
   const root = mkdtempSync(join(tmpdir(), 'svega-stack-inputs-'));
@@ -33,8 +24,8 @@ test('stack detection uses a loaded manifest only for the call that receives it'
   };
   writeManifest(root, '@nestjs/core');
 
-  assert.equal(detect(root, preloaded), 'nextjs');
-  assert.equal(detect(root), 'nestjs');
+  assert.equal(detectStack(root, preloaded), 'nextjs');
+  assert.equal(detectStack(root), 'nestjs');
 });
 
 test('stack detection keeps a known missing manifest distinct from an omitted one', (t) => {
@@ -42,8 +33,8 @@ test('stack detection keeps a known missing manifest distinct from an omitted on
   writeManifest(root, 'next');
   const rootEntries = readdirSync(root, { withFileTypes: true });
 
-  assert.equal(detect(root, { rootEntries, manifest: undefined }), 'generic');
-  assert.equal(detect(root, { rootEntries }), 'nextjs');
+  assert.equal(detectStack(root, { rootEntries, manifest: undefined }), 'generic');
+  assert.equal(detectStack(root, { rootEntries }), 'nextjs');
 });
 
 test('stack detection uses loaded root entries instead of listing the root again', (t) => {
@@ -53,6 +44,15 @@ test('stack detection uses loaded root entries instead of listing the root again
   const rootEntries = readdirSync(root, { withFileTypes: true });
   rmSync(pubspec);
 
-  assert.equal(detect(root, { rootEntries }), 'flutter');
-  assert.equal(detect(root), 'generic');
+  assert.equal(detectStack(root, { rootEntries }), 'flutter');
+  assert.equal(detectStack(root), 'generic');
+});
+
+test('stack detection ignores a loaded manifest when the loaded listing has no package.json', (t) => {
+  const root = fixture(t);
+  const rootEntries = readdirSync(root, { withFileTypes: true });
+  writeManifest(root, 'next');
+
+  assert.equal(detectStack(root, { rootEntries, manifest: { dependencies: { next: '1.0.0' } } }), 'generic');
+  assert.equal(detectStack(root), 'nextjs');
 });
