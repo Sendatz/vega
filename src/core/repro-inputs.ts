@@ -28,7 +28,14 @@ const SHA256 = /^[0-9a-f]{64}$/;
 const PATH_COMPONENT = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9_-])?$/;
 const WINDOWS_DEVICE = /^(?:con|prn|aux|nul|com[0-9]|lpt[0-9])(?:\.|$)/i;
 const LINE_OR_CONTROL = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+// Node's TAP reporter escapes control codes 8 to 13 before backslashes, so a tab and a literal \t print alike.
+// UTF-8 output also turns each lone surrogate into U+FFFD, the same text as a literal replacement character.
+const SHARED_TAP_SPELLING = /[\x08-\x0d\ufffd\p{Surrogate}]|\\[btnvfr]/u;
 const strictUtf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
+export function isAmbiguousTapName(name: string): boolean {
+  return SHARED_TAP_SPELLING.test(name);
+}
 
 function hold(reason: string): { readonly kind: 'hold'; readonly reason: string } {
   return { kind: 'hold', reason };
@@ -133,7 +140,9 @@ export function planReproInputs(
   const acceptance = readTest(manifest.acceptance);
   if (!implementation || !helper || !regression || !acceptance) return hold('file-invalid');
   if (isAmbiguous([implementation, helper, regression, acceptance].map((file) => file.path))) return hold('paths-ambiguous');
-  if (regression.name === acceptance.name) return hold('test-names-ambiguous');
+  if (regression.name === acceptance.name || isAmbiguousTapName(regression.name) || isAmbiguousTapName(acceptance.name)) {
+    return hold('test-names-ambiguous');
+  }
 
   return {
     kind: 'ready',
