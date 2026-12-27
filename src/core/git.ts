@@ -10661,7 +10661,10 @@ function tryExecExtendedWave8GitSubcommandSync(
     if (dirs === undefined || hasPackedRefsTurnSync(dirs.commonDir)) return undefined;
     if (statSync(join(dirs.gitDir, 'index.lock'), { throwIfNoEntry: false }) !== undefined) return undefined;
     let canonicalCwd: string;
-    try { canonicalCwd = realpathSync(cwd); } catch { return undefined; }
+    try {
+      canonicalCwd = realpathSync(cwd);
+      if (targetArg !== undefined && lstatSync(join(canonicalCwd, targetArg), { throwIfNoEntry: false }) !== undefined) return undefined;
+    } catch { return undefined; }
     const isRoot = dirs.gitDir === dirs.commonDir
       ? basename(dirs.commonDir) === '.git' && dirname(dirs.commonDir) === canonicalCwd
       : lstatSync(join(canonicalCwd, '.git'), { throwIfNoEntry: false })?.isFile() === true;
