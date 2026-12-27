@@ -100,7 +100,7 @@ import { compareExperiment } from './core/experiment.js';
 import { appendModelRunSample, economicsSamplesPath, readModelRunSamples, recordMeasuredCost } from './core/economics-store.js';
 import { parseCostEntry } from './cli-cost-entry.js';
 import { cliVersion, splitCommand, versionText, write, type Output } from './cli-version.js';
-import { commandGroupOrder, commands, globalOptions, option, type CommandDefinition } from './cli-help.js';
+import { commands, formatHelpText, globalOptions, helpJson, option, renderHelp } from './cli-help.js';
 import { executionCostsPath } from './core/execution-path.js';
 import { parseExecutionRecord, readExecutionCosts, recordExecutionCost } from './core/execution-store.js';
 import { summarizeExecutionCosts } from './core/execution-summary.js';
@@ -7625,40 +7625,6 @@ function formatCommandUsage(command: CanonicalCommand): string {
   return `Usage: svega ${command}${usage ? ` ${usage}` : ''} [--cwd <dir>] [--home <dir>] [--json]`;
 }
 
-function helpJson() {
-  const entries = Object.entries<CommandDefinition>(commands);
-  return {
-    primary: entries.filter(([, def]) => def.primary === true).map(([name]) => name),
-    commands: entries.map(([name, { group, summary, usage }]) => ({ name, group, summary, usage })),
-  };
-}
-
-function formatHelpText(all: boolean): string {
-  const entries = Object.entries<CommandDefinition>(commands)
-    .filter(([, def]) => all || def.primary === true);
-  const width = Math.max(10, ...entries.map(([name]) => name.length + 2));
-  const lines = [
-    'Vega checks code changes and tracks tasks through review and merge.',
-    '',
-    'Usage: svega <command> [options]',
-  ];
-  for (const { id, heading } of commandGroupOrder) {
-    const groupEntries = entries.filter(([, def]) => def.group === id);
-    if (groupEntries.length === 0) continue;
-    lines.push('', heading);
-    for (const [name, { summary }] of groupEntries) {
-      lines.push(`  ${name.padEnd(width)}${summary}`);
-    }
-  }
-  if (!all) {
-    lines.push('', 'In a coding tool, type /svega and say what you want built or fixed.');
-  } else {
-    lines.push('');
-  }
-  lines.push('Run "svega help --all" for every command, "svega <command> --help" for options.');
-  return lines.join('\n');
-}
-
 function help(args: Invocation): number {
   if (args.flag('all')) {
     args.print(helpJson(), formatHelpText(true));
@@ -8294,7 +8260,7 @@ export async function runCli(argv: readonly string[], io: CliIO = {}): Promise<n
       return 0;
     }
     if (rawCommand === '--help' || rawCommand === '-h') {
-      write(stdout, args.includes('--json') ? JSON.stringify(helpJson(), null, 2) : formatHelpText(args.includes('--all')));
+      write(stdout, renderHelp(args));
       return 0;
     }
     let command = rawCommand;
