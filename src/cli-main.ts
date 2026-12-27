@@ -315,10 +315,11 @@ function detectedRouting(args: Invocation, harnesses = detectInstalledHarnesses(
 }
 
 function staticOptions(root: string, stack: StackId, scope: ChangedScope,
-  policyPreset: PolicyPreset, env: NodeJS.ProcessEnv, inputs: Parameters<typeof detectPackageManager>[1]) {
+  policyPreset: PolicyPreset, env: NodeJS.ProcessEnv, inputs: Parameters<typeof detectPackageManager>[1],
+  selection = detectWorkspaceSelection(root, inputs)) {
   const worktreeId = computeWorktreeId(root);
   const packageManager = detectPackageManager(root, inputs);
-  const { workspaceRoots, inferred } = detectWorkspaceSelection(root, inputs);
+  const { workspaceRoots, inferred } = selection;
   return {
     profile: {
       stack, worktreeRoot: root, worktreeId, baseRef: scope.baseRef, baseSha: scope.baseSha, scope,
@@ -2478,10 +2479,11 @@ async function inspectChecks(args: Invocation, cwd: string, base: string, full: 
   policyPreset?: PolicyPreset, approvalRoot?: string) {
   const repo = await repository(args, cwd, approvalRoot);
   const { root, stack } = repo;
+  const workspaceSelection = detectWorkspaceSelection(root, repo.stackInputs);
   const [scope, resolved] = await Promise.all([checkScope(root, base, files, full), resolvePolicy(args, repo)]);
   const { policy } = resolved;
   const options = {
-    ...staticOptions(root, stack, scope, policyPreset ?? policy.policyPreset, args.env, repo.stackInputs),
+    ...staticOptions(root, stack, scope, policyPreset ?? policy.policyPreset, args.env, repo.stackInputs, workspaceSelection),
     policy: { ...policy, policyPreset: policyPreset ?? policy.policyPreset },
     env: args.env,
     ...(files.length || !full ? { targetFiles: scope.changedFiles } : {}),
