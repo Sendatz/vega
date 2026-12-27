@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
-import test, { type TestContext } from 'node:test';
+import test, { after, before, type TestContext } from 'node:test';
 import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './git.js';
 import { withAmbientEnv } from './signing-env.js';
 
@@ -13,9 +13,8 @@ const divergedCommands = [
   ['rebase', '-q', 'main'],
 ] as const;
 
-function makeFixture(t: TestContext) {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-empty-parents-')));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+function makeRepository(temp: string) {
+  const root = realpathSync(temp);
   const repo = join(root, 'repo');
   const home = join(root, 'home');
   for (const dir of [repo, home]) mkdirSync(dir);
@@ -40,6 +39,11 @@ function makeFixture(t: TestContext) {
     mkdirSync(dirname(join(repo, path)), { recursive: true });
     writeFileSync(join(repo, path), text);
   };
+  return { repo, git, commit, write };
+}
+
+function prepareHistory(temp: string) {
+  const { repo, git, commit, write } = makeRepository(temp);
   assert.equal(git('init', '-q', '-b', 'main', '--object-format=sha1'), '');
   for (const path of [...removedFiles, 'pair/keep.txt']) write(path);
   const base = commit('base');
@@ -48,7 +52,27 @@ function makeFixture(t: TestContext) {
   assert.equal(git('checkout', '-q', '-b', 'topic', base), '');
   write('topic.txt');
   const topic = commit('topic');
+  return { repo, base, main, topic };
+}
 
+const createRoot = () => mkdtempSync(join(tmpdir(), 'svega-empty-parents-'));
+const cleanup = (root: string) => rmSync(root, { recursive: true, force: true });
+let templateRoot: string | undefined;
+let history: ReturnType<typeof prepareHistory>;
+before(() => {
+  templateRoot = createRoot();
+  history = prepareHistory(templateRoot);
+});
+after(() => {
+  if (templateRoot !== undefined) cleanup(templateRoot);
+});
+
+function makeFixture(t: TestContext) {
+  const root = createRoot();
+  t.after(() => cleanup(root));
+  const { repo, git, write } = makeRepository(root);
+  const { base, main, topic } = history;
+  cpSync(history.repo, repo, { recursive: true });
   const layout = () => readdirSync(repo, { recursive: true })
     .map((path) => String(path).split(sep).join('/'))
     .filter((path) => path !== '.git' && !path.startsWith('.git/'))
