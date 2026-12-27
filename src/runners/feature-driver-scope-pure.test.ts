@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import test, { after, before } from 'node:test';
-import { execGit } from '../core/git.js';
+import { execFixtureGit } from '../core/git-setup.test.fixture.js';
 import { changedPathsWithPreviousNames, runFeatureDrivers } from './feature-driver.js';
 import {
   enterFeatureDriverGitEnv,
@@ -32,7 +32,7 @@ test('the driver rejects an internal cache and checks stale HEAD only for select
   assert.equal(empty.runDir, undefined);
   await assert.rejects(readdir(options.cacheRoot), { code: 'ENOENT' });
 
-  await execGit(options.repoRoot, ['checkout', '--detach', options.baseSha]);
+  execFixtureGit(options.repoRoot, ['checkout', '--detach', options.baseSha]);
   const stale = await runFeatureDrivers({
     ...options, featureMap: options.featureMap.filter((entry) => entry.id === 'pay-api'), drivers: [],
   });
