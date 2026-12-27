@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, readFile, readdir, realpath, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { after, before, describe, test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { execGit, tryExecGitSyncInProcess, tryIsWorktreeCleanAtHead, tryResolveLooseCommit } from '../core/git.js';
+import { execFixtureGit } from '../core/git-setup.test.fixture.js';
+import { execGit, tryIsWorktreeCleanAtHead, tryResolveLooseCommit } from '../core/git.js';
 import { recheckLandedFeatures, type LandedPolicy, type LandedRecheckOptions } from './post-merge-recheck.js';
 
 describe('post-merge recheck', () => {
@@ -49,7 +49,7 @@ function getTemplatePair(format: 'sha1' | 'sha256'): TemplatePair {
       '-c', 'user.name=fixture', '-c', 'user.email=fixture@example.invalid',
       '-c', 'commit.gpgSign=false', '-c', 'gc.auto=0', '-c', 'gc.autoDetach=false', '-c', 'maintenance.auto=false', ...args,
     ];
-    return (tryExecGitSyncInProcess(cwd, full) ?? execFileSync('git', full, { cwd, encoding: 'utf8' })).trim();
+    return execFixtureGit(cwd, full).trim();
   };
   g(tplRoot, 'init', '--template=', '-qb', 'main', `--object-format=${format}`, baseDir);
   g(baseDir, 'config', 'uploadpack.allowFilter', 'true');
@@ -136,8 +136,8 @@ test('runs both names of a rename on the local merge and leaves the dirty caller
   const { merge, git, calls, loaded } = await fixture(t);
   const options = await merge();
   const { repoRoot, cacheRoot, mergeCommitSha } = options;
-  await git('switch', '-q', '--detach', 'HEAD^1');
-  const parent = await git('rev-parse', 'HEAD');
+  const parent = await git('rev-parse', 'HEAD^1');
+  execFixtureGit(repoRoot, ['switch', '-q', '--detach', parent]);
   writeFileSync(join(repoRoot, 'old.txt'), 'dirty');
   writeFileSync(join(repoRoot, 'new.txt'), 'false');
   const before = await gitFiles(repoRoot);

@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readdir, readFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import test, { after, before } from 'node:test';
+import { checkoutKeepingFile } from '../core/git-setup.test.fixture.js';
 import { execGit } from '../core/git.js';
 import { runFeatureDrivers } from './feature-driver.js';
 import { enterFeatureDriverGitEnv, leaveFeatureDriverGitEnv } from './feature-driver-authorization.test.fixture.js';
@@ -80,8 +81,7 @@ test('a web mismatch fails the report while the other mapped features still run'
 test('a README-only change remains uncovered and creates no run directory', async (t) => {
   const options = await featureDriverFixture(t);
   const { repoRoot, baseSha } = options;
-  await execGit(repoRoot, ['checkout', '--detach', baseSha]);
-  await execGit(repoRoot, ['checkout', options.headSha, '--', 'README.md']);
+  checkoutKeepingFile(repoRoot, baseSha, 'README.md');
   await execGit(repoRoot, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'README only']);
   const headSha = (await execGit(repoRoot, ['rev-parse', 'HEAD'])).trim();
   assert.deepEqual(await runFeatureDrivers({ ...options, headSha }), {

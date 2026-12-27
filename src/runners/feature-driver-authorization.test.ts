@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test, { after, before } from 'node:test';
+import { execFixtureGit } from '../core/git-setup.test.fixture.js';
 import { execGit } from '../core/git.js';
-import type { VerifyDriverSpec } from '../types.js';
 import {
   runFeatureBaseline, runFeatureDrivers, type FeatureDriverOptions,
 } from './feature-driver.js';
@@ -90,11 +90,11 @@ test('a baseline needs the evaluated checkout, trust, a named scenario and a dis
   for (const [overrides, reason] of cases) {
     await assertBlocked(await runFeatureBaseline({ ...options, ...overrides }), marker, reason, JSON.stringify(overrides));
   }
-  await execGit(options.repoRoot, ['checkout', '--detach', options.baseSha]);
+  execFixtureGit(options.repoRoot, ['checkout', '--detach', options.baseSha]);
   const stale = await runFeatureBaseline({ ...options, drivers: [missing] });
   await assertBlocked(stale, marker, 'Target worktree HEAD is not the evaluated head commit.');
 
-  await execGit(options.repoRoot, ['checkout', '--detach', options.headSha]);
+  execFixtureGit(options.repoRoot, ['checkout', '--detach', options.headSha]);
   const trusted = await runFeatureBaseline(options);
   const [feature] = trusted.features;
   assert.equal(trusted.status, 'fail');
@@ -118,10 +118,7 @@ test('foreground start commands that only mention or disable daemonization still
     `>"$SVEGA_TMP_DIR/nohup" ${s} >&2`, `echo a2>"$SVEGA_TMP_DIR/nohup" '>' nohup \\> setsid; ${s}`,
   ];
   await mapBounded(starts, async (start) => {
-    const fg: VerifyDriverSpec = {
-      ...driver, kind: 'web', start, diagnose, teardown,
-    };
-    const report = await runFeatureDrivers({ ...options, drivers: [fg] });
+    const report = await runFeatureDrivers({ ...options, drivers: [{ ...driver, kind: 'web', start, diagnose, teardown }] });
     const [f] = report.features;
     assert.equal(f?.status, 'pass', `${start} ${JSON.stringify(f?.reasons)}`);
     assert.equal(report.status, 'pass', start);

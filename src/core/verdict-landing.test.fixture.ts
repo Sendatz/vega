@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
 import type { VerdictRecord } from '../types.js';
 import { copyDirSync, resolveCacheRoot } from './cache.js';
+import { execFixtureGit, isFixtureSetupCommand } from './git-setup.test.fixture.js';
 import { execGit, tryCommitAllLooseSync, tryExecGitSyncInProcess, tryResolveLooseCommit } from './git.js';
 import { computeGitPatchId } from './verdict-ledger.js';
 
@@ -72,7 +73,7 @@ export async function fixture(t: TestContext) {
   t.after(() => rm(directory, { recursive: true, force: true }));
   const repo = join(directory, 'repo');
   copyDirSync(ensureVerdictRepoTemplate(), repo);
-  const git = (...args: string[]) => execGit(repo, args);
+  const git = async (...args: string[]) => (isFixtureSetupCommand(args) ? execFixtureGit : execGit)(repo, args);
   const commit = async (files: Record<string, string | null>) => {
     for (const [path, content] of Object.entries(files)) {
       const file = join(repo, path);

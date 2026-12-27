@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { execGit } from '../core/git.js';
+import { execFixtureGit } from '../core/git-setup.test.fixture.js';
 import { runFeatureBaseline, runFeatureDrivers } from './feature-driver.js';
 import { assertBlocked, changedPaths, entry, fixture, setupFeatureDriverCoreEnv } from './feature-driver-core.test.fixture.js';
 
@@ -33,7 +33,7 @@ test('untrusted, missing policy and duplicate driver cases refuse execution', as
 
 test('a stale checkout blocks both operations before launch', async (t) => {
   const input = await fixture(t);
-  await execGit(input.options.repoRoot, ['checkout', '--detach', input.summary.baseSha]);
+  execFixtureGit(input.options.repoRoot, ['checkout', '--detach', input.summary.baseSha]);
   for (const run of [runFeatureDrivers, runFeatureBaseline]) {
     await assertBlocked(input, await run(input.options), 'Target worktree HEAD is not the evaluated head commit.');
   }

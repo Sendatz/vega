@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { execFixtureGit } from '../core/git-setup.test.fixture.js';
 import { execGit } from '../core/git.js';
 import { withAmbientEnv } from '../core/signing-env.js';
 import { fixture } from './adapters.test.fixture.js';
@@ -40,7 +41,7 @@ test('creates Git worktrees under the cache and preserves dirty job files', asyn
   await writeFile(join(handle.worktreeRoot, 'example.txt'), 'job edit');
   await assert.rejects(removeIsolatedWorktree(handle, { deleteBranch: true }), /modified|dirty/i);
   assert.equal(await readFile(join(handle.worktreeRoot, 'example.txt'), 'utf8'), 'job edit');
-  await execGit(handle.worktreeRoot, ['restore', 'example.txt']);
+  execFixtureGit(handle.worktreeRoot, ['restore', 'example.txt']);
   const otherHead = '0'.repeat(40);
   await assert.rejects(removeIsolatedWorktree(handle, { deleteBranch: true, expectedHeadSha: otherHead }), new RegExp(`is no longer at ${otherHead}$`));
   assert.equal(await readFile(join(handle.worktreeRoot, 'example.txt'), 'utf8'), 'base');

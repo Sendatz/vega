@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { execFixtureGit } from './git-setup.test.fixture.js';
 import { execGit } from './git.js';
 import { evaluateTrunkImpact } from './landing.js';
 import { computeGitPatchId } from './verdict-ledger.js';
@@ -43,7 +44,7 @@ test('checks the merge result for changed callers in the trunk snapshot', async 
 
 test('blocks landing after a committed code edit changes the verified patch', async (t) => {
   const input = await diverged(t, { 'lib.ts': 'export const value = 2;\n' }, { 'docs.md': 'Trunk moved\n' });
-  await execGit(input.worktreeRoot, ['checkout', 'feature']);
+  execFixtureGit(input.worktreeRoot, ['checkout', 'feature']);
   await writeFile(join(input.worktreeRoot, 'lib.ts'), 'export const value = 3;\n');
   await execGit(input.worktreeRoot, ['commit', '-am', 'edit verified patch']);
   const currentHeadSha = (await execGit(input.worktreeRoot, ['rev-parse', 'HEAD'])).trim();

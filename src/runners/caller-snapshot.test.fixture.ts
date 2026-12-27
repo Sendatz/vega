@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { after, before, type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
+import { execFixtureGit, isFixtureSetupCommand } from '../core/git-setup.test.fixture.js';
 import { execGit } from '../core/git.js';
 import { callerSnapshot } from './caller-snapshot.js';
 
@@ -45,7 +46,7 @@ export async function fixture(t: TestContext) {
   t.after(() => rm(root, { recursive: true, force: true }));
   const repo = join(root, 'repo');
   await mkdir(join(repo, 'nested'), { recursive: true });
-  const git = (...args: string[]) => execGit(repo, [
+  const git = async (...args: string[]) => (isFixtureSetupCommand(args) ? execFixtureGit : execGit)(repo, [
     '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args,
   ]);
   const status = () => git(
