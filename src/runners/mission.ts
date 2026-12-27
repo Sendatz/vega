@@ -129,9 +129,10 @@ function hasErrorCode(error: unknown, code: string): boolean {
   return error instanceof Error && 'code' in error && error.code === code;
 }
 
-async function assertCacheDirectory(directory: string): Promise<void> {
+async function assertCacheDirectory(directory: string, inspected?: Set<string>): Promise<void> {
   if (await canonicalPath(directory) !== directory) throw new Error(`Redirected mission cache directory: ${directory}`);
-  for (let ancestor = directory; ; ancestor = dirname(ancestor)) {
+  for (let ancestor = directory; !inspected?.has(ancestor); ancestor = dirname(ancestor)) {
+    inspected?.add(ancestor);
     try {
       await lstat(join(ancestor, '.git'));
       throw new Error(`Mission cache directory must be outside Git worktrees: ${directory}`);
@@ -452,7 +453,8 @@ export async function prepareMission(options: PrepareMissionOptions): Promise<Pr
   const runId = randomUUID();
   const worktreeDir = dirname(jobPaths(cacheRoot, runId, 0).worktreePath);
   const path = manifestPath(cacheRoot, runId);
-  await Promise.all([assertCacheDirectory(worktreeDir), assertCacheDirectory(dirname(path))]);
+  const inspected = new Set<string>();
+  await Promise.all([assertCacheDirectory(worktreeDir, inspected), assertCacheDirectory(dirname(path), inspected)]);
   const fastBase = await tryResolveLooseCommit(repoRoot, baseRef);
   const baseSha = typeof fastBase === 'string'
     ? fastBase
