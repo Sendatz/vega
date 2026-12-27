@@ -1873,10 +1873,10 @@ function textMaySetAttributesFile(text: string): boolean {
   return /\battributesfile\b|\[include/i.test(text.replace(disabledAttributesFile, ''));
 }
 
-function configMaySetAttributesFile(filePath: string): boolean {
+function configMayMatch(filePath: string, matches: (text: string) => boolean): boolean {
   const st = statSync(filePath, { throwIfNoEntry: false });
   if (st === undefined) return false;
-  return !st.isFile() || textMaySetAttributesFile(readFileSync(filePath, 'utf8'));
+  return !st.isFile() || matches(readFileSync(filePath, 'utf8'));
 }
 
 function isDisabledConfigPath(path: string): boolean {
@@ -1897,11 +1897,10 @@ function hasInlineAttributesFile(env: NodeJS.ProcessEnv): boolean {
   return false;
 }
 
-function userAttributesMayApply(worktreeRoot: string, commonDir: string, env: NodeJS.ProcessEnv = ambientEnv()): boolean {
-  if (!hasBenignGitConfigEnv(env)) return true;
-  if (hasInlineAttributesFile(env)) return false;
-  const localCfg = getSyncTurnCommonDirState(commonDir).rawConfig;
-  if (/worktreeConfig/i.test(localCfg) || textMaySetAttributesFile(localCfg)) return true;
+function userConfigPaths(
+  worktreeRoot: string,
+  env: NodeJS.ProcessEnv,
+): { readonly userDir: string | undefined; readonly configs: readonly string[] } {
   const systemDisabled = /^(?:1|true|yes|on)$/i.test(env.GIT_CONFIG_NOSYSTEM ?? '');
   const home = attributesHome(env, systemDisabled);
   const userDir = env.XDG_CONFIG_HOME || (home === undefined ? undefined : `${home}/.config`);
@@ -1917,11 +1916,72 @@ function userAttributesMayApply(worktreeRoot: string, commonDir: string, env: No
     if (userDir !== undefined) configs.push(`${userDir}/git/config`);
   }
   const locate = (path: string): string => isAbsolute(path) ? path : `${realpathSync(worktreeRoot)}/${path}`;
+  return {
+    userDir: userDir === undefined ? undefined : locate(userDir),
+    configs: configs.filter((path) => !isDisabledConfigPath(path)).map((path) => locate(path)),
+  };
+}
+
+function userAttributesMayApply(worktreeRoot: string, commonDir: string, env: NodeJS.ProcessEnv = ambientEnv()): boolean {
+  if (!hasBenignGitConfigEnv(env)) return true;
+  if (hasInlineAttributesFile(env)) return false;
+  const localCfg = getSyncTurnCommonDirState(commonDir).rawConfig;
+  if (/worktreeConfig/i.test(localCfg) || textMaySetAttributesFile(localCfg)) return true;
   try {
-    if (userDir !== undefined && statSync(locate(`${userDir}/git/attributes`), { throwIfNoEntry: false }) !== undefined) return true;
-    return configs.some((path) => !isDisabledConfigPath(path) && configMaySetAttributesFile(locate(path)));
+    const { userDir, configs } = userConfigPaths(worktreeRoot, env);
+    if (userDir !== undefined && statSync(`${userDir}/git/attributes`, { throwIfNoEntry: false }) !== undefined) return true;
+    return configs.some((path) => configMayMatch(path, textMaySetAttributesFile));
   } catch {
     return true;
+  }
+}
+
+function textMaySetMergeSubject(text: string): boolean {
+  return /\[(?:merge|include(?:if)?)\b|\bmergeoptions\b/i.test(text);
+}
+
+function isConfiguredRemoteBranch(commonDir: string, name: string): boolean {
+  const config = readFileSync(join(commonDir, 'config'), 'utf8');
+  const remotes = [...config.matchAll(/^[ \t]*\[remote[ \t]+"([^"\\\r\n]+)"\][ \t]*\r?$/gim)];
+  return remotes.some(([, remote]) => remote !== undefined && name.startsWith(`${remote}/`));
+}
+
+function tryDefaultMergeSubjectSync(
+  worktreeRoot: string,
+  { gitDir, commonDir }: LocalGitDirs,
+  env: NodeJS.ProcessEnv,
+  target: string,
+  headSha: string,
+  otherSha: string,
+): string | undefined {
+  const pointsTo = (ref: string, sha: string): boolean =>
+    readFileSync(join(commonDir, ref), 'utf8').trim() === sha;
+  const targetExistsIn = (dirs: readonly string[]): boolean =>
+    dirs.some((dir) => existsSync(join(commonDir, dir, target)));
+  try {
+    const configs = [join(commonDir, 'config'), ...userConfigPaths(worktreeRoot, env).configs];
+    if (configs.some((path) => configMayMatch(path, textMaySetMergeSubject))) return undefined;
+    let kind = 'commit';
+    if (target === otherSha) {
+      if (targetExistsIn(['', 'refs', 'refs/tags', 'refs/heads', 'refs/remotes'])) return undefined;
+    } else {
+      const [, namespace, name] = /^(?:refs\/(heads|remotes)\/)?(?!refs\/)(.+)$/.exec(target) ?? [];
+      if (name === undefined || !isSimpleValidBranchName(name)) return undefined;
+      const isRemote = namespace === 'remotes' || (namespace === undefined && !targetExistsIn(['refs/heads']));
+      if (isRemote) {
+        if (!isConfiguredRemoteBranch(commonDir, name)) return undefined;
+        if (namespace === undefined && targetExistsIn(['', 'refs', 'refs/tags'])) return undefined;
+      }
+      if (!pointsTo(`refs/${isRemote ? 'remotes' : 'heads'}/${name}`, otherSha)) return undefined;
+      kind = isRemote ? 'remote-tracking branch' : 'branch';
+    }
+    const head = readFileSync(join(gitDir, 'HEAD'), 'utf8').trim();
+    const destination = head === headSha ? 'HEAD' : head.replace(/^ref: refs\/heads\//, '');
+    if (head !== headSha && !pointsTo(`refs/heads/${destination}`, headSha)) return undefined;
+    const suffix = destination === 'main' || destination === 'master' ? '' : ` into ${destination}`;
+    return `Merge ${kind} '${target}'${suffix}`;
+  } catch {
+    return undefined;
   }
 }
 
@@ -10203,6 +10263,8 @@ function tryExecExtendedWave8GitSubcommandSync(
     const outcome = tryMergeTwoLooseFlatTreesSync(objectsDirs, repoFmt, headSha, otherSha, pending);
     if (outcome === undefined) return undefined;
     if (!noFf && !noEdit && msg === undefined) return undefined;
+    const subject = msg ?? tryDefaultMergeSubjectSync(canonicalCwd, dirs, env, targetArg, headSha, otherSha);
+    if (subject === undefined) return undefined;
     const authorName = env.GIT_AUTHOR_NAME ?? inline.inlineName ?? parsedLocal.userName;
     const authorEmail = env.GIT_AUTHOR_EMAIL ?? inline.inlineEmail ?? parsedLocal.userEmail;
     if (!authorName || !authorEmail || /[\r\n<>]/.test(authorName) || /[\r\n<>]/.test(authorEmail)) return undefined;
@@ -10216,7 +10278,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     const headFlat = headTreeSha === undefined ? undefined : flattenLooseGeneralTreeSync(objectsDirs, headTreeSha, repoFmt);
     if (headFlat === undefined) return undefined;
     const ts = Math.floor(Date.now() / 1000);
-    const mergeMsg = `${(msg ?? `Merge branch '${targetArg}'`).replace(/\n$/, '')}\n`;
+    const mergeMsg = `${subject.replace(/\n$/, '')}\n`;
     const commitBody = Buffer.from(
       `tree ${outcome.treeSha}\nparent ${headSha}\nparent ${otherSha}\nauthor ${authorName} <${authorEmail}> ${ts} +0000\ncommitter ${authorName} <${authorEmail}> ${ts} +0000\n\n${mergeMsg}`,
       'utf8',
