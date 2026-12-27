@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
@@ -18,9 +19,11 @@ async function repository(t: TestContext, format: 'sha1' | 'sha256' = 'sha1') {
     PATH: process.env['PATH'], HOME: cwd, XDG_CONFIG_HOME: cwd,
     GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1',
   };
+  const identity = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid'];
+  const inProcess = (...args: string[]) => tryExecGitSyncInProcess(cwd, [...identity, ...args], env);
   const git = (...args: string[]): string => {
-    const full = ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', ...args];
-    const fast = tryExecGitSyncInProcess(cwd, full, env);
+    const full = [...identity, ...args];
+    const fast = inProcess(...args);
     if (fast !== undefined) return fast;
     return execFileSync('git', full, { cwd, env, encoding: 'utf8', stdio: 'pipe' });
   };
@@ -29,7 +32,7 @@ async function repository(t: TestContext, format: 'sha1' | 'sha256' = 'sha1') {
     '--no-optional-locks', 'status', '--porcelain=v2', '-z', '--branch', '--no-renames', '--untracked-files=all',
   ));
   const write = (path: string, text: string) => writeFile(join(cwd, path), text);
-  return { git, status, write };
+  return { cwd, git, inProcess, status, write };
 }
 
 const unusual = '  first\tsecond\nthird\\last  ';
@@ -82,19 +85,55 @@ test('distinguishes an index-only change while worktree content and MM stay the 
   assert.deepEqual(status().entries, [{ path: 'file', record: prefix + first + ' file' }]);
 });
 
+function unmergedIndex(indexes: readonly Buffer[], path: string): Buffer {
+  const entryLength = (62 + Buffer.byteLength(path) + 8) & ~7;
+  const header = Buffer.from('DIRC\0\0\0\x02\0\0\0\0', 'latin1');
+  header.writeUInt32BE(indexes.length, 8);
+  const entries = indexes.map((index, position) => {
+    const entry = Buffer.from(index.subarray(12, 12 + entryLength));
+    entry.writeUInt16BE(entry.readUInt16BE(60) | ((position + 1) << 12), 60);
+    return entry;
+  });
+  const body = Buffer.concat([header, ...entries]);
+  return Buffer.concat([body, createHash('sha1').update(body).digest()]);
+}
+
 test('preserves all three conflict stages and the unmerged name', posixOnly, async (t) => {
-  const { git, status, write } = await repository(t);
+  const { cwd, git, inProcess, status, write } = await repository(t);
+  const gitDir = join(cwd, '.git');
+  const committed = async () => ({
+    blob: git('rev-parse', 'HEAD:' + unusual).trim(),
+    index: await readFile(join(gitDir, 'index')),
+  });
+  const state = async () => ({
+    names: (await readdir(gitDir)).sort(),
+    contents: await Promise.all([
+      join(gitDir, 'index'), join(gitDir, 'HEAD'),
+      join(gitDir, 'refs/heads/main'), join(gitDir, 'refs/heads/other'), join(cwd, unusual),
+    ].map((path) => readFile(path, 'base64'))),
+  });
   await write(unusual, 'base\n');
   git('add', '-A');
   git('commit', '-qm', 'base');
+  const base = await committed();
   git('switch', '-qc', 'other');
   await write(unusual, 'other\n');
   git('commit', '-qam', 'other');
+  const other = await committed();
   git('switch', '-q', 'main');
   await write(unusual, 'main\n');
   git('commit', '-qam', 'main');
-  assert.throws(() => git('merge', 'other'));
+  const main = await committed();
+  const blobs = [base.blob, main.blob, other.blob];
+  assert.equal(new Set(blobs).size, 3);
+
+  const before = await state();
+  assert.equal(inProcess('merge', 'other'), undefined);
+  assert.deepEqual(await state(), before);
+
+  await writeFile(join(gitDir, 'index'), unmergedIndex([base.index, main.index, other.index], unusual));
   const stages = [1, 2, 3].map((stage) => git('rev-parse', ':' + stage + ':' + unusual).trim());
+  assert.deepEqual(stages, blobs);
   const record = 'u UU N... 100644 100644 100644 100644 ' + stages.join(' ') + ' ' + unusual;
   assert.deepEqual(status().entries, [{ path: unusual, record }]);
 });
