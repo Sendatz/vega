@@ -67,12 +67,23 @@ export function detectPackageManager(
   return manager === 'pnpm' || manager === 'yarn' || manager === 'bun' ? manager : 'npm';
 }
 
+export function detectWorkspaceSelection(
+  worktreeRoot: string,
+  preloaded?: PreloadedRootInputs,
+): { readonly workspaceRoots: readonly string[]; readonly inferred: boolean } {
+  const root = readRootEntries(worktreeRoot, preloaded?.rootEntries);
+  const declared = declaredWorkspaceRoots(worktreeRoot, root, preloaded);
+  return {
+    workspaceRoots: declared ?? inferredSourceRoots(worktreeRoot, root),
+    inferred: declared === undefined || declared.length === 0,
+  };
+}
+
 export function detectWorkspaceRoots(
   worktreeRoot: string,
   preloaded?: PreloadedRootInputs,
 ): readonly string[] {
-  const root = readRootEntries(worktreeRoot, preloaded?.rootEntries);
-  return declaredWorkspaceRoots(worktreeRoot, root, preloaded) ?? inferredSourceRoots(worktreeRoot, root);
+  return detectWorkspaceSelection(worktreeRoot, preloaded).workspaceRoots;
 }
 
 export function isInferredWorkspaceRoots(worktreeRoot: string, workspaceRoots: readonly string[]): boolean {

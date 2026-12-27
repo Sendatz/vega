@@ -132,7 +132,7 @@ import type { ScopeDecision } from './core/scope-decision.js';
 import { discoverSkillEcosystem } from './core/skill-ecosystem.js';
 import { ambientEnv, withAmbientEnv } from './core/signing-env.js';
 import { buildGateRuntimeReceipt, captureGateRuntime } from './core/gate-runtime-snapshot.js';
-import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, playwrightConfigs } from './core/stack-detector.js';
+import { computeWorktreeId, dependencyCruiserConfigs, detectPackageManager, detectStack, detectWorkspaceRoots, detectWorkspaceSelection, playwrightConfigs } from './core/stack-detector.js';
 import { nextActionAfterImpact } from './core/next-hold.js';
 import { planNextRound } from './core/next-plan.js';
 import { classifyTaskModel, requireTaskIdentity } from './core/task-model.js';
@@ -318,12 +318,14 @@ function staticOptions(root: string, stack: StackId, scope: ChangedScope,
   policyPreset: PolicyPreset, env: NodeJS.ProcessEnv, inputs: Parameters<typeof detectPackageManager>[1]) {
   const worktreeId = computeWorktreeId(root);
   const packageManager = detectPackageManager(root, inputs);
+  const { workspaceRoots, inferred } = detectWorkspaceSelection(root, inputs);
   return {
     profile: {
       stack, worktreeRoot: root, worktreeId, baseRef: scope.baseRef, baseSha: scope.baseSha, scope,
-      projectName: basename(root), workspaceRoots: detectWorkspaceRoots(root, inputs), policyPreset,
+      projectName: basename(root), workspaceRoots, policyPreset,
       ...(packageManager === undefined ? {} : { packageManager }),
     },
+    workspaceRootsInferred: inferred,
     cachePaths: resolveCachePaths(stack, worktreeId, env),
     svegaRoot,
   };
