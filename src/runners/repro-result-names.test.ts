@@ -138,6 +138,58 @@ test('holds both names that share a printed control escape', () => {
   }
 });
 
+test('holds names that share a printed replacement character', () => {
+  const texts = [
+    ['\ufffd', '\ufffd'],
+    ['\ud83c', '\ufffd'],
+    ['\udf1f', '\ufffd'],
+    ['\udf1f\ud83c', '\ufffd\ufffd'],
+  ] as const;
+  const surroundings = [
+    ['a', 'a', 'b'],
+    ['fix #132 ', 'fix \\#132 ', ''],
+    ['値 #7 ', '値 \\#7 ', '値'],
+    ['🌟', '🌟', '🌟'],
+  ] as const;
+  for (const [text, printedText] of texts) {
+    for (const [prefix, printedPrefix, suffix] of surroundings) {
+      const title = `${prefix}${text}${suffix}`;
+      const printed = `${printedPrefix}${printedText}${suffix}`;
+      for (const subject of subjects) {
+        const input = inputFor(subject, title, printed);
+        for (const point of ['pass', 'fail'] as const) {
+          assert.deepEqual(
+            assessReproResults({ ...input, [subject]: report(printed, point) }),
+            { kind: 'hold', reason: 'test names are ambiguous in TAP output' },
+            `${subject} ${point} ${JSON.stringify(title)}`,
+          );
+        }
+      }
+    }
+  }
+});
+
+test('matches names with valid surrogate pairs', () => {
+  const names = [
+    ['🌟', '🌟'],
+    ['\ud83c\udf1f', '🌟'],
+    ['🌟🌟 again', '🌟🌟 again'],
+    ['値 #7 🌟 を返す', String.raw`値 \#7 🌟 を返す`],
+    ['𠮷野家', '𠮷野家'],
+  ] as const;
+  for (const [title, printed] of names) {
+    for (const subject of subjects) {
+      const input = inputFor(subject, title, printed);
+      assert.deepEqual(assessReproResults(input), { kind: 'pass' }, `${subject} ${title}`);
+      assert.deepEqual(
+        assessReproResults({ ...input, [subject]: report(printed, 'fail') }),
+        { kind: 'fail', failed: [subject] },
+        `${subject} ${title}`,
+      );
+    }
+  }
+});
+
 test('explains that a title is ambiguous', () => {
   assert.deepEqual(assessReproResults(inputFor('regression', String.raw`a\tb`, String.raw`a\\tb`)), {
     kind: 'hold',

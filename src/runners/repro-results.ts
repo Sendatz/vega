@@ -33,7 +33,8 @@ function isLabel(name: unknown): boolean {
 }
 
 // Node's TAP reporter escapes control codes 8 to 13 before backslashes, so a tab and a literal \t print alike.
-const SHARED_TAP_SPELLING = /[\x08-\x0d]|\\[btnvfr]/;
+// UTF-8 output also turns each lone surrogate into U+FFFD, the same text as a literal replacement character.
+const SHARED_TAP_SPELLING = /[\x08-\x0d\ufffd\p{Surrogate}]|\\[btnvfr]/u;
 
 function printedTapName(name: string): string | undefined {
   return SHARED_TAP_SPELLING.test(name) ? undefined : name.replace(/[\\#]/g, '\\$&');
