@@ -20,9 +20,14 @@ const targets = {
 } satisfies Record<string, Files>;
 
 const merge = ['merge', '-q', '--no-edit'];
-const cherryPick = ['cherry-pick', '-q'];
+const cherryPick = ['cherry-pick'];
 const rebase = ['rebase', '-q'];
 const reset = ['reset', '-q', '--hard'];
+
+function assertSuccess(command: readonly string[], branch: string, result: string | undefined, label: string): void {
+  if (command === cherryPick) assert.match(result ?? '', new RegExp(`^\\[detached [0-9a-f]{7}\\] ${branch}\\n$`), label);
+  else assert.equal(result, '', label);
+}
 
 function makeFixture(t: TestContext, branches: readonly (keyof typeof targets)[]) {
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'svega-worktree-mode-')));
@@ -104,7 +109,8 @@ test('tree updates that flip an executable bit go to native Git unchanged where 
   for (const [command, branch] of cases) {
     const label = `${command[0]} ${branch}`;
     const result = git(...command, branch);
-    assert.equal(result, posix ? undefined : '', label);
+    if (posix) assert.equal(result, undefined, label);
+    else assertSuccess(command, branch, result, label);
     if (result === undefined) {
       assert.deepEqual(state(), before, label);
     } else {
@@ -118,7 +124,7 @@ test('tree updates that keep every executable bit still finish in process', (t) 
   const { repo, git, topic, assertFiles } = makeFixture(t, ['keep']);
   for (const command of [merge, cherryPick, rebase]) {
     const label = `${command[0]} keep`;
-    assert.equal(git(...command, 'keep'), '', label);
+    assertSuccess(command, 'keep', git(...command, 'keep'), label);
     assertFiles(targets.keep, label);
     assert.equal(readFileSync(join(repo, 'topic.txt'), 'utf8'), 'topic\n', label);
     assert.equal(git(...reset, topic), '', label);
