@@ -2,6 +2,9 @@ import { join } from 'node:path';
 import { writeJsonAtomic } from './cache.js';
 import { loadRecords, updateRecords, type Change, type RecordFile } from './intervention-store.js';
 import { releaseLock } from './lock.js';
+import {
+  absentOr, isPrNumber, isRecord, nextId, optional, parsePrNumber, parses, parseSha, parseStableId, parseText, parseUtc,
+} from './record-fields.js';
 import { acquireWorkLockWithRetry } from './work.js';
 
 export { loadRecords, updateRecords, type RecordFile };
@@ -38,43 +41,8 @@ export interface StructuralFix {
 
 const COUNTS = ['sampleCount', 'truePositives', 'trueNegatives', 'falsePositives', 'falseNegatives'] as const;
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
-function parseText(value: string, name: string): string {
-  const text = value.trim();
-  if (text === '' || text.length > 500 || /\p{Cc}/u.test(text)) {
-    throw new Error(`${name} must be 1 to 500 characters without control characters`);
-  }
-  return text;
-}
-
-function parseStableId(value: string, name: string): string {
-  if (!/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/.test(value)) throw new Error(`${name} must be a stable ID of up to 128 characters`);
-  return value;
-}
-
 function parseRuleId(value: string, name: string): string {
   if (value.trim() === '') throw new Error(`${name} must be non-empty`);
-  return value;
-}
-
-function parseUtc(value: string, name: string): string {
-  const time = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/.test(value) ? Date.parse(value) : Number.NaN;
-  const normalized = Number.isFinite(time) ? new Date(time).toISOString() : '';
-  if (normalized.slice(0, 19) !== value.slice(0, 19)) throw new Error(`${name} must be an ISO-8601 UTC time such as 2026-01-31T10:00:00Z`);
-  return normalized;
-}
-
-function parsePrNumber(value: string, name: string): number {
-  const number = /^[1-9]\d*$/.test(value) ? Number(value) : Number.NaN;
-  if (!Number.isSafeInteger(number)) throw new Error(`${name} must be a positive integer`);
-  return number;
-}
-
-function parseCommitSha(value: string, name: string): string {
-  if (!/^[0-9a-f]{40}$/.test(value)) throw new Error(`${name} must be a 40-character lowercase commit SHA`);
   return value;
 }
 
@@ -82,14 +50,6 @@ function parseLayer(value: string, name: string): EvolutionLayer {
   const layer = EVOLUTION_LAYERS.find((candidate) => candidate === value);
   if (layer === undefined) throw new Error(`${name} must be one of ${EVOLUTION_LAYERS.join(', ')}`);
   return layer;
-}
-
-function optional<K extends string, V>(key: K, value: string | undefined, parse: (value: string, name: string) => V, name: string): { readonly [key in K]?: V } {
-  return (value === undefined ? {} : { [key]: parse(value, name) }) as { readonly [key in K]?: V };
-}
-
-function nextId(prefix: string, items: readonly { readonly id: string }[]): string {
-  return `${prefix}-${1 + Math.max(0, ...items.map(({ id }) => Number(id.slice(prefix.length + 1))))}`;
 }
 
 function hasConsistentCounts(value: Partial<Record<typeof COUNTS[number], unknown>>): boolean {
@@ -155,27 +115,9 @@ export function addStructuralFix(items: readonly StructuralFix[], input: {
     summary: parseText(input.summary, '--summary'),
     ...optional('ruleId', input.ruleId, parseRuleId, '--rule'),
     ...optional('prNumber', input.pr, parsePrNumber, '--pr'),
-    ...optional('commitSha', input.commitSha, parseCommitSha, '--commit'),
+    ...optional('commitSha', input.commitSha, parseSha, '--commit'),
   };
   return { items: [...items, item], item };
-}
-
-function parses(value: unknown, parse: (value: string, name: string) => unknown): boolean {
-  if (typeof value !== 'string') return false;
-  try {
-    parse(value, 'value');
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-function absentOr(value: unknown, parse: (value: string, name: string) => unknown): boolean {
-  return value === undefined || parses(value, parse);
-}
-
-function isPrNumber(value: unknown): boolean {
-  return value === undefined || (typeof value === 'number' && Number.isSafeInteger(value) && value > 0);
 }
 
 function isIdentified(value: unknown, prefix: string): value is Record<string, unknown> {
@@ -192,7 +134,7 @@ function isDetectorBacktest(value: unknown): value is DetectorBacktest {
 function isStructuralFix(value: unknown): value is StructuralFix {
   return isIdentified(value, 'fix') && parses(value.causeId, parseStableId) && parses(value.layer, parseLayer)
     && parses(value.recordedBy, parseText) && parses(value.summary, parseText)
-    && absentOr(value.ruleId, parseRuleId) && isPrNumber(value.prNumber) && absentOr(value.commitSha, parseCommitSha);
+    && absentOr(value.ruleId, parseRuleId) && isPrNumber(value.prNumber) && absentOr(value.commitSha, parseSha);
 }
 
 export function defaultBacktestStorePath(evidenceDir: string): string {
