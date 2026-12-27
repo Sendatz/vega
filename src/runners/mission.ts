@@ -210,7 +210,10 @@ function isBranchRetention(value: unknown): value is BranchRetention {
 }
 
 export async function loadPreparedMissionRun(cacheRoot: string, runId: string): Promise<PreparedMissionRun> {
-  const root = await canonicalPath(resolve(cacheRoot));
+  return readMissionRun(await canonicalPath(resolve(cacheRoot)), runId);
+}
+
+async function readMissionRun(root: string, runId: string): Promise<PreparedMissionRun> {
   const path = manifestPath(root, runId);
   const value = await readJsonIfExists(path);
   if (value === undefined) throw new Error(`Mission run not found: ${runId}`);
@@ -590,7 +593,7 @@ async function withMissionJob<T>(key: MissionJobKey, action: (context: {
   readonly cacheRoot: string;
 }) => Promise<T>): Promise<T> {
   const root = await canonicalPath(resolve(key.cacheRoot));
-  const run = await loadPreparedMissionRun(root, key.runId);
+  const run = await readMissionRun(root, key.runId);
   const index = run.jobs.findIndex(({ jobId }) => jobId === key.jobId);
   const job = run.jobs[index];
   if (job === undefined) throw new Error(`Mission job not found: ${key.jobId}`);
