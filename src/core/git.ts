@@ -8579,11 +8579,11 @@ function removeEmptyParentsSync(worktreeRoot: string, relPath: string): void {
   let parentRel = dirname(relPath);
   while (parentRel !== '.' && parentRel !== '') {
     const absParent = join(worktreeRoot, parentRel);
-    if (readdirSync(absParent).length > 0) return;
+    if (lstatSync(absParent).isSymbolicLink()) return;
     try {
       rmdirSync(absParent);
     } catch (error) {
-      if (/^(?:EACCES|EBUSY|EPERM)$/.test((error as NodeJS.ErrnoException | undefined)?.code ?? '')) return;
+      if (/^(?:EACCES|EBUSY|EEXIST|ENOTEMPTY|EPERM)$/.test((error as NodeJS.ErrnoException | undefined)?.code ?? '')) return;
       throw error;
     }
     parentRel = dirname(parentRel);
