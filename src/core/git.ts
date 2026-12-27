@@ -1020,7 +1020,6 @@ function getSyncTurnCommonDirState(commonDir: string): GitCommonDirState {
   let cachedHasReplaceRefs: boolean | undefined;
   let cachedCfgInfo: { readonly fmt: 'sha1' | 'sha256' | undefined; readonly raw: string } | undefined;
   let cachedInfoDir: boolean | undefined;
-  let cachedExcludeIsBlank: boolean | undefined;
   const state = {
     get objectsDirs(): readonly string[] | undefined {
       if (!objectsDirsComputed) {
@@ -1046,15 +1045,9 @@ function getSyncTurnCommonDirState(commonDir: string): GitCommonDirState {
       return cachedInfoDir;
     },
     get excludeIsBlank(): boolean {
-      if (cachedExcludeIsBlank !== undefined) return cachedExcludeIsBlank;
-      if (!this.hasInfoDir) {
-        cachedExcludeIsBlank = true;
-        return true;
-      }
       let excludeRaw = '';
       try { excludeRaw = readFileSync(join(commonDir, 'info', 'exclude'), 'utf8'); } catch {}
-      cachedExcludeIsBlank = excludeRaw.split(/\r?\n/).every((line) => line.trim() === '' || line.startsWith('#'));
-      return cachedExcludeIsBlank;
+      return excludeRaw.split(/\r?\n/).every((line) => line.trim() === '' || line.startsWith('#'));
     },
   };
   syncTurnCommonDirState.set(commonDir, state);
@@ -2245,7 +2238,7 @@ function inspectSmallWorktreeDiskAndIndexSync(worktreeRoot: string): {
     diskFiles: state.files,
     indexEntries,
     indexMatchesDisk,
-    safeForUntrackedList: safety.safeForUntrackedList,
+    get safeForUntrackedList(): boolean { return safety.safeForUntrackedList; },
   };
 }
 
@@ -5850,13 +5843,11 @@ function inspectWorktreeConfigSafetySync(
     if (statSync(`${userDir}/git/attributes`, { throwIfNoEntry: false }) !== undefined) return unsafe;
   }
   const checkSparse = !(env.GIT_CONFIG_GLOBAL === '/dev/null' && env.GIT_CONFIG_NOSYSTEM === '1' && !/sparsecheckout/i.test(localCfg));
-  let hasLocalExclude = false;
   if (commonState.hasInfoDir) {
     if (!ignoreContentFilters && statSync(join(dirs.commonDir, 'info', 'attributes'), { throwIfNoEntry: false }) !== undefined) return unsafe;
     if (checkSparse && dirs.gitDir === dirs.commonDir && statSync(join(dirs.gitDir, 'info', 'sparse-checkout'), { throwIfNoEntry: false }) !== undefined) {
       return unsafe;
     }
-    hasLocalExclude = !commonState.excludeIsBlank;
   }
   if (!ignoreContentFilters && dirs.gitDir !== dirs.commonDir && statSync(join(dirs.gitDir, 'info', 'attributes'), { throwIfNoEntry: false }) !== undefined) {
     return unsafe;
@@ -5864,9 +5855,10 @@ function inspectWorktreeConfigSafetySync(
   if (checkSparse && dirs.gitDir !== dirs.commonDir && statSync(join(dirs.gitDir, 'info', 'sparse-checkout'), { throwIfNoEntry: false }) !== undefined) {
     return unsafe;
   }
+  const allowsUntracked = once(() => !hasGlobalIgnore && commonState.excludeIsBlank);
   return {
     safeForCleanCheck: true,
-    safeForUntrackedList: !hasGlobalIgnore && !hasLocalExclude,
+    get safeForUntrackedList(): boolean { return allowsUntracked(); },
     hasGlobalIgnore,
   };
 }
@@ -8937,7 +8929,7 @@ function tryComputeSimpleFilteredDirtyScopeSync(
   const env = ambientEnv();
   const safety = inspectWorktreeConfigSafetySync(dirs, env, false, true);
   if (!safety.safeForCleanCheck || safety.hasGlobalIgnore) return undefined;
-  if (!safety.safeForUntrackedList && env.GIT_CONFIG_GLOBAL !== '/dev/null') return undefined;
+  if (env.GIT_CONFIG_GLOBAL !== '/dev/null' && !safety.safeForUntrackedList) return undefined;
   if (hasReplaceRefsSync(dirs.commonDir)) return undefined;
   let canonicalRoot: string;
   try { canonicalRoot = realpathSync(worktreeRoot); } catch { return undefined; }
