@@ -23,7 +23,11 @@ export const MISSION_PROCESS_LIMITS = { timeout: 1_800_000, maxBuffer: 4 * 1024 
 const runFile = promisify(execFile);
 const requireSvega = createRequire(import.meta.url);
 export { dependencyCruiserConfigs };
-type TsJsCheckOptions = StaticCheckOptions & { readonly trustStatus?: TrustStatus; readonly executor?: GenericCommandExecutor };
+type TsJsCheckOptions = StaticCheckOptions & {
+  readonly trustStatus?: TrustStatus;
+  readonly executor?: GenericCommandExecutor;
+  readonly workspaceRootsInferred?: boolean;
+};
 
 function resolveEntrypoint(require: NodeJS.Require, entrypoint: string): string | undefined {
   try {
@@ -464,8 +468,10 @@ async function projectFiles(root: string): Promise<string[]> {
   return files.filter((path) => hasDirectParent(root, canonicalRoot, path));
 }
 
-async function policyFiles(root: string, workspaceRoots: readonly string[], files?: readonly string[]): Promise<string[]> {
-  const candidates = files ?? (isInferredWorkspaceRoots(root, workspaceRoots)
+async function policyFiles(
+  root: string, workspaceRoots: readonly string[], inferred: boolean | undefined, files?: readonly string[],
+): Promise<string[]> {
+  const candidates = files ?? (inferred ?? isInferredWorkspaceRoots(root, workspaceRoots)
     ? await projectFiles(root)
     : workspaceDirectories(root, workspaceRoots).flatMap(globFiles));
   const paths = candidates.map((entry) => resolve(root, entry))
@@ -506,7 +512,7 @@ function auditTypeScript(
   return findings;
 }
 
-export async function runTsJsPolicyAudit(options: StaticCheckOptions): Promise<RawCheckOutput> {
+export async function runTsJsPolicyAudit(options: TsJsCheckOptions): Promise<RawCheckOutput> {
   const start = performance.now();
   const preset = options.policy?.policyPreset ?? options.profile.policyPreset;
   const command = 'svega TypeScript policy audit';
@@ -522,7 +528,7 @@ export async function runTsJsPolicyAudit(options: StaticCheckOptions): Promise<R
   let error: string | undefined;
   try {
     const canonicalRoot = await realpath(root);
-    const paths = await policyFiles(root, options.profile.workspaceRoots, options.targetFiles);
+    const paths = await policyFiles(root, options.profile.workspaceRoots, options.workspaceRootsInferred, options.targetFiles);
     if (paths.length > 0) {
       const tsCompiler = await loadTypeScript();
       for (const path of paths) {
