@@ -1,3 +1,4 @@
+import { isAmbiguousTapName } from '../core/repro-inputs.js';
 import { nodeReproTapTargets } from './repro-tap-targets.js';
 import { classifyTestExecution } from './test-evidence.js';
 
@@ -32,12 +33,8 @@ function isLabel(name: unknown): boolean {
   return typeof name === 'string' && name !== '' && name === name.trim() && !/[\r\n\u2028\u2029]/.test(name);
 }
 
-// Node's TAP reporter escapes control codes 8 to 13 before backslashes, so a tab and a literal \t print alike.
-// UTF-8 output also turns each lone surrogate into U+FFFD, the same text as a literal replacement character.
-const SHARED_TAP_SPELLING = /[\x08-\x0d\ufffd\p{Surrogate}]|\\[btnvfr]/u;
-
 function printedTapName(name: string): string | undefined {
-  return SHARED_TAP_SPELLING.test(name) ? undefined : name.replace(/[\\#]/g, '\\$&');
+  return isAmbiguousTapName(name) ? undefined : name.replace(/[\\#]/g, '\\$&');
 }
 
 function readOutcome(run: ReproObservation | undefined, printedName: string): Outcome {
