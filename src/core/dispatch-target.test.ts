@@ -11,7 +11,8 @@ import { verifyDispatchTarget } from './dispatch-target.js';
 import type { DispatchRequest } from './dispatch-state.js';
 import type { WorkItem } from '../types.js';
 import { copyDirSync, resolveCacheRoot } from './cache.js';
-import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './git.js';
+import { tryCommitAllLooseSync } from './git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-operations.test.fixture.js';
 import { withAmbientEnv } from './signing-env.js';
 
 const time = '2026-12-15T00:00:00.000Z';

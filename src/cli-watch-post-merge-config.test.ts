@@ -5,7 +5,7 @@ import { dirname, join, relative, delimiter } from 'node:path';
 import { tmpdir } from 'node:os';
 import test from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
-import { tryExecGitSyncInProcess } from './core/git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-operations.test.fixture.js';
 
 const nodeBin = dirname(process.execPath);
 

@@ -8,7 +8,8 @@ import { after, before, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import { copyDirSync, copyTemplateDirSync } from '../core/cache.js';
-import { tryExecGitSyncInProcess, tryRefreshWorktreeIndexStatCacheSync } from '../core/git.js';
+import { tryRefreshWorktreeIndexStatCacheSync } from '../core/git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from '../core/git-operations.test.fixture.js';
 import { withLandedCandidate } from './landed-candidate.js';
 
 export function installLandedCandidateGitEnv(): void {

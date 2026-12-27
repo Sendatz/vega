@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './git.js';
+import { tryCommitAllLooseSync } from './git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-operations.test.fixture.js';
 import { withAmbientEnv } from './signing-env.js';
 
 type ObjectFormat = 'sha1' | 'sha256';

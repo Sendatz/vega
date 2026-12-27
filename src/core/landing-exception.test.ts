@@ -6,7 +6,8 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import type { ExceptionTarget, VerdictAuthPolicy, VerdictRecord } from '../types.js';
 import { copyDirSync } from './cache.js';
-import { tryExecGitSyncInProcess, tryReadLooseCommitTree } from './git.js';
+import { tryReadLooseCommitTree } from './git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-operations.test.fixture.js';
 import {
   evaluateTrunkImpact, executeReviewedLanding, executeSafeLanding, formatLandingReportText,
   type EvaluatedTrunkImpact, type LandingExecutor, type SafeLandingInput,

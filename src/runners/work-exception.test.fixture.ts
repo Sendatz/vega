@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { exceptionTargetId } from '../core/task-exception-target.js';
-import { tryExecGitSyncInProcess } from '../core/git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from '../core/git-operations.test.fixture.js';
 import { withAmbientEnv } from '../core/signing-env.js';
 import { computeDeltaFingerprint, computeGitPatchId, recordVerdict } from '../core/verdict-ledger.js';
 import { appendTaskException } from '../core/work-exception.js';

@@ -6,6 +6,12 @@ import { tryCommitAllLooseSync } from './core/git.js';
 import { defaultWorkStorePath, workArtifactsDir } from './core/work.js';
 import { makeFixture } from './work-cli.test.fixture.js';
 
+const locateHead = "const { execFileSync } = require('node:child_process'); const { writeFileSync } = require('node:fs'); const { join } = require('node:path');"
+  + " const git = (...args) => execFileSync('git', args, { encoding: 'utf8' }).trim();"
+  + " const sha = git('rev-parse', 'HEAD'); const head = join(git('rev-parse', '--absolute-git-dir'), 'HEAD');";
+const switchBranch = `{ ${locateHead} writeFileSync(join(git('rev-parse', '--path-format=absolute', '--git-common-dir'), 'refs', 'heads', 'alternate'), sha + '\\n'); writeFileSync(head, 'ref: refs/heads/alternate\\n'); }`;
+const detachHead = `{ ${locateHead} writeFileSync(head, sha + '\\n'); }`;
+
 export type WorkItem = {
   readonly stage: string;
   readonly activeRun?: unknown;
@@ -31,9 +37,9 @@ export async function prepare(
   const mutation = drift === 'empty commit'
     ? "require('node:child_process').execFileSync('git', ['commit', '--allow-empty', '-m', 'metadata only'])"
     : drift === 'same-tree branch switch'
-      ? "require('node:child_process').execFileSync('git', ['switch', '-c', 'alternate'])"
+      ? switchBranch
       : drift === 'detached HEAD'
-        ? "require('node:child_process').execFileSync('git', ['checkout', '--detach', 'HEAD'])"
+        ? detachHead
         : drift === 'missing ref'
           ? "require('node:child_process').execFileSync('git', ['update-ref', '-d', 'refs/heads/svega/task-1'])"
           : drift === 'unreadable checkout'
@@ -72,9 +78,9 @@ export async function runRepeatedDriftScenario(
   const worktree = item().binding.worktreeRoot;
   const marker = join(fixture.root, 'repeat-gate');
   const mutation = drift === 'same-tree branch switch'
-    ? "require('node:child_process').execFileSync('git', ['switch', '-c', 'alternate'])"
+    ? switchBranch
     : drift === 'detached HEAD'
-      ? "require('node:child_process').execFileSync('git', ['checkout', '--detach', 'HEAD'])"
+      ? detachHead
       : "require('node:child_process').execFileSync('git', ['commit', '--allow-empty', '-m', 'metadata only'])";
   const reproduce = await run([
     'reproduce', 'task-1', '--json', '--', process.execPath,

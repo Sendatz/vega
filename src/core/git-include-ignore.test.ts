@@ -5,7 +5,8 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { tryCommitAllLooseSync, tryExecGitSyncInProcess, tryListWorktreeFilesFast } from './git.js';
+import { tryCommitAllLooseSync, tryListWorktreeFilesFast } from './git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-operations.test.fixture.js';
 import { withAmbientEnv } from './signing-env.js';
 
 const base: NodeJS.ProcessEnv = { PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_ATTR_NOSYSTEM: '1' };

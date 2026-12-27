@@ -862,7 +862,7 @@ export function resolveLocalGitDirs(
   return Promise.resolve(resolveLocalGitDirsSync(worktreeRoot));
 }
 
-type LocalGitDirs = NonNullable<Awaited<ReturnType<typeof resolveLocalGitDirs>>>;
+export type LocalGitDirs = NonNullable<Awaited<ReturnType<typeof resolveLocalGitDirs>>>;
 
 function resolveLocalGitDirsFromCwdSync(
   cwd: string,
@@ -1006,7 +1006,7 @@ function scheduleSyncTurnGitCacheClear(): void {
   }).unref();
 }
 
-function getSyncTurnCommonDirState(commonDir: string): GitCommonDirState {
+export function getSyncTurnCommonDirState(commonDir: string): GitCommonDirState {
   const existing = syncTurnCommonDirState.get(commonDir);
   if (existing !== undefined) return existing;
   scheduleSyncTurnGitCacheClear();
@@ -1088,13 +1088,13 @@ function getSyncTurnCommonDirState(commonDir: string): GitCommonDirState {
   return state;
 }
 
-function hasPackedRefsTurnSync(commonDir: string): boolean {
+export function hasPackedRefsTurnSync(commonDir: string): boolean {
   const st = getSyncTurnCommonDirState(commonDir);
   st.hasPackedRefs ??= statSync(join(commonDir, 'packed-refs'), { throwIfNoEntry: false }) !== undefined;
   return st.hasPackedRefs;
 }
 
-function hasShallowTurnSync(commonDir: string): boolean {
+export function hasShallowTurnSync(commonDir: string): boolean {
   const st = getSyncTurnCommonDirState(commonDir);
   st.hasShallow ??= statSync(join(commonDir, 'shallow'), { throwIfNoEntry: false }) !== undefined;
   return st.hasShallow;
@@ -1106,7 +1106,7 @@ function hasRemotesDirTurnSync(commonDir: string): boolean {
   return st.hasRemotesDir;
 }
 
-function resolveObjectsDirs(commonDir: string): readonly string[] | undefined {
+export function resolveObjectsDirs(commonDir: string): readonly string[] | undefined {
   return getSyncTurnCommonDirState(commonDir).objectsDirs;
 }
 
@@ -1129,7 +1129,7 @@ export async function resolveRepositoryObjectsDirs(
 const looseObjectCache = new Map<string, { readonly size: number; readonly mtimeMs: number; readonly data: Buffer }>();
 const syncTurnLooseObjectCache = new Map<string, { readonly compressedSize: number; readonly data: Buffer }>();
 
-function tryReadLooseObjectFromDirs(
+export function tryReadLooseObjectFromDirs(
   objectsDirs: readonly string[],
   sha: string,
   maxCompressed = 65_536,
@@ -1199,7 +1199,7 @@ export function tryResolveSymbolicRef(worktreeRoot: string, ref = 'HEAD'): Promi
   return Promise.resolve(/^[0-9a-f]{40}$/.test(trimmed) ? null : undefined);
 }
 
-function readLooseCommitParentsInDirs(objectsDirs: readonly string[], sha: string): readonly string[] | undefined {
+export function readLooseCommitParentsInDirs(objectsDirs: readonly string[], sha: string): readonly string[] | undefined {
   const raw = tryReadLooseObjectFromDirs(objectsDirs, sha);
   if (raw === undefined) return undefined;
   const nul = raw.indexOf(0);
@@ -1217,7 +1217,7 @@ function readLooseCommitParentsInDirs(objectsDirs: readonly string[], sha: strin
   return parents;
 }
 
-function checkLooseAncestryInDirs(
+export function checkLooseAncestryInDirs(
   objectsDirs: readonly string[],
   ancestorSha: string,
   descendantSha: string,
@@ -1377,7 +1377,7 @@ function once(check: () => boolean): () => boolean {
   return () => (result ??= check());
 }
 
-function detectRepoObjectFormatSync(commonDir: string): 'sha1' | 'sha256' | undefined {
+export function detectRepoObjectFormatSync(commonDir: string): 'sha1' | 'sha256' | undefined {
   return getSyncTurnCommonDirState(commonDir).objectFormat;
 }
 
@@ -1874,7 +1874,7 @@ let cachedSysGitattributesExists: boolean | undefined;
 const unsafeModeConfig = process.platform === 'win32' ? '' : String.raw`|^\s*filemode\s*=\s*false\b`;
 const unsafeSharedConfig = String.raw`\[(?:include|includeIf|filter|submodule)\b|^\s*(?:autocrlf|safecrlf|eol|excludesfile|attributesfile|worktree)\s*=${unsafeModeConfig}`;
 const unsafeDirectTreeConfig = new RegExp(String.raw`^\s*\[include(?:if)?\b|\[submodule\b|^\s*(?:autocrlf|safecrlf|eol|attributesfile|worktree)\s*=|^\s*objectformat\s*=(?!\s*sha1[ \t]*$)${unsafeModeConfig}`, 'im');
-const unsafeLocalTreeConfig = new RegExp(String.raw`${unsafeSharedConfig}|^\s*objectformat\s*=(?!\s*sha1[ \t]*$)`, 'im');
+export const unsafeLocalTreeConfig = new RegExp(String.raw`${unsafeSharedConfig}|^\s*objectformat\s*=(?!\s*sha1[ \t]*$)`, 'im');
 const unsafeCommitCfg = process.platform === 'win32' ? new RegExp(unsafeSharedConfig, 'im') : new RegExp(String.raw`${unsafeSharedConfig}|^\s*symlinks\s*=\s*false\b`, 'im');
 const leadingConfigSections = /^(?:\s*(\[(?:"(?:\\.|[^"\\\n])*"|[^\]"\n])*\]))+/gm;
 
@@ -1916,7 +1916,7 @@ function textMaySetAttributesFile(text: string): boolean {
   return /\battributesfile\b|\[include/i.test(text.replace(disabledAttributesFile, ''));
 }
 
-function configMayMatch(filePath: string, matches: (text: string) => boolean): boolean {
+export function configMayMatch(filePath: string, matches: (text: string) => boolean): boolean {
   const st = statSync(filePath, { throwIfNoEntry: false });
   if (st === undefined) return false;
   return !st.isFile() || matches(readFileSync(filePath, 'utf8'));
@@ -1940,7 +1940,7 @@ function hasInlineAttributesFile(env: NodeJS.ProcessEnv): boolean {
   return false;
 }
 
-function userConfigPaths(
+export function userConfigPaths(
   worktreeRoot: string,
   env: NodeJS.ProcessEnv,
 ): { readonly userDir: string | undefined; readonly configs: readonly string[] } {
@@ -1965,7 +1965,7 @@ function userConfigPaths(
   };
 }
 
-function userAttributesMayApply(worktreeRoot: string, commonDir: string, env: NodeJS.ProcessEnv = ambientEnv()): boolean {
+export function userAttributesMayApply(worktreeRoot: string, commonDir: string, env: NodeJS.ProcessEnv = ambientEnv()): boolean {
   if (!hasBenignGitConfigEnv(env)) return true;
   if (hasInlineAttributesFile(env)) return false;
   const localCfg = getSyncTurnCommonDirState(commonDir).rawConfig;
@@ -2028,7 +2028,7 @@ function tryDefaultMergeSubjectSync(
   }
 }
 
-interface DiskFileEntry {
+export interface DiskFileEntry {
   readonly mode: number;
   readonly oid: Buffer;
 }
@@ -2111,7 +2111,7 @@ function hasAttributesAbove(worktreeRoot: string, relPath: string): boolean {
   return relPath.split('/').some((_, depth, parts) => existsSync(join(worktreeRoot, ...parts.slice(0, depth), '.gitattributes')));
 }
 
-function needsWindowsAttributes(dirs: LocalGitDirs, worktreeRoot: string, targets: readonly string[], tracked: readonly string[] = []): boolean {
+export function needsWindowsAttributes(dirs: LocalGitDirs, worktreeRoot: string, targets: readonly string[], tracked: readonly string[] = []): boolean {
   return process.platform === 'win32' && (!inspectWorktreeConfigSafetySync(dirs, ambientEnv(), true).safeForCleanCheck
     || tracked.some((path) => basename(path) === '.gitattributes') || targets.some((path) => hasAttributesAbove(worktreeRoot, path)));
 }
@@ -2438,7 +2438,7 @@ export async function tryListWorktreeFilesFast(
   return [...new Set([...inspected.indexEntries.keys(), ...inspected.diskFiles.keys()])].sort();
 }
 
-function writeLooseSha1ObjectSync(commonDir: string, payload: Buffer, hashAlg: 'sha1' | 'sha256' = 'sha1'): void {
+export function writeLooseSha1ObjectSync(commonDir: string, payload: Buffer, hashAlg: 'sha1' | 'sha256' = 'sha1'): void {
   const oidHex = createHash(hashAlg).update(payload).digest('hex');
   const objectsDir = join(commonDir, 'objects');
   const bucketDir = join(objectsDir, oidHex.slice(0, 2));
@@ -2514,14 +2514,14 @@ export interface LooseRawDiffEntry {
   readonly status: 'A' | 'D' | 'M' | 'T';
 }
 
-function readLooseCommitTreeInDirs(objectsDirs: readonly string[], commitSha: string): string | undefined {
+export function readLooseCommitTreeInDirs(objectsDirs: readonly string[], commitSha: string): string | undefined {
   const raw = tryReadLooseObjectFromDirs(objectsDirs, commitSha);
   if (raw === undefined) return undefined;
   const tree = /^commit \d+\0tree ([0-9a-f]{40}|[0-9a-f]{64})\n/.exec(raw.subarray(0, 128).toString('latin1'))?.[1];
   return tree !== undefined && tree.length === commitSha.length ? tree : undefined;
 }
 
-function parseLooseTreeMapInDirs(
+export function parseLooseTreeMapInDirs(
   objectsDirs: readonly string[],
   treeOid: string,
   allowControlChars = false,
@@ -2675,7 +2675,7 @@ export async function tryDiffLooseRawEntries(
   return out;
 }
 
-function readLooseBlobBytesInDirs(objectsDirs: readonly string[], oid: string, maxCompressed = 65_536): Buffer | undefined {
+export function readLooseBlobBytesInDirs(objectsDirs: readonly string[], oid: string, maxCompressed = 65_536): Buffer | undefined {
   const raw = tryReadLooseObjectFromDirs(objectsDirs, oid, maxCompressed);
   if (raw === undefined) return undefined;
   const nul = raw.indexOf(0);
@@ -4044,7 +4044,7 @@ interface CachedLocalGitDirs {
 const localGitDirsCache = new Map<string, CachedLocalGitDirs>();
 const syncTurnLocalDirsCache = new Map<string, LocalGitDirs | null>();
 
-function resolveLocalGitDirsSync(
+export function resolveLocalGitDirsSync(
   worktreeRoot: string,
 ): LocalGitDirs | undefined {
   if (hasGitEnvOverride()) return undefined;
@@ -4923,7 +4923,7 @@ export async function tryReadLooseObjectsBatch(
 
 const globalHooksOrGpgCache = new Map<string, { readonly mtimeMs: number; readonly hasHooksPath: boolean; readonly hasGpgSign: boolean }>();
 
-function inspectGlobalHooksOrGpgSync(env: NodeJS.ProcessEnv): { readonly hasHooksPath: boolean; readonly hasGpgSign: boolean } {
+export function inspectGlobalHooksOrGpgSync(env: NodeJS.ProcessEnv): { readonly hasHooksPath: boolean; readonly hasGpgSign: boolean } {
   const home = env.HOME ?? homedir();
   const files: string[] = [];
   if (!isSystemConfigDisabled(env)) {
@@ -4962,7 +4962,7 @@ function inspectGlobalHooksOrGpgSync(env: NodeJS.ProcessEnv): { readonly hasHook
   return { hasHooksPath, hasGpgSign };
 }
 
-function parsePlainLocalCommitConfig(localCfg: string): {
+export function parsePlainLocalCommitConfig(localCfg: string): {
   readonly userName?: string;
   readonly userEmail?: string;
   readonly hooksPath?: string;
@@ -5005,7 +5005,7 @@ function parsePlainLocalCommitConfig(localCfg: string): {
   };
 }
 
-function encodeStattedIndexEntry(
+export function encodeStattedIndexEntry(
   st: BigIntStats,
   mode: number,
   oidBuf: Buffer,
@@ -5031,7 +5031,7 @@ function encodeStattedIndexEntry(
   return entry;
 }
 
-function serializeIndexV2(entries: readonly Buffer[], repoFmt: 'sha1' | 'sha256'): [body: Buffer, trailer: Buffer] {
+export function serializeIndexV2(entries: readonly Buffer[], repoFmt: 'sha1' | 'sha256'): [body: Buffer, trailer: Buffer] {
   const header = Buffer.alloc(12);
   header.write('DIRC', 0, 'latin1');
   header.writeUInt32BE(2, 4);
@@ -5096,7 +5096,7 @@ async function tryStageRegularFilesInProcess(
   return stageRegularFiles(worktreeRoot, dirs, relPaths, indexPath, entryMap);
 }
 
-function parentsOf(path: string): string[] {
+export function parentsOf(path: string): string[] {
   const parents: string[] = [];
   for (let slash = path.indexOf('/'); slash !== -1; slash = path.indexOf('/', slash + 1)) parents.push(path.slice(0, slash));
   return parents;
@@ -5407,37 +5407,9 @@ function parseCommitArgs(rest: readonly string[], allowAmend: boolean) {
 }
 
 export async function tryExecGitWriteInProcess(initialCwd: string, callerArgs: readonly string[]): Promise<string | undefined> {
-  if (!isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv()) {
-    return undefined;
-  }
-  const env = ambientEnv();
-  if (env.GIT_SHALLOW_FILE || env.GIT_GRAFT_FILE || env.GIT_INDEX_FILE) return undefined;
-  let cwd = initialCwd;
-  let inlineName: string | undefined;
-  let inlineEmail: string | undefined;
-  let inlineHooksNull = false;
-  let inlineGpgFalse = false;
-  let idx = 0;
-  while (callerArgs[idx] === '-c' || callerArgs[idx] === '-C') {
-    if (callerArgs[idx] === '-C') {
-      const nextDir = callerArgs[idx + 1];
-      if (!nextDir) return undefined;
-      cwd = resolve(cwd, nextDir);
-      idx += 2;
-      continue;
-    }
-    const pair = callerArgs[idx + 1];
-    if (pair === undefined || !isBenignInlineConfigPair(pair)) return undefined;
-    const eq = pair.indexOf('=');
-    const key = pair.slice(0, eq).toLowerCase();
-    const val = pair.slice(eq + 1);
-    if (key === 'user.name') inlineName = val;
-    else if (key === 'user.email') inlineEmail = val;
-    else if (key === 'commit.gpgsign') inlineGpgFalse = true;
-    else if (key === 'core.hookspath') inlineHooksNull = val === '/dev/null';
-    idx += 2;
-  }
-  const rest = idx === 0 ? callerArgs : callerArgs.slice(idx);
+  const call = parseGitCall(initialCwd, callerArgs, false);
+  if (call === undefined) return undefined;
+  const { cwd, env, rest, inlineName, inlineEmail, inlineHooksNull, inlineGpgFalse } = call;
   const sub = rest[0];
 
   if (
@@ -5742,7 +5714,7 @@ export function tryRefreshWorktreeIndexStatCacheSync(worktreeRoot: string): bool
   }
 }
 
-function tryResolveLooseCommitSync(worktreeRoot: string, ref: string): string | undefined {
+export function tryResolveLooseCommitSync(worktreeRoot: string, ref: string): string | undefined {
   const dirs = resolveLocalGitDirsSync(worktreeRoot);
   if (dirs === undefined) return undefined;
   if (hasReplaceRefsSync(dirs.commonDir)) return undefined;
@@ -5869,7 +5841,7 @@ function inspectUserIgnoreSync(env: NodeJS.ProcessEnv, allowPlainInclude = false
   }
 }
 
-function inspectWorktreeConfigSafetySync(
+export function inspectWorktreeConfigSafetySync(
   dirs: LocalGitDirs,
   env: NodeJS.ProcessEnv,
   allowSha256 = false,
@@ -6086,7 +6058,7 @@ function isSafeLocalConfigMutation(key: string, value: string): boolean {
   return false;
 }
 
-function isCleanWorktreeAtHeadSync(
+export function isCleanWorktreeAtHeadSync(
   worktreeRoot: string,
   dirs: LocalGitDirs,
   headSha: string,
@@ -6508,7 +6480,7 @@ function tryAddLinkedWorktreeSync(
   return writeLinkedCheckout({ commonDir: dirs.commonDir, worktreePath, branchRef, createBranch: true, commitSha: baseSha, plan });
 }
 
-function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): string | undefined {
+export function parseGitCall(initialCwd: string, callerArgs: readonly string[], allowFlags = true) {
   if (!isSystemGitActive() || hasGitEnvOverride() || !hasBenignGitConfigEnv()) {
     return undefined;
   }
@@ -6523,8 +6495,7 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
   while (
     callerArgs[idx] === '-c'
     || callerArgs[idx] === '-C'
-    || callerArgs[idx] === '--no-optional-locks'
-    || callerArgs[idx] === '--no-replace-objects'
+    || (allowFlags && (callerArgs[idx] === '--no-optional-locks' || callerArgs[idx] === '--no-replace-objects'))
   ) {
     if (callerArgs[idx] === '-C') {
       const nextDir = callerArgs[idx + 1];
@@ -6549,6 +6520,13 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
     idx += 2;
   }
   const rest = idx === 0 ? callerArgs : callerArgs.slice(idx);
+  return { cwd, env, rest, inlineName, inlineEmail, inlineHooksNull, inlineGpgFalse };
+}
+
+function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): string | undefined {
+  const call = parseGitCall(initialCwd, callerArgs);
+  if (call === undefined) return undefined;
+  const { cwd, env, rest, inlineName, inlineEmail, inlineHooksNull, inlineGpgFalse } = call;
   const sub = rest[0];
 
   if (sub === 'rev-parse') {
@@ -8216,19 +8194,14 @@ function tryExecGitSyncBody(initialCwd: string, callerArgs: readonly string[]): 
     return '';
   }
 
-  return tryExecExtendedWave8GitSubcommandSync(cwd, rest, env, {
-    inlineName,
-    inlineEmail,
-    inlineHooksNull,
-    inlineGpgFalse,
-  });
+  return tryExecExtendedWave8GitSubcommandSync(cwd, rest, env, call);
 }
 
 const readOnlySyncGitSubcommands: ReadonlySet<string> = new Set([
   'rev-parse', 'status', 'merge-base', 'diff', 'cat-file', 'show', 'ls-tree', 'rev-list', 'log', 'for-each-ref', 'fsck',
 ]);
 
-function gitCommandIndex(callerArgs: readonly string[]): number {
+export function gitCommandIndex(callerArgs: readonly string[]): number {
   let idx = 0;
   while (
     callerArgs[idx] === '--no-replace-objects'
@@ -8253,25 +8226,27 @@ function isReadOnlyGitCall(callerArgs: readonly string[]): boolean {
   return false;
 }
 
-export function tryExecGitSyncInProcess(
-  cwd: string,
-  callerArgs: readonly string[],
-  envOverride?: NodeJS.ProcessEnv,
-): string | undefined {
+export function runGitCall<T>(callerArgs: readonly string[], envOverride: NodeJS.ProcessEnv | undefined, run: () => T): T {
   const readOnly = isReadOnlyGitCall(callerArgs);
   if (!readOnly) invalidateMutableSyncTurnGitState(callerArgs);
   else scheduleSyncTurnGitCacheClear();
   try {
-    return envOverride !== undefined
-      ? withAmbientEnv(envOverride, () => tryExecGitSyncBody(cwd, callerArgs))
-      : tryExecGitSyncBody(cwd, callerArgs);
+    return envOverride !== undefined ? withAmbientEnv(envOverride, run) : run();
   } finally {
     if (!readOnly) invalidateMutableSyncTurnGitState(callerArgs);
   }
 }
 
+export function tryExecGitSyncInProcess(
+  cwd: string,
+  callerArgs: readonly string[],
+  envOverride?: NodeJS.ProcessEnv,
+): string | undefined {
+  return runGitCall(callerArgs, envOverride, () => tryExecGitSyncBody(cwd, callerArgs));
+}
 
-interface GeneralIndexEntry {
+
+export interface GeneralIndexEntry {
   readonly path: string;
   readonly pathBuf: Buffer;
   readonly mode: number;
@@ -8280,7 +8255,7 @@ interface GeneralIndexEntry {
   readonly rawStat?: Buffer;
 }
 
-function parseGeneralDircV2Index(
+export function parseGeneralDircV2Index(
   source: Buffer,
   repoFmt: 'sha1' | 'sha256',
 ): GeneralIndexEntry[] | undefined {
@@ -8339,7 +8314,7 @@ function statToRawHeaderSync(fullPath: string | undefined, mode: number): Buffer
   return hdr;
 }
 
-function writeGeneralDircV2Index(
+export function writeGeneralDircV2Index(
   indexPath: string,
   entries: readonly GeneralIndexEntry[],
   repoFmt: 'sha1' | 'sha256',
@@ -8538,7 +8513,7 @@ function tryCommitGeneralStagedIndexSync(
   }
 }
 
-function hashDiskItemSync(
+export function hashDiskItemSync(
   fullPath: string,
   repoFmt: 'sha1' | 'sha256',
   trackedMode?: number,
@@ -8713,7 +8688,7 @@ function writeLooseTreeFilesAndIndexSync(
   return writeGeneralDircV2Index(indexPath, nextIdx, repoFmt, worktreeRoot);
 }
 
-function flattenLooseGeneralTreeSync(
+export function flattenLooseGeneralTreeSync(
   objectsDirs: readonly string[],
   treeOid: string,
   _repoFmt: 'sha1' | 'sha256',
@@ -9478,7 +9453,7 @@ function tryStatusPorcelainV2AllSync(worktreeRoot: string): string | undefined {
   return `# branch.oid ${headOidHeader}\0# branch.head ${branchHeader}\0${trackedRecords.join('')}${untrackedRecords.join('')}`;
 }
 
-function tryStatusPorcelainV1SimpleSync(worktreeRoot: string, nulDelimited: boolean): string | undefined {
+export function tryStatusPorcelainV1SimpleSync(worktreeRoot: string, nulDelimited: boolean): string | undefined {
   const v2 = tryStatusPorcelainV2AllSync(worktreeRoot);
   if (v2 === undefined) return undefined;
   const records = v2.split('\0').filter(Boolean);
@@ -9786,7 +9761,7 @@ function tryExtendedAddSync(
   return writeGeneralDircV2Index(indexPath, [...byPath.values()], repoFmt, worktreeRoot) ? '' : undefined;
 }
 
-function tryMergeTwoLooseFlatTreesSync(
+export function tryMergeTwoLooseFlatTreesSync(
   objectsDirs: readonly string[],
   repoFmt: 'sha1' | 'sha256',
   shaA: string,
@@ -9993,12 +9968,7 @@ function tryExecExtendedWave8GitSubcommandSync(
   cwd: string,
   rest: readonly string[],
   env: NodeJS.ProcessEnv,
-  inline: {
-    readonly inlineName: string | undefined;
-    readonly inlineEmail: string | undefined;
-    readonly inlineHooksNull: boolean;
-    readonly inlineGpgFalse: boolean;
-  },
+  inline: NonNullable<ReturnType<typeof parseGitCall>>,
 ): string | undefined {
   const sub = rest[0];
   if (/^(?:mv|merge|cherry-pick|rebase|rm|clean)$/.test(sub ?? '') && isUnsafeWindowsWorktree(cwd)) return undefined;
@@ -11179,7 +11149,7 @@ function collectLooseAncestorsSync(
   return parentsBySha;
 }
 
-function findAllLooseMergeBasesInDirsSync(
+export function findAllLooseMergeBasesInDirsSync(
   objectsDirs: readonly string[],
   shaA: string,
   shaB: string,

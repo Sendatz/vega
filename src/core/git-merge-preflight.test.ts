@@ -5,7 +5,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { deflateSync, inflateSync } from 'node:zlib';
-import { clearSyncTurnGitCache, tryCommitAllLooseSync, tryExecGitSyncInProcess } from './git.js';
+import { clearSyncTurnGitCache, tryCommitAllLooseSync } from './git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-operations.test.fixture.js';
 import { withAmbientEnv } from './signing-env.js';
 
 const commands: Readonly<Record<string, readonly string[]>> = {

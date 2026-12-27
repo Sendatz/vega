@@ -12,7 +12,8 @@ import { join } from 'node:path';
 
 import type { TestContext } from 'node:test';
 
-import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './core/git.js';
+import { tryCommitAllLooseSync } from './core/git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-operations.test.fixture.js';
 
 
 export function fixture(

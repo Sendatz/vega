@@ -8,7 +8,8 @@ import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fi
 import { linkHostTools } from './host-tools.test.fixture.js';
 import { copyTemplateDirSync, ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { defaultWorkStorePath } from './core/work.js';
-import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './core/git.js';
+import { tryCommitAllLooseSync } from './core/git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-operations.test.fixture.js';
 import { computeGitPatchId } from './core/verdict-ledger.js';
 
 export interface Run { readonly code: number; readonly stdout: string; readonly stderr: string }

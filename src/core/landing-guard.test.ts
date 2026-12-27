@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import type { PolicyPackManifest, VerdictRecord, WorkItem } from '../types.js';
 import { detectLandingCommands } from './guard-engine.js';
-import { tryExecGitSyncInProcess } from './git.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-operations.test.fixture.js';
 import { evaluateLandingGuard } from './landing-guard.js';
 import { formatPolicyExplainText, mergePolicyPacks, validatePolicyPack } from './policy-pack.js';
 import { computeDeltaFingerprint, computeGitPatchId, resolveCommit } from './verdict-ledger.js';
