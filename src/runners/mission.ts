@@ -725,39 +725,35 @@ async function isUnchangedFromBaseTree(worktreePath: string, baseSha: string, ta
   return await tryReadLooseCommitTree(worktreePath, targetSha) === baseTree;
 }
 
-async function missionDiff(job: PreparedMissionJob, treeSha: string): Promise<MissionDiffSummary> {
-  if (await isUnchangedFromBaseTree(job.worktreePath, job.baseSha, treeSha)) {
-    return { baseSha: job.baseSha, changedFiles: [], addedLines: 0 };
+interface MissionDiff {
+  readonly summary: MissionDiffSummary;
+  readonly changedLineCount: number;
+}
+
+async function missionDiff(job: PreparedMissionJob, treeSha: string): Promise<MissionDiff> {
+  const { baseSha, worktreePath } = job;
+  if (await isUnchangedFromBaseTree(worktreePath, baseSha, treeSha)) {
+    return { summary: { baseSha, changedFiles: [], addedLines: 0 }, changedLineCount: 0 };
   }
-  const fast = await tryDiffLooseTreeNumstat(job.worktreePath, job.baseSha, treeSha);
+  const fast = await tryDiffLooseTreeNumstat(worktreePath, baseSha, treeSha);
   if (fast !== undefined) {
-    return { baseSha: job.baseSha, changedFiles: [...fast.changedFiles], addedLines: fast.addedLines };
+    const { changedFiles, addedLines, deletedLines } = fast;
+    return { summary: { baseSha, changedFiles: [...changedFiles], addedLines }, changedLineCount: addedLines + deletedLines };
   }
-  const output = await execGit(job.worktreePath, [
-    'diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', '--no-renames', job.baseSha, treeSha, '--',
+  const output = await execGit(worktreePath, [
+    'diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', '--no-renames', baseSha, treeSha, '--',
   ]);
   const changedFiles: string[] = [];
   let addedLines = 0;
+  let deletedLines = 0;
   for (const row of output.split('\0').filter(Boolean)) {
-    const [, added, file] = /^([\d-]+)\t[\d-]+\t([\s\S]+)$/.exec(row) ?? [];
-    if (added === undefined || file === undefined) throw new Error('Invalid Git diff statistics');
+    const [, added, deleted, file] = /^(?:(\d+)\t(\d+)|-\t-)\t([\s\S]+)$/.exec(row) ?? [];
+    if (file === undefined) throw new Error('Invalid Git diff statistics');
     changedFiles.push(file);
-    addedLines += added === '-' ? 0 : Number(added);
+    addedLines += Number(added ?? 0);
+    deletedLines += Number(deleted ?? 0);
   }
-  return { baseSha: job.baseSha, changedFiles: changedFiles.sort(), addedLines };
-}
-
-async function missionChangedLineCount(job: PreparedMissionJob, treeSha: string): Promise<number> {
-  if (await isUnchangedFromBaseTree(job.worktreePath, job.baseSha, treeSha)) return 0;
-  const fast = await tryDiffLooseTreeNumstat(job.worktreePath, job.baseSha, treeSha);
-  if (fast !== undefined) return fast.addedLines + fast.deletedLines;
-  const output = await execGit(job.worktreePath, [
-    'diff', '--numstat', '-z', '--no-ext-diff', '--no-textconv', '--no-renames', job.baseSha, treeSha, '--',
-  ]);
-  return output.split('\0').filter(Boolean).reduce((total, row) => {
-    const [added, deleted] = row.split('\t', 2).map((count) => count === '-' ? 0 : Number(count));
-    return total + (added ?? 0) + (deleted ?? 0);
-  }, 0);
+  return { summary: { baseSha, changedFiles: changedFiles.sort(), addedLines }, changedLineCount: addedLines + deletedLines };
 }
 
 async function runGateCommand(
@@ -915,6 +911,12 @@ async function runPreparedCheck(
 }
 
 export async function runMissionGate(options: MissionGateOptions): Promise<MissionGateOutcome> {
+  return (await gateMissionJob(options)).outcome;
+}
+
+async function gateMissionJob(
+  options: MissionGateOptions,
+): Promise<{ readonly outcome: MissionGateOutcome; readonly changedLineCount: number }> {
   return withMissionJob(options, async ({ run, job, directory }) => {
     if (await readJsonIfExists(join(directory, 'finalization.json')) !== undefined) {
       throw new Error('Mission job finalization already started');
@@ -951,7 +953,7 @@ export async function runMissionGate(options: MissionGateOptions): Promise<Missi
     await assertJobWorktree(run, job);
     const treeSha = await missionTreeSha(job.worktreePath, directory);
     if (treeSha !== initialTree) checks.push({ id: 'worktree-integrity', status: 'fail', summary: 'The worktree changed during the gate.' });
-    const diff = await missionDiff(job, treeSha);
+    const { summary: diff, changedLineCount } = await missionDiff(job, treeSha);
     const primaryCheck = checks[0];
     if (!job.gateCommands.some((command) => command.kind === 'test')
       && primaryCheck?.id === 'check' && primaryCheck.status === 'pass'
@@ -966,7 +968,7 @@ export async function runMissionGate(options: MissionGateOptions): Promise<Missi
       runId: run.runId, jobId: job.jobId, status: checks.every(({ status }) => status === 'pass') ? 'pass' : 'fail', checks, diff, treeSha,
     };
     await writeJsonAtomic(path, outcome);
-    return outcome;
+    return { outcome, changedLineCount };
   });
 }
 
@@ -1188,7 +1190,7 @@ export async function finalizeMissionJob(options: FinalizeMissionJobOptions): Pr
       const diff = commitSha === undefined
         ? await missionTreeSha(job.worktreePath, directory).then((tree) => missionDiff(job, tree)).catch(() => undefined)
         : await missionDiff(job, commitSha);
-      const files = diff?.changedFiles;
+      const files = diff?.summary.changedFiles;
       state = {
         phase: 'committed', timestamp: new Date().toISOString(),
         openDraftPr: options.openDraftPr === true && approved && Boolean(files?.length),
@@ -1339,7 +1341,8 @@ async function runMissionAttempt(
     const build = await executor(buildHarnessCommand(target, builderPrompt, job.worktreePath));
     if (build.exitCode !== 0) throw new Error(`Builder exited ${build.exitCode}: ${(build.stderr || build.stdout).slice(-2000)}`);
     stage = 'gate';
-    gate = await runMissionGate({ ...options, ...key });
+    const gated = await gateMissionJob({ ...options, ...key });
+    gate = gated.outcome;
     if (gate.status === 'fail') {
       const failed = gate.checks.filter(({ status }) => status !== 'pass');
       const failures = failed.map(({ id, exitCode, summary, stderr, stdout }) =>
@@ -1350,7 +1353,7 @@ async function runMissionAttempt(
     }
     if (options.scopeBudget !== undefined) {
       const { changedFiles } = gate.diff;
-      const changedLineCount = await missionChangedLineCount(job, gate.treeSha);
+      const { changedLineCount } = gated;
       const { allowedPaths, forbiddenPaths, maxDiffLines, jobAllowedPaths } = options.scopeBudget;
       const scope = evaluateTaskScope({
         ...(allowedPaths === undefined ? {} : { allowedPaths }),
