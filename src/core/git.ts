@@ -8568,7 +8568,9 @@ function canReplacePaths(
   const dropped = new Set([...oldPaths].filter((path) => !nextPaths.has(path)));
   const directories = new Set<string>();
   const inspect = (path: string): Stats | undefined => lstatSync(join(worktreeRoot, path), { throwIfNoEntry: false });
+  const droppedParents = new Set([...dropped].flatMap((path) => parentsOf(path)));
   const willBeEmptied = (dir: string): boolean => {
+    if (!droppedParents.has(dir)) return false;
     const entries = readdirSync(join(worktreeRoot, dir), { withFileTypes: true });
     return entries.length > 0 && entries.every((entry) => {
       const path = `${dir}/${entry.name}`;

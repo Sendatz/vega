@@ -37,9 +37,10 @@ function makeHistory(temp: string, format: 'sha1' | 'sha256' = 'sha1') {
     assert.ok(sha !== undefined);
     return sha;
   };
-  const write = (path: string, content: string | Buffer): void => {
+  const put = (path: string, content: string | Buffer): void => writeFileSync(join(repo, path), content);
+  const write = (path: string, content: string): void => {
     if (path.includes('/')) mkdirSync(dirname(join(repo, path)), { recursive: true });
-    writeFileSync(join(repo, path), content);
+    put(path, content);
   };
   const read = (path: string): string => readFileSync(join(repo, path), 'latin1');
   const remove = (path: string): void => rmSync(join(repo, path), { recursive: true, force: true });
@@ -57,16 +58,17 @@ function makeHistory(temp: string, format: 'sha1' | 'sha256' = 'sha1') {
   const topicIndex = readFileSync(join(repo, '.git', 'index'));
 
   const place = (branch: Branch): void => {
-    for (const name of readdirSync(repo)) if (name !== '.git') remove(name);
+    for (const name of readdirSync(repo)) if (name !== '.git' && !(name in baseFiles)) remove(name);
     writeBaseFiles();
     if (branch === 'topic') write('topic.txt', 'topic\n');
-    write('.git/index', branch === 'topic' ? topicIndex : startIndex);
-    write('.git/HEAD', `ref: refs/heads/${branch}\n`);
-    write('.git/refs/heads/start', `${base}\n`);
-    write('.git/refs/heads/topic', `${topic}\n`);
+    put('.git/index', branch === 'topic' ? topicIndex : startIndex);
+    put('.git/HEAD', `ref: refs/heads/${branch}\n`);
+    put('.git/refs/heads/start', `${base}\n`);
+    put('.git/refs/heads/topic', `${topic}\n`);
   };
 
-  place('start');
+  remove('topic.txt');
+  put('.git/HEAD', 'ref: refs/heads/start\n');
   assert.equal(plainGit('checkout', '-q', '-b', 'main'), '');
   for (const path of ['gone.txt', 'old', 'z']) remove(path);
   write('a.txt', 'after\n');
