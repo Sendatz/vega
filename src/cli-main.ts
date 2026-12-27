@@ -315,13 +315,13 @@ function detectedRouting(args: Invocation, harnesses = detectInstalledHarnesses(
 }
 
 function staticOptions(root: string, stack: StackId, scope: ChangedScope,
-  policyPreset: PolicyPreset, env: NodeJS.ProcessEnv) {
+  policyPreset: PolicyPreset, env: NodeJS.ProcessEnv, inputs: Parameters<typeof detectPackageManager>[1]) {
   const worktreeId = computeWorktreeId(root);
-  const packageManager = detectPackageManager(root);
+  const packageManager = detectPackageManager(root, inputs);
   return {
     profile: {
       stack, worktreeRoot: root, worktreeId, baseRef: scope.baseRef, baseSha: scope.baseSha, scope,
-      projectName: basename(root), workspaceRoots: detectWorkspaceRoots(root), policyPreset,
+      projectName: basename(root), workspaceRoots: detectWorkspaceRoots(root, inputs), policyPreset,
       ...(packageManager === undefined ? {} : { packageManager }),
     },
     cachePaths: resolveCachePaths(stack, worktreeId, env),
@@ -336,9 +336,9 @@ async function onboardBaseline(args: Invocation, policyPreset: PolicyPreset) {
   if (root === undefined) return undefined;
   const sha = await resolveCommit(root, 'HEAD').catch(() => undefined);
   if (sha === undefined) return undefined;
-  const { stack } = await repository(args, root);
+  const { stack, stackInputs } = await repository(args, root);
   const options = staticOptions(root, stack, { baseRef: 'HEAD', baseSha: sha, changedFiles: [], changedLines: new Map() },
-    policyPreset, args.env);
+    policyPreset, args.env, stackInputs);
   const path = join(options.cachePaths.baselineDir, `${sha}.json`);
   await assertOutsideWorktree(root, path);
   if (await loadBaseline(path) !== undefined) return path;
@@ -669,10 +669,8 @@ async function repository(
     cwd: identityBase, remoteUrl: remote, hasOverlayFile: overlay !== undefined, config: projects.config,
     ...(packageName === undefined ? {} : { packageName }),
   });
-  const stack = overlay?.stack ?? (scope.managed ? scope.stack : undefined) ?? detectStack(
-    root,
-    rootEntries === undefined ? undefined : { rootEntries, manifest: isRecord(manifest) ? manifest : undefined },
-  );
+  const stackInputs = rootEntries === undefined ? undefined : { rootEntries, manifest: isRecord(manifest) ? manifest : undefined };
+  const stack = overlay?.stack ?? (scope.managed ? scope.stack : undefined) ?? detectStack(root, stackInputs);
   const dependencies = isRecord(manifest)
     ? ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies']
       .flatMap((key) => isRecord(manifest[key]) ? Object.keys(manifest[key]) : [])
@@ -680,7 +678,7 @@ async function repository(
   const inputs = await repositoryConfigHash(root, raw, rootEntries);
   return { root, ...(identityRoot === undefined ? {} : { identityRoot: identityBase }), global, overlay,
     trust: await repositoryTrust(approvalRoot ?? root, inputs, store, identityBase), store, projects, scope,
-    stack, name: identity.repoName, org: identity.org, dependencies, configDirPresent };
+    stack, stackInputs, name: identity.repoName, org: identity.org, dependencies, configDirPresent };
 }
 
 async function missionPackRegistration(registration: PackRegistration, repoRoot: string): Promise<PackRegistration> {
@@ -2480,7 +2478,7 @@ async function inspectChecks(args: Invocation, cwd: string, base: string, full: 
   const [scope, resolved] = await Promise.all([checkScope(root, base, files, full), resolvePolicy(args, repo)]);
   const { policy } = resolved;
   const options = {
-    ...staticOptions(root, stack, scope, policyPreset ?? policy.policyPreset, args.env),
+    ...staticOptions(root, stack, scope, policyPreset ?? policy.policyPreset, args.env, repo.stackInputs),
     policy: { ...policy, policyPreset: policyPreset ?? policy.policyPreset },
     env: args.env,
     ...(files.length || !full ? { targetFiles: scope.changedFiles } : {}),
