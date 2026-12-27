@@ -9626,9 +9626,7 @@ function tryMergeTwoLooseFlatTreesSync(
   pending: Map<string, Buffer>,
   explicitBaseSha?: string,
   flatA?: ReadonlyMap<string, DiskFileEntry>,
-): { readonly kind: 'clean'; readonly treeSha: string; readonly flat: ReadonlyMap<string, DiskFileEntry> }
-  | { readonly kind: 'conflict'; readonly path: string; readonly base: DiskFileEntry; readonly ours: DiskFileEntry; readonly theirs: DiskFileEntry }
-  | undefined {
+): { readonly treeSha: string; readonly flat: ReadonlyMap<string, DiskFileEntry> } | undefined {
   let baseSha: string | undefined = explicitBaseSha;
   if (baseSha === undefined) {
     const collectAnc = (start: string): Map<string, readonly string[]> | undefined => {
@@ -9788,12 +9786,7 @@ function tryMergeTwoLooseFlatTreesSync(
           }
         }
       }
-      if (finalEntry === undefined) {
-        if (pA === basePath && pB === basePath && mapBase.size === 1 && mapA.size === 1 && mapB.size === 1) {
-          return { kind: 'conflict', path: basePath, base: baseEntry, ours: eA, theirs: eB };
-        }
-        return undefined;
-      }
+      if (finalEntry === undefined) return undefined;
     } else {
       finalEntry = same(eA, eB) ? eA : same(eA, baseEntry) ? eB : eA;
     }
@@ -9825,7 +9818,7 @@ function tryMergeTwoLooseFlatTreesSync(
   const treeOid = buildGeneralTreePayloadsSync(idxEntries, repoFmt, payloads);
   if (treeOid === undefined) return undefined;
   for (const p of payloads) pending.set(createHash(repoFmt).update(p).digest('hex'), p);
-  return { kind: 'clean', treeSha: treeOid.toString('hex'), flat: merged };
+  return { treeSha: treeOid.toString('hex'), flat: merged };
 }
 
 function tryExecExtendedWave8GitSubcommandSync(
@@ -10122,7 +10115,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     if (shaA === undefined || shaB === undefined) return undefined;
     const pending = new Map<string, Buffer>();
     const outcome = tryMergeTwoLooseFlatTreesSync(objectsDirs, repoFmt, shaA, shaB, pending);
-    if (outcome?.kind !== 'clean') return undefined;
+    if (outcome === undefined) return undefined;
     for (const payload of pending.values()) writeLooseSha1ObjectSync(dirs.commonDir, payload, repoFmt);
     return `${outcome.treeSha}\n`;
   }
@@ -10209,17 +10202,6 @@ function tryExecExtendedWave8GitSubcommandSync(
     const pending = new Map<string, Buffer>();
     const outcome = tryMergeTwoLooseFlatTreesSync(objectsDirs, repoFmt, headSha, otherSha, pending);
     if (outcome === undefined) return undefined;
-    if (outcome.kind === 'conflict') {
-      const pBuf = Buffer.from(outcome.path, 'utf8');
-      const conflictEntries: GeneralIndexEntry[] = [
-        { path: outcome.path, pathBuf: pBuf, mode: outcome.base.mode, stage: 1, oid: outcome.base.oid, rawStat: Buffer.alloc(40) },
-        { path: outcome.path, pathBuf: pBuf, mode: outcome.ours.mode, stage: 2, oid: outcome.ours.oid, rawStat: Buffer.alloc(40) },
-        { path: outcome.path, pathBuf: pBuf, mode: outcome.theirs.mode, stage: 3, oid: outcome.theirs.oid, rawStat: Buffer.alloc(40) },
-      ];
-      if (!writeGeneralDircV2Index(join(dirs.gitDir, 'index'), conflictEntries, repoFmt)) return undefined;
-      writeFileSync(join(dirs.gitDir, 'MERGE_HEAD'), `${otherSha}\n`);
-      throw new Error(`CONFLICT (content): Merge conflict in ${outcome.path}`);
-    }
     if (!noFf && !noEdit && msg === undefined) return undefined;
     const authorName = env.GIT_AUTHOR_NAME ?? inline.inlineName ?? parsedLocal.userName;
     const authorEmail = env.GIT_AUTHOR_EMAIL ?? inline.inlineEmail ?? parsedLocal.userEmail;
@@ -10307,7 +10289,7 @@ function tryExecExtendedWave8GitSubcommandSync(
     if (!authorLine || !msg) return undefined;
     const pending = new Map<string, Buffer>();
     const outcome = tryMergeTwoLooseFlatTreesSync(objectsDirs, 'sha1', headSha, pickSha, pending, parents[0]);
-    if (outcome?.kind !== 'clean') return undefined;
+    if (outcome === undefined) return undefined;
     const headTreeSha = readLooseCommitTreeInDirs(objectsDirs, headSha);
     const headFlat = headTreeSha === undefined ? undefined : flattenLooseGeneralTreeSync(objectsDirs, headTreeSha, 'sha1');
     if (headFlat === undefined) return undefined;
@@ -10777,7 +10759,7 @@ function tryExecExtendedWave8GitSubcommandSync(
       const msg = sepPos >= 0 ? commitStr.slice(sepPos + 2) : '';
       if (!authorLine || !msg) return undefined;
       const outcome = tryMergeTwoLooseFlatTreesSync(objectsDirs, 'sha1', curParentSha, step.sha, pending, step.parentSha, finalFlat);
-      if (outcome?.kind !== 'clean') return undefined;
+      if (outcome === undefined) return undefined;
       finalFlat = outcome.flat;
       replayedTreeSha = outcome.treeSha;
       let nextSha = step.sha;
