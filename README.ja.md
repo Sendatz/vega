@@ -298,6 +298,19 @@ svega task add "検索フィルターを追加" --change --owner implementer --h
 
 `--model` には完全なモデル ID を指定し、単独でも使えます。`--harness` には `--model` が必要です。分からない場合は両方とも省略してください。詳しくは [CLI リファレンス](skills/svega/references/cli.md#implementation-harness-and-model)を参照してください。
 
+**既存の動作と新しい要件を1件の変更で確かめる**
+
+作業前に2つのテストを登録します。変更前のコミットで、既存の動作は全件合格し、新しい要件は少なくとも1件で期待値と実際の結果が異なることを確認します。次のリリースまでは、0.6.0 より新しいソースからのビルドが必要です。以下の `task-2` は `svega task add` が表示した ID に、パスは自分のテストファイルの絶対パスに置き換えてください。
+
+```sh
+svega task add "カテゴリーフィルターを追加" --change --owner implementer --expected-result "検索でカテゴリーを絞り込め、1ページ20件の表示は変わらない"
+svega task reproduce task-2 --accept-passing-base --existing-test "/absolute/path/to/existing.cjs" --requirement-test "/absolute/path/to/requirement.cjs"
+# task add が表示した作業ツリーで変更をコミットします。
+svega task run-checks task-2 --json
+```
+
+`run-checks` は、コミットした変更に対して同じ2つのファイルをもう一度実行します。両方のテストがすべて成功する必要があり、ほかのチェックも通常どおり行います。失敗したら、修正してコミットし、もう一度実行します。2つのファイルはすべての Git 作業ツリーの外に置き、内容も場所も変えないでください。ファイルの例、結果の見方、制限は [2つの固定テストを使う手順](skills/svega/references/fixed-tests.md)（英語）を参照してください。
+
 <details>
 <summary><strong>1 回の実行にかかった費用を記録する</strong></summary>
 

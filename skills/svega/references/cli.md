@@ -10,7 +10,7 @@
 | `check` | Run static checks on the current changes | `svega check --base <base>` |
 | `pack` | Create and manage rule packs for checks, tests, and restricted operations | `svega pack show-active` |
 | `trust` | Manage approvals to run commands from this repository or a rule source | `svega trust status` |
-| `task` | Track a bug fix or change from creation through review and merge | `svega task status` |
+| `task` | Track a bug fix or change from creation through review and merge. See [paired fixed tests](fixed-tests.md) to check existing and new behavior together | `svega task status` |
 
 ## Everything else
 
