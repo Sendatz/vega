@@ -47,6 +47,8 @@ jobs:
         run: npm ci --ignore-scripts
       - if: matrix.os != 'macos-latest' || runner.os == 'macOS'
         run: npm run check
+        env:
+          SVEGA_TEST_PROFILE: ${{ runner.os == 'Windows' && '1' || '0' }}
       - name: Smoke-test installed tarball
         if: matrix.os != 'macos-latest' || runner.os == 'macOS'
         run: node scripts/tarball-smoke.mjs
