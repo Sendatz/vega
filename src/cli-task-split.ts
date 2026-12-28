@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { parseWorkSplitSpecs } from './core/work-split-plan.js';
 import { persistWorkSplit, splitProgress } from './core/work-split-store-update.js';
 import {
-  formatTaskDisplayId, formatTaskLabel, isOpenWorkItem, latestScopeDecision,
+  formatTaskDisplayId, formatTaskLabel, hasRegisteredFixedTests, isOpenWorkItem, latestScopeDecision,
   loadWorkStore, needsWorkSplit, resolveWorkItem, type NewWork,
 } from './core/work.js';
 import type { WorkBinding, WorkItem, WorkNext, WorkSplitFields, WorkStore } from './types.js';
@@ -61,9 +61,15 @@ function validateSplitCliArgs(args: SplitCliArgs): { readonly rawId: string; rea
   return { rawId, source, ...(defaultBase === undefined ? {} : { defaultBase }) };
 }
 
+function fixedTestReplan(item: WorkItem): string {
+  const id = formatTaskDisplayId(item.id);
+  return `${id} has registered fixed tests and cannot be split. Commit its current work on ${item.binding.branch}, stop ${id}, then create separate tasks, each with its own test pair.`;
+}
+
 export function projectSplitNextAction(store: WorkStore, item: WorkItem, action: WorkNext): WorkNext {
   if (item.stage !== 'in-progress' || !needsWorkSplit(item)) return action;
   const displayId = formatTaskDisplayId(item.id);
+  if (hasRegisteredFixedTests(item)) return { ...action, action: fixedTestReplan(item) };
   const linked = item as WorkItem & WorkSplitFields;
   if (linked.splitInto === undefined) return { ...action, command: `svega task split ${displayId} --children <file|->` };
   try {
@@ -83,6 +89,7 @@ export async function runTaskSplit<TWorktree extends IsolatedSplitWorktree>(args
   const specs = parseWorkSplitSpecs(source === '-' ? await args.readStdin() : await readFile(resolve(args.cwd, source), 'utf8'));
   const store = await ports.reconcileTarget(rawId);
   const parent = findItemOrThrow(store, rawId);
+  if (hasRegisteredFixedTests(parent)) throw new Error(fixedTestReplan(parent));
   const displayId = formatTaskDisplayId(parent.id);
   const decision = latestScopeDecision(parent);
   if (decision?.decision !== 'split' || decision.target.taskId !== parent.id || decision.target.ownerId !== parent.ownerId) {
