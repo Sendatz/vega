@@ -43,6 +43,7 @@ test('the Windows job supervisor receives only fixed options and its own environ
   ]);
   assert.deepEqual(plan.env, {
     SystemRoot: 'C:\\Windows',
+    ComSpec: 'C:\\Windows\\System32\\cmd.exe',
     PATH: 'C:\\Windows\\System32',
     PSModulePath: 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\Modules',
     TEMP: scratch,
@@ -52,6 +53,30 @@ test('the Windows job supervisor receives only fixed options and its own environ
     SVEGA_JOB_NODE: 'C:\\Program Files\\nodejs\\node.exe',
     SVEGA_JOB_RELAY: 'D:\\my app\\windows-relay.js',
   });
+});
+
+test('the Windows job supervisor keeps a valid host command shell and otherwise uses the system one', () => {
+  const planFor = (overrides: Partial<WindowsJobHost<EventEmitter>>) => {
+    const { plans, launch } = start(overrides);
+    launch();
+    const [plan] = plans;
+    assert.ok(plan);
+    return plan;
+  };
+  const standard = planFor({});
+  for (const comSpec of ['E:\\Commands\\cmd.exe', 'E:\\My Commands\\cmd.exe', 'C:\\Windows\\System32\\cmd.exe']) {
+    const plan = planFor({ comSpec });
+    assert.equal(plan.env['ComSpec'], comSpec);
+    assert.deepEqual(plan.args, standard.args);
+  }
+  const rejected = [
+    undefined, '', 'cmd.exe', '.\\cmd.exe', '\\cmd.exe', 'E:cmd.exe', 'E:\\', 'E:\\Commands\\', 'E:/Commands/cmd.exe',
+    '\\\\server\\share\\cmd.exe', 'E:\\Commands\\..\\cmd.exe', '"E:\\Commands\\cmd.exe"', '%SystemRoot%\\System32\\cmd.exe',
+  ];
+  for (const comSpec of rejected) {
+    assert.equal(planFor({ comSpec }).env['ComSpec'], 'C:\\Windows\\System32\\cmd.exe');
+  }
+  assert.equal(planFor({ systemRoot: 'D:\\WinNT', comSpec: 'cmd.exe' }).env['ComSpec'], 'D:\\WinNT\\System32\\cmd.exe');
 });
 
 test('the Windows job script stays the same for every node, relay and scratch path', () => {
