@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { delimiter, join } from 'node:path';
+import { delimiter, isAbsolute, join, resolve } from 'node:path';
 import type { WorkExecResult } from './runners/work.js';
 
 export function isObjectRecord(value: unknown): value is Record<string, unknown> {
@@ -91,6 +91,31 @@ export function expandNpmRunScript(script: string, cwd: string): string {
   }
 }
 
+function discoverInProcessTestFiles(root: string): string[] {
+  const found: string[] = [];
+  const walk = (dir: string, depth: number): void => {
+    if (depth > 4) return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (entry.name === '.git' || entry.name === 'node_modules') continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (entry.isFile() && /\.[cm]?js$/i.test(entry.name)) {
+        const stem = entry.name.replace(/\.[cm]?js$/i, '');
+        if (/(?:^test$|[._-]test$|^test-)/i.test(stem)) found.push(full);
+      }
+    }
+  };
+  walk(root, 0);
+  return found.sort();
+}
+
 export function parseSimpleShellWords(script: string): string[] | undefined {
   const windows = process.platform === 'win32';
   if ((windows ? /[\0\r\n|&<>^%!]/ : /[\0\r\n|&;<>()`$\\]/).test(script)) return undefined;
@@ -122,4 +147,110 @@ export function parseSimpleShellWords(script: string): string[] | undefined {
   if (quote !== null) return undefined;
   if (hasToken) words.push(cur);
   return words.length > 0 ? words : undefined;
+}
+
+export function prepareNodeScript(
+  args: readonly string[],
+  options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv },
+  allowDirectFile = false,
+) {
+  if (options.env.NODE_OPTIONS && options.env.NODE_OPTIONS.trim() !== '') return undefined;
+  let evalCode: string | undefined;
+  let testMode = false;
+  let targetFile: string | undefined;
+  const extraTestFiles: string[] = [];
+  const scriptArgs: string[] = [];
+  let afterDashDash = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === undefined) continue;
+    if (afterDashDash) {
+      if (testMode && evalCode === undefined) extraTestFiles.push(arg);
+      else scriptArgs.push(arg);
+      continue;
+    }
+    if (arg === '--') {
+      afterDashDash = true;
+      continue;
+    }
+    if (arg === '-e' || arg === '--eval') {
+      evalCode = args[++i];
+      for (let j = i + 1; j < args.length; j++) {
+        const tail = args[j];
+        if (tail === '--' && j === i + 1) continue;
+        if (tail !== undefined) scriptArgs.push(tail);
+      }
+      break;
+    }
+    if (arg === '--test') {
+      testMode = true;
+      continue;
+    }
+    if (arg === '--experimental-test-isolation=none' || arg.startsWith('--input-type=')) {
+      continue;
+    }
+    if (arg.startsWith('--test-reporter=')) {
+      if (arg !== '--test-reporter=tap') return undefined;
+      continue;
+    }
+    if (arg.startsWith('-')) {
+      return undefined;
+    }
+    if (targetFile === undefined) {
+      targetFile = arg;
+      if (!testMode) {
+        for (let j = i + 1; j < args.length; j++) {
+          const tail = args[j];
+          if (tail !== undefined) scriptArgs.push(tail);
+        }
+        break;
+      }
+    } else if (testMode) {
+      extraTestFiles.push(arg);
+    }
+  }
+
+  let resolvedTestFiles: string[] = [];
+  if (testMode && evalCode === undefined) {
+    if (targetFile !== undefined) {
+      resolvedTestFiles = [targetFile, ...extraTestFiles].map((f) => (isAbsolute(f) ? f : resolve(options.cwd, f)));
+      if (!resolvedTestFiles.every((f) => statSync(f, { throwIfNoEntry: false })?.isFile() === true)) {
+        return undefined;
+      }
+    } else {
+      resolvedTestFiles = discoverInProcessTestFiles(options.cwd);
+      if (resolvedTestFiles.length === 0) {
+        return buildWorkExecResult(
+          0,
+          'TAP version 13\n1..0\n# tests 0\n# suites 0\n# pass 0\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 0.1\n',
+        );
+      }
+    }
+  } else {
+    if (evalCode === undefined && targetFile === undefined) return undefined;
+    if (evalCode === undefined && !testMode && !allowDirectFile) return undefined;
+  }
+
+  const filesToExecute: { readonly source: string; readonly filename: string }[] = [];
+  if (evalCode !== undefined) {
+    filesToExecute.push({ source: evalCode, filename: join(options.cwd, '[eval]') });
+  } else if (testMode) {
+    for (const file of resolvedTestFiles) {
+      filesToExecute.push({ source: readFileSync(file, 'utf8'), filename: file });
+    }
+  } else {
+    if (targetFile === undefined) return undefined;
+    const filename = isAbsolute(targetFile) ? targetFile : resolve(options.cwd, targetFile);
+    if (!statSync(filename, { throwIfNoEntry: false })?.isFile()) return undefined;
+    filesToExecute.push({ source: readFileSync(filename, 'utf8'), filename });
+  }
+
+  for (const item of filesToExecute) {
+    if (/\b(?:setInterval|setTimeout|worker_threads|spawn|spawnSync|fork|Atomics|SharedArrayBuffer)\b|process\.kill\b/.test(item.source)) {
+      return undefined;
+    }
+  }
+
+  return { filesToExecute, testMode, evalCode, scriptArgs };
 }
