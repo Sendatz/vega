@@ -7,6 +7,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { checkBoundedCommands } from './bounded-contract.mjs';
 import { checkInstalledGit } from './git-contract.mjs';
 import { execNpm } from './npm-exec.mjs';
 import { superviseSmoke } from './smoke-process.mjs';
@@ -52,6 +53,7 @@ export async function runSmokeChecks(temp, explicitTarball) {
   const installed = join(temp, 'installed');
   const packageRoot = join(installed, 'node_modules', '@sendatz', 'vega');
   await checkInstalledGit(temp, packageRoot);
+  if (process.platform === 'win32') await checkBoundedCommands(packageRoot, temp);
   const cli = join(packageRoot, 'bin', 'svega');
   const sample = join(temp, 'sample');
   const cache = join(temp, 'cache');

@@ -15,6 +15,7 @@ export interface WindowsJobPlan {
 export interface WindowsJobHost<Child extends EventEmitter> {
   readonly platform: NodeJS.Platform;
   readonly systemRoot: string | undefined;
+  readonly comSpec?: string | undefined;
   readonly node: string;
   readonly relay: string;
   readonly temp: string | undefined;
@@ -30,6 +31,7 @@ export interface WindowsJob<Child extends EventEmitter> {
 }
 
 const SYSTEM_ROOT = /^[a-z]:(?:\\[^\\/:*?"<>|]+)+\\?$/i;
+const COMMAND_FILE = /^[a-z]:(?:\\[^\\/:*?"<>|]+)+$/i;
 
 const SUPERVISOR = `
 $ErrorActionPreference = 'Stop'
@@ -93,9 +95,15 @@ public static class SvegaJob {
 }
 `;
 
+function resolveComSpec(comSpec: string | undefined, system: string): string {
+  return comSpec !== undefined && COMMAND_FILE.test(comSpec) && win32.normalize(comSpec) === comSpec
+    ? comSpec
+    : win32.join(system, 'cmd.exe');
+}
+
 export function planWindowsJob(
-  { platform, systemRoot, node, relay, temp, tmp }: Pick<
-    WindowsJobHost<EventEmitter>, 'platform' | 'systemRoot' | 'node' | 'relay' | 'temp' | 'tmp'
+  { platform, systemRoot, comSpec, node, relay, temp, tmp }: Pick<
+    WindowsJobHost<EventEmitter>, 'platform' | 'systemRoot' | 'comSpec' | 'node' | 'relay' | 'temp' | 'tmp'
   >,
   makeScratch: () => string,
 ): WindowsJobPlan & { readonly scratch: string } {
@@ -111,7 +119,8 @@ export function planWindowsJob(
     args: ['-NoProfile', '-NonInteractive', '-InputFormat', 'Text', '-OutputFormat', 'Text', '-Command', SUPERVISOR],
     cwd: system,
     env: {
-      SystemRoot: systemRoot, PATH: system, PSModulePath: win32.join(shell, 'Modules'),
+      SystemRoot: systemRoot, ComSpec: resolveComSpec(comSpec, system),
+      PATH: system, PSModulePath: win32.join(shell, 'Modules'),
       TEMP: scratch, TMP: scratch, SVEGA_JOB_TEMP: temp, SVEGA_JOB_TMP: tmp,
       SVEGA_JOB_NODE: node, SVEGA_JOB_RELAY: relay,
     },
@@ -142,6 +151,7 @@ export function startWindowsJob(): WindowsJob<ChildProcessWithoutNullStreams> {
   return launchWindowsJob({
     platform: process.platform,
     systemRoot: process.env['SystemRoot'],
+    comSpec: process.env['ComSpec'],
     node: process.execPath,
     relay: fileURLToPath(new URL('./windows-relay.js', import.meta.url)),
     temp: process.env['TEMP'],
