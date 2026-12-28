@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   approval:
-    uses: Sendatz/vega/.github/workflows/ci-approval-required.yml@3014372026d5aae7eb743623982e87482d41ddb8
+    uses: Sendatz/vega/.github/workflows/ci-approval-required.yml@74f5f8f4b4b9985d8076d808eb612a81474266c8
     permissions:
       actions: read
       contents: read
