@@ -1,6 +1,5 @@
-import { spawn } from 'node:child_process';
 import type { EventEmitter } from 'node:events';
-import { killProcessTree, type OwnedProcess } from './process-tree.js';
+import type { OwnedProcess } from './process-tree.js';
 
 export interface BoundedCommand {
   readonly command: string;
@@ -42,28 +41,24 @@ const DRAIN_MS = 2_000;
 const MAX_TIMER_MS = 2_147_483_647;
 const INTERRUPTS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 
-const onWindows = process.platform === 'win32';
-let spawnOwned: typeof import('./bounded-posix.js').spawnOwned | undefined;
+const ownerModule = process.platform === 'win32' ? './bounded-windows.js' : './bounded-posix.js';
+let spawnOwned: BoundedHost['spawn'] | undefined;
 
 const systemHost: BoundedHost = {
-  prepare: onWindows ? undefined : async () => {
-    const posix: typeof import('./bounded-posix.js') = await import(new URL('./bounded-posix.js', import.meta.url).href);
-    spawnOwned = posix.spawnOwned;
+  prepare: async () => {
+    const owner: typeof import('./bounded-posix.js') | typeof import('./bounded-windows.js') =
+      await import(new URL(ownerModule, import.meta.url).href);
+    spawnOwned = owner.spawnOwned;
   },
   spawn: (request) => {
-    if (spawnOwned !== undefined) return spawnOwned(request);
-    if (!onWindows) throw new Error('The command owner is not loaded');
-    const { command, args, cwd, env, windowsVerbatimArguments = false, stdin } = request;
-    return spawn(command, [...(args ?? [])], {
-      cwd, env, windowsVerbatimArguments, windowsHide: true, shell: args === undefined,
-      stdio: stdin === 'ignore' ? ['ignore', 'pipe', 'pipe'] : 'pipe',
-    });
+    if (spawnOwned === undefined) throw new Error('The command owner is not loaded');
+    return spawnOwned(request);
   },
   after: (ms, run) => {
     const timer = setTimeout(run, ms);
     return () => { clearTimeout(timer); };
   },
-  killTree: onWindows ? killProcessTree : (child) => { child.kill('SIGKILL'); },
+  killTree: (child) => { child.kill('SIGKILL'); },
   onInterrupt: (run) => {
     for (const signal of INTERRUPTS) process.on(signal, run);
     return () => { for (const signal of INTERRUPTS) process.off(signal, run); };

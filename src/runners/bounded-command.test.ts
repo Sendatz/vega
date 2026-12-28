@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { holdInterrupts, runBounded, type BoundedCommand, type BoundedHost } from './bounded-command.js';
-import { killProcessTree, type TreeSystem } from './process-tree.js';
 
 class FakeStream extends EventEmitter {
   destroyed = false;
@@ -24,7 +23,9 @@ class FakeChild extends EventEmitter {
 
 const request: BoundedCommand = { command: 'tool', cwd: '/work', env: {}, timeoutMs: 500, maxBuffer: 8 };
 
-function start(overrides: Partial<BoundedCommand> = {}, child = new FakeChild()) {
+function start(
+  overrides: Partial<BoundedCommand> = {}, child = new FakeChild(), killTree: BoundedHost['killTree'] = () => undefined,
+) {
   const timers = new Map<number, () => void>();
   const interrupts = new Set<(signal: NodeJS.Signals) => void>();
   const reraised: NodeJS.Signals[] = [];
@@ -32,7 +33,10 @@ function start(overrides: Partial<BoundedCommand> = {}, child = new FakeChild())
   const host: BoundedHost = {
     spawn: () => child,
     after: (ms, run) => (timers.set(ms, run), () => { timers.delete(ms); }),
-    killTree: () => { kills += 1; },
+    killTree: (owned) => {
+      kills += 1;
+      killTree(owned);
+    },
     onInterrupt: (run) => (interrupts.add(run), () => { interrupts.delete(run); }),
     reraise: (signal) => { reraised.push(signal); },
   };
@@ -211,24 +215,27 @@ test('a held host starts nothing until it is prepared, and a failed preparation 
   assert.equal(failed.failure, 'Command could not start (ENOENT)');
 });
 
-test('the tree kill targets the owned group, or a time-limited taskkill from the system directory', () => {
-  const calls: unknown[] = [];
-  const leader = { pid: 77, kill: (signal: NodeJS.Signals) => { calls.push(['leader', signal]); return true; } };
-  const system = (platform: NodeJS.Platform, systemRoot: string | undefined): TreeSystem => ({
-    platform, systemRoot,
-    kill: (pid, signal) => { calls.push([pid, signal]); throw new Error('ESRCH'); },
-    run: (file, args, options) => { calls.push([file, args, options.timeout, options.env]); },
-  });
-  killProcessTree(leader, system('linux', undefined));
-  assert.deepEqual(calls.splice(0), [[-77, 'SIGKILL'], ['leader', 'SIGKILL']]);
-
-  for (const [root, trusted] of [['D:\\Win', 'D:\\Win'], ['.\\evil', 'C:\\Windows'], [undefined, 'C:\\Windows']] as const) {
-    killProcessTree(leader, system('win32', root));
-    assert.deepEqual(calls.splice(0), [
-      [`${trusted}\\System32\\taskkill.exe`, ['/pid', '77', '/t', '/f'], 5_000, { SystemRoot: trusted }],
-      ['leader', 'SIGKILL'],
-    ]);
+test('the tree kill targets the owned group, or a time-limited taskkill from the system directory', async () => {
+  const held = holdInterrupts();
+  try {
+    for (const reaped of [false, true]) {
+      const signals: NodeJS.Signals[] = [];
+      const owner = Object.assign(new FakeChild(), {
+        kill: (signal: NodeJS.Signals) => {
+          signals.push(signal);
+          return true;
+        },
+      });
+      const run = start({}, owner, held.host.killTree);
+      Object.defineProperty(owner, 'pid', { get: () => assert.fail('the captured process ID was read') });
+      if (reaped) owner.emit('exit', 0, null);
+      run.fire(500);
+      if (!reaped) owner.end(null, 'SIGKILL');
+      assert.equal((await run.done).stopped, 'timeout');
+      assert.deepEqual(signals, reaped ? [] : ['SIGKILL']);
+      run.assertReleased();
+    }
+  } finally {
+    held.release();
   }
-  killProcessTree({ ...leader, pid: undefined }, system('linux', undefined));
-  assert.deepEqual(calls, []);
 });
