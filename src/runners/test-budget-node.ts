@@ -1,4 +1,3 @@
-import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { lstat, readFile, writeFile } from 'node:fs/promises';
@@ -24,7 +23,10 @@ import type {
   Assurance, BudgetDecision, CostMetric, MetricReading, ModeBudget, NormalizedTestBudgetBaseline,
   TestBudgetFirstEffect, TestBudgetPlan, TestBudgetRunReport, TestExecutionEvidence,
 } from '../types.js';
+import { holdInterrupts, runBounded, type BoundedHost } from './bounded-command.js';
 import { buildSharedObserverRuntimeSource } from './test-budget-preload-source.js';
+
+const MAX_UNIT_OUTPUT_BYTES = 16 * 1024 * 1024;
 
 export interface ObservedNodeTestInput {
   readonly worktreeRoot: string;
@@ -573,50 +575,34 @@ async function resolvePlannedUnitTargets(
   return selected;
 }
 
-function runSingleNodeChild(
+export interface UnitChildOutcome {
+  readonly exitCode: number;
+  readonly stdout: string;
+  readonly stderr: string;
+  readonly incomplete?: string;
+}
+
+export async function runSingleNodeChild(
   executable: string,
   args: readonly string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
   timeoutMs: number,
-): Promise<{ readonly exitCode: number; readonly signal: NodeJS.Signals | null; readonly stdout: string; readonly stderr: string; readonly timedOut: boolean }> {
-  return new Promise((resolveChild) => {
-    const child = spawn(executable, [...args], {
-      cwd,
-      env: withoutReceiptSigningKeys(env),
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    const outChunks: Buffer[] = [];
-    const errChunks: Buffer[] = [];
-    let timedOut = false;
-    const watchdog = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGKILL');
-    }, timeoutMs);
-    watchdog.unref();
-    child.stdout.on('data', (chunk: Buffer) => outChunks.push(chunk));
-    child.stderr.on('data', (chunk: Buffer) => errChunks.push(chunk));
-    child.on('error', (err) => {
-      clearTimeout(watchdog);
-      resolveChild({
-        exitCode: 1,
-        signal: null,
-        stdout: Buffer.concat(outChunks).toString('utf8'),
-        stderr: `${Buffer.concat(errChunks).toString('utf8')}\n${err.message}`.trim(),
-        timedOut,
-      });
-    });
-    child.on('close', (code, signal) => {
-      clearTimeout(watchdog);
-      resolveChild({
-        exitCode: code ?? 1,
-        signal,
-        stdout: Buffer.concat(outChunks).toString('utf8'),
-        stderr: Buffer.concat(errChunks).toString('utf8'),
-        timedOut,
-      });
-    });
-  });
+  host?: BoundedHost,
+): Promise<UnitChildOutcome> {
+  const result = await runBounded({
+    command: executable,
+    args,
+    cwd,
+    env: withoutReceiptSigningKeys(env),
+    timeoutMs,
+    maxBuffer: MAX_UNIT_OUTPUT_BYTES,
+    stdin: 'ignore',
+  }, host);
+  const { stdout, stderr } = result;
+  if (result.stopped === undefined) return { exitCode: result.exitCode, stdout, stderr };
+  const incomplete = result.stopped === 'timeout' ? `unit timed out after ${timeoutMs}ms` : result.failure;
+  return { exitCode: 1, stdout, stderr, incomplete };
 }
 
 function buildEnforcedZeroMap(budget: ModeBudget): Readonly<Partial<Record<CostMetric, boolean>>> {
@@ -670,6 +656,20 @@ export async function runDrained(
       }
     }
   }), gate);
+}
+
+export async function runOwnedSchedule(
+  items: readonly number[],
+  concurrency: number,
+  prepare: (item: number, gate: FailureGate, host: BoundedHost) => Promise<(() => Promise<void>) | undefined>,
+  host?: BoundedHost,
+): Promise<void> {
+  const interrupts = holdInterrupts(host);
+  try {
+    await runDrained(items, concurrency, (item, gate) => prepare(item, gate, interrupts.host));
+  } finally {
+    interrupts.release();
+  }
 }
 
 const UNSUPPORTED_FUEL_READING: MetricReading = {
@@ -755,19 +755,14 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
     return leftPath < rightPath ? -1 : leftPath > rightPath ? 1 : 0;
   });
 
-  interface UnitRunArtifact {
+  interface UnitRunArtifact extends UnitChildOutcome {
     readonly unit: TestUnitInventoryEntry;
     readonly preloadLogPath: string;
     readonly reporterLogPath: string;
-    readonly exitCode: number;
-    readonly signal: NodeJS.Signals | null;
-    readonly timedOut: boolean;
-    readonly stdout: string;
-    readonly stderr: string;
   }
 
   const artifacts = new Array<UnitRunArtifact>(plannedUnits.length);
-  await runDrained(scheduleOrder, concurrency, async (idx, gate) => {
+  await runOwnedSchedule(scheduleOrder, concurrency, async (idx, gate, host) => {
     const target = plannedTargets[idx];
     if (target === undefined) return undefined;
     const { unit, runnablePath } = target;
@@ -826,17 +821,8 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
     };
 
     return async () => {
-      const res = await runSingleNodeChild(executable, childArgs, worktreeRoot, childEnv, timeoutMs);
-      artifacts[idx] = {
-        unit,
-        preloadLogPath,
-        reporterLogPath,
-        exitCode: res.exitCode,
-        signal: res.signal,
-        timedOut: res.timedOut,
-        stdout: res.stdout,
-        stderr: res.stderr,
-      };
+      const outcome = await runSingleNodeChild(executable, childArgs, worktreeRoot, childEnv, timeoutMs, host);
+      artifacts[idx] = { unit, preloadLogPath, reporterLogPath, ...outcome };
     };
   });
 
@@ -865,9 +851,9 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
   let suiteModuleBytesIncompleteReason: string | undefined;
 
   for (const art of artifacts) {
-    if (art.exitCode !== 0 || art.signal !== null) anyChildFailed = true;
-    if (art.timedOut) {
-      streamErrors.push(`${mode}:${art.unit.path}: unit timed out after ${timeoutMs}ms`);
+    if (art.exitCode !== 0) anyChildFailed = true;
+    if (art.incomplete !== undefined) {
+      streamErrors.push(`${mode}:${art.unit.path}: ${art.incomplete}`);
       continue;
     }
     if (!existsSync(art.preloadLogPath) || !existsSync(art.reporterLogPath)) {
