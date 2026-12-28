@@ -74,6 +74,15 @@ test('a finished command reclaims its live group once its result and both output
   assert.equal(owner.disconnects, 1);
 });
 
+test('ignored standard input is requested only for the command and the owner keeps its own pipe', () => {
+  const owner = new FakeOwner();
+  const child = spawnOwned({ ...request, stdin: 'ignore' }, () => owner);
+  assert.deepEqual(owner.sent, [
+    { command: 'tool', args: ['one'], cwd: resolve('/work'), env: { KEY: 'value' }, stdin: 'ignore' },
+  ]);
+  assert.equal(child.stdin, owner.stdio[0]);
+});
+
 test('a command completes exactly once without a native close, whichever of owner exit and last output comes first', () => {
   for (const order of [['stdout', 'stderr', 'exit'], ['exit', 'stdout', 'stderr'], ['stderr', 'exit', 'stdout']] as const) {
     const owner = new FakeOwner();
