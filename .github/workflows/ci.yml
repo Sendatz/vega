@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   approval:
-    uses: Sendatz/vega/.github/workflows/ci-approval-required.yml@5ac9b7945df889551aa21c1dc5b024c485b1734b
+    uses: Sendatz/vega/.github/workflows/ci-approval-required.yml@3014372026d5aae7eb743623982e87482d41ddb8
     permissions:
       actions: read
       contents: read
