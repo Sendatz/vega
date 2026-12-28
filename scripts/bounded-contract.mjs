@@ -67,23 +67,44 @@ function trackSamples() {
   return { server, sockets, moment, close };
 }
 
+function holdHost(holdInterrupts, windowsJob) {
+  const system = holdInterrupts();
+  if (windowsJob === undefined) return system;
+  const held = holdInterrupts({
+    ...system.host,
+    spawn: (request) => windowsJob.spawnOwned(request),
+    killTree: (child) => { child.kill('SIGKILL'); },
+  });
+  return {
+    host: held.host,
+    release: () => {
+      held.release();
+      system.release();
+    },
+  };
+}
+
+function outcome({ exitCode, stopped, failure }) {
+  return JSON.stringify({ exitCode, stopped, failure });
+}
+
 export async function checkBoundedCommands(packageRoot, temp) {
-  const runner = join(packageRoot, 'dist', 'runners', 'bounded-command.js');
-  const { holdInterrupts, runBounded } = await import(pathToFileURL(runner).href);
+  const load = (name) => import(pathToFileURL(join(packageRoot, 'dist', 'runners', name)).href);
+  const { holdInterrupts, runBounded } = await load('bounded-command.js');
+  const windowsJob = windows ? await load('bounded-windows.js') : undefined;
   const { server, sockets, moment, close } = trackSamples();
   const socketRoot = windows ? undefined : mkdtempSync('/tmp/svega-bc-');
-  const { host, release } = holdInterrupts();
+  const { host, release } = holdHost(holdInterrupts, windowsJob);
   const address = socketRoot === undefined ? `\\\\.\\pipe\\svega-bounded-${randomUUID()}` : join(socketRoot, 's');
-  const cwd = windows ? systemRoot : temp;
   const env = {
-    ...(windows ? { SystemRoot: systemRoot, PATH: join(systemRoot, 'System32') } : { PATH: '/usr/bin:/bin' }),
+    ...(windows ? { SystemRoot: systemRoot, PATH: temp } : { PATH: '/usr/bin:/bin' }),
     SVEGA_BOUNDED_SOCKET: address,
     SVEGA_BOUNDED_NODE: process.execPath,
     SVEGA_BOUNDED_SCRIPT: scriptPath,
   };
   const runs = [];
   const start = (launch, timeoutMs = DEADLINE_MS) => {
-    const run = runBounded({ ...launch, cwd, env, timeoutMs, maxBuffer: 65_536 }, host);
+    const run = runBounded({ cwd: temp, env, ...launch, timeoutMs, maxBuffer: 65_536 }, host);
     runs.push(run);
     return run;
   };
@@ -94,6 +115,15 @@ export async function checkBoundedCommands(packageRoot, temp) {
   const shellText = (...args) => `${shellProgram} ${args.join(' ')}`;
   const shell = (...args) => ({ command: shellText(...args) });
 
+  const checkShellTransport = async () => {
+    const payload = 'bounded payload '.repeat(768);
+    const result = await start({
+      ...shell('report', 'payload', '"two words"', '"a&b|c"'),
+      env: { ...env, SVEGA_BOUNDED_PAYLOAD: payload },
+    });
+    assert.deepEqual(result, { exitCode: 137, stdout: `["two words","a&b|c"]\n${payload}`, stderr: 'payload warning\n' },
+      `A shell command must receive quoted arguments and a 12 KiB environment value: ${outcome(result)}`);
+  };
   const checkReports = async () => {
     const [odd, chained] = await Promise.all([
       start(direct('report', 'odd', ...oddArgs)),
@@ -122,8 +152,13 @@ export async function checkBoundedCommands(packageRoot, temp) {
   try {
     server.listen(address);
     await once(server, 'listening');
+    await checkShellTransport();
     const sibling = start(direct('sibling', 'sibling'), LIFETIME_MS);
-    await within(moment('sibling started').promise, DEADLINE_MS, 'The concurrent sibling never started');
+    const endedEarly = sibling.then((result) => {
+      throw new Error(`The concurrent sibling ended before it was ready: ${outcome(result)}`);
+    });
+    await within(Promise.race([moment('sibling started').promise, endedEarly]), DEADLINE_MS,
+      'The concurrent sibling never started');
 
     await Promise.all([
       checkReports(),
@@ -183,7 +218,7 @@ function runConnected(mode, name) {
 function runSample([mode, name, ...args]) {
   setTimeout(() => { process.exit(9); }, LIFETIME_MS).unref();
   if (mode === 'report') {
-    process.stdout.write(`${JSON.stringify(args)}\n`);
+    process.stdout.write(`${JSON.stringify(args)}\n${process.env.SVEGA_BOUNDED_PAYLOAD ?? ''}`);
     process.stderr.write(`${name} warning\n`);
     process.exitCode = 137;
   } else if (mode === 'held' || mode === 'silent') {
