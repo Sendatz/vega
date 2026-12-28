@@ -20,8 +20,13 @@ const launchOwner = (): OwnerProcess =>
     cwd: '/', env: {}, detached: true, stdio: ['pipe', 'ignore', 'ignore', 'pipe', 'pipe', 'ipc'],
   });
 
-export function spawnOwned({ command, args, cwd, env }: CommandRequest, launch: () => OwnerProcess = launchOwner) {
-  const message = { command, args, cwd: resolve(cwd), env };
+export function spawnOwned(
+  { command, args, cwd, env, stdin: commandInput }: CommandRequest,
+  launch: () => OwnerProcess = launchOwner,
+) {
+  const message: CommandRequest = {
+    command, args, cwd: resolve(cwd), env, ...(commandInput === undefined ? {} : { stdin: commandInput }),
+  };
   const owner = launch();
   const release = (): void => {
     if (owner.connected) owner.disconnect();
