@@ -116,11 +116,7 @@ function point(lines: readonly string[], index: number, expectedNumber: number, 
   return { point: { name, status }, next: block.end };
 }
 
-export function nodeReproTapTargets(
-  output: string,
-  execution: TestExecutionEvidence,
-  namesFile: NamesFile,
-): readonly string[] | undefined {
+function completeTapPoints(output: string, execution: TestExecutionEvidence, namesFile: NamesFile): readonly Point[] | undefined {
   const { lines } = splitReportLines(output);
   if (lines[0] !== 'TAP version 13') return undefined;
   const points: Point[] = [];
@@ -157,7 +153,36 @@ export function nodeReproTapTargets(
     || summary.todo !== points.filter(({ status }) => status === 'todo').length
     || summary.cancelled !== 0
     || !executionMatches(execution, summary)) return undefined;
+  return points;
+}
+
+export function nodeReproTapTargets(
+  output: string,
+  execution: TestExecutionEvidence,
+  namesFile: NamesFile,
+): readonly string[] | undefined {
+  const points = completeTapPoints(output, execution, namesFile);
+  if (points === undefined) return undefined;
   const result = points.filter(({ status }) => status === (execution.status === 'failure' ? 'fail' : 'pass'));
   if (result.length === 0) return undefined;
   return result.map(({ name }) => name);
+}
+
+const AMBIGUOUS_NAME_CHARACTER = /[\\\x00-\x1f\x7f-\x9f\u2028\u2029\ufffd]/;
+
+function isFixedPoint({ name, status }: Point): boolean {
+  return (status === 'pass' || status === 'fail') && name === name.trim() && !AMBIGUOUS_NAME_CHARACTER.test(name);
+}
+
+export function fixedTapInventory(
+  output: string,
+  execution: TestExecutionEvidence,
+  namesFile: NamesFile,
+): { readonly names: readonly string[]; readonly failed: readonly string[] } | undefined {
+  const points = completeTapPoints(output, execution, namesFile);
+  if (points === undefined || !points.every(isFixedPoint)) return undefined;
+  return {
+    names: points.map(({ name }) => name),
+    failed: points.filter(({ status }) => status === 'fail').map(({ name }) => name),
+  };
 }
