@@ -66,7 +66,7 @@ import { rejectedLinkedWorkChangeReason } from './core/review-history.js';
 import type { LandingRiskVerdict } from './core/risk-policy.js';
 import { evaluateTrunkImpact, formatLandingReportText, mergeCommitBlockedReason } from './core/landing.js';
 import { claimLandingAttempt, findLandingAttempt, landingAttemptReason, type LandingAttemptHold } from './core/landing-attempt.js';
-import { blockingGateDisplayIds } from './core/gate-admission.js';
+import { admitGate } from './core/gate-admission.js';
 import { mergeHold, type MergeHold } from './core/merge-hold.js';
 import { assessPatchRisk } from './cli-patch-risk.js';
 import { rejectedLinkedWorkReason } from './cli-review-read.js';
@@ -4802,7 +4802,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     if (current.stage !== 'in-progress' && current.stage !== 'checks-passed' && carried === undefined) {
       throw new Error(`Cannot run checks on ${displayId} in stage ${current.stage}.`);
     }
-    const blockingTasks = blockingGateDisplayIds(store, storedId);
+    const { blockingTasks, items } = admitGate(reconciled.store, storedId);
     if (blockingTasks.length > 0) {
       return { store, result: { blockingTasks } };
     }
@@ -4822,7 +4822,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
       }
     }
     return {
-      store: { ...reconciled.store, updatedAt: now, items: reconciled.store.items.map((entry) => entry.id === storedId ? updated : entry) },
+      store: { ...reconciled.store, updatedAt: now, items: items.map((entry) => entry.id === storedId ? updated : entry) },
       result: { item: updated },
     };
   });

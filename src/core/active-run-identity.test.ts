@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import type { WorkBinding, WorkItem, WorkObservation, WorkStore } from '../types.js';
-import { blockingGateDisplayIds } from './gate-admission.js';
+import { admitGate, blockingGateDisplayIds } from './gate-admission.js';
 import { createLockOwners, type LockOwners } from './lock-owner.js';
 import {
-  activeRunIsAlive, assertActiveRunToken, claimActiveRun, clearStaleActiveRun, createWork, decodeWorkStore, reconcile,
+  activeRunIsAlive, assertActiveRunToken, claimActiveRun, clearActiveRun, clearStaleActiveRun, createWork, decodeWorkStore, reconcile,
   type RunLiveness,
 } from './work.js';
 
@@ -65,9 +65,11 @@ function withEvidence(ownerEvidence: string): WorkItem {
   return { ...building, activeRun: { kind: 'gate', pid: RUN_PID, token: 'old', startedAt: NOW, ownerEvidence } };
 }
 
-function storeOf(item: WorkItem): WorkStore {
-  return { version: 1, updatedAt: LATER, nextSeq: 2, items: [item] };
+function storeOf(...items: readonly WorkItem[]): WorkStore {
+  return { version: 1, updatedAt: LATER, nextSeq: items.length + 1, items };
 }
+
+const withId = (item: WorkItem, id: string): WorkItem => ({ ...item, id });
 
 function assertHeld(item: WorkItem, isAlive: RunLiveness, label: string): void {
   assert.deepEqual(blockingGateDisplayIds(storeOf(item), 'task-2', isAlive), ['task-1'], label);
@@ -157,6 +159,51 @@ test('a run without evidence still depends only on its PID', () => {
   assertHeld(legacy, judgedBy(ownersOn({ runStart: '900' })), 'live PID');
   assertHeld(legacy, (pid: number) => pid === RUN_PID, 'live PID callback');
   assertReleased(legacy, (pid: number) => pid !== RUN_PID, 'dead PID callback');
+});
+
+test('an admitted gate retires only stale open peer gate claims with one liveness read each', () => {
+  const stale = claimedRun();
+  const claimant = withId(claimedRun(), 'task-2');
+  const repro = withId(claimedRun('repro'), 'task-3');
+  const stopped = {
+    ...withId(claimedRun(), 'task-4'),
+    stage: 'stopped', stoppedFrom: 'in-progress', stop: { reason: 'user-requested-stop', note: '', at: NOW },
+  } as WorkItem;
+  const idle = withId(building, 'task-5');
+  const store = storeOf(stale, claimant, repro, stopped, idle);
+  const before = structuredClone(store);
+  const isAlive = judgedBy(ownersOn({ runStart: '900' }));
+  let reads = 0;
+  const admission = admitGate(store, 'task-2', (pid, evidence) => {
+    reads += 1;
+    return isAlive(pid, evidence);
+  });
+  assert.deepEqual(admission, { blockingTasks: [], items: [clearActiveRun(stale), claimant, repro, stopped, idle] });
+  assert.equal(reads, 1);
+  assert.deepEqual(store, before);
+});
+
+test('a waiting gate leaves stale peer claims untouched beside a live or ambiguous one', () => {
+  const live = withId(withEvidence(`${DOMAIN} 900`), 'task-3');
+  const foreign = withId(withEvidence(CLAIM.replace('pid:[1]', 'pid:[2]')), 'task-3');
+  const cases: readonly (readonly [string, WorkItem, Host])[] = [
+    ['live peer', live, { runStart: '900' }],
+    ['foreign peer with a visible PID', foreign, { runStart: '900' }],
+    ['foreign peer with an absent PID', foreign, { alive: false }],
+  ];
+  for (const [label, peer, host] of cases) {
+    const store = storeOf(claimedRun(), withId(building, 'task-2'), peer);
+    const admission = admitGate(store, 'task-2', judgedBy(ownersOn(host)));
+    assert.deepEqual(admission.blockingTasks, ['task-3'], label);
+    assert.strictEqual(admission.items, store.items, label);
+  }
+});
+
+test('a legacy peer gate claim is retired only when its PID is dead', () => {
+  const legacy: WorkItem = { ...building, activeRun: { kind: 'gate', pid: RUN_PID, token: 'old', startedAt: NOW } };
+  const store = storeOf(legacy, withId(building, 'task-2'));
+  assert.strictEqual(admitGate(store, 'task-2', () => true).items, store.items);
+  assert.deepEqual(admitGate(store, 'task-2', () => false), { blockingTasks: [], items: [clearActiveRun(legacy), store.items[1]] });
 });
 
 test('a store with evidence that is not text is rejected', () => {

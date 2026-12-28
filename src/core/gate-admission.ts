@@ -1,16 +1,27 @@
-import type { WorkStore } from '../types.js';
-import { activeRunIsAlive, formatTaskDisplayId, isOpenWorkItem, type RunLiveness } from './work.js';
+import type { WorkItem, WorkStore } from '../types.js';
+import { activeRunIsAlive, clearActiveRun, formatTaskDisplayId, isOpenWorkItem, type RunLiveness } from './work.js';
 
-export function blockingGateDisplayIds(
+export interface GateAdmission {
+  readonly blockingTasks: readonly string[];
+  readonly items: readonly WorkItem[];
+}
+
+export function admitGate(
   store: WorkStore,
   claimantId: string,
   isAlive: RunLiveness = activeRunIsAlive,
-): readonly string[] {
+): GateAdmission {
   const displayIds = new Set<string>();
-  for (const item of store.items) {
-    if (item.id === claimantId || !isOpenWorkItem(item) || item.activeRun?.kind !== 'gate') continue;
-    if (!isAlive(item.activeRun.pid, item.activeRun.ownerEvidence)) continue;
+  const items = store.items.map((item): WorkItem => {
+    if (item.id === claimantId || !isOpenWorkItem(item) || item.activeRun?.kind !== 'gate') return item;
+    if (!isAlive(item.activeRun.pid, item.activeRun.ownerEvidence)) return clearActiveRun(item);
     displayIds.add(formatTaskDisplayId(item.id));
-  }
-  return [...displayIds].sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+    return item;
+  });
+  const blockingTasks = [...displayIds].sort((left, right) => left < right ? -1 : left > right ? 1 : 0);
+  return { blockingTasks, items: blockingTasks.length > 0 ? store.items : items };
+}
+
+export function blockingGateDisplayIds(store: WorkStore, claimantId: string, isAlive?: RunLiveness): readonly string[] {
+  return admitGate(store, claimantId, isAlive).blockingTasks;
 }
