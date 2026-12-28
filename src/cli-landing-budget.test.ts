@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { runCliLanding, type CliLandingInput } from './cli-landing-admission.js';
 import { assessLandingBudget } from './cli-landing-budget.js';
-import { hermeticGitEnv, initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
+import { hermeticGitEnv, initCommittedGitRepo } from './git-repo.test.fixture.js';
 import { tryCommitAllLooseSync, tryReadLooseCommitTree, tryResolveLooseHeadSync } from './core/git.js';
 import type { LandingExecutor, LocalStateCheck } from './core/landing.js';
 import { isLandingPrView, isLandingRepoView } from './core/landing-view.test.fixture.js';

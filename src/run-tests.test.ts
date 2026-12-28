@@ -6,7 +6,7 @@ import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, relative } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo } from './git-repo.test.fixture.js';
 import { parseFrameworkReports } from './runners/framework-reports.js';
 import { classifyTestExecution } from './runners/test-evidence.js';
 

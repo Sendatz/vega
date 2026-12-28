@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { initCommittedGitRepo } from '../cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo } from '../git-repo.test.fixture.js';
 import { tryExecGitSyncInProcess, tryResolveLooseHeadSync } from './git.js';
 import { withAmbientEnv } from './signing-env.js';
 import { selectAffectedTestUnits } from './test-impact.js';

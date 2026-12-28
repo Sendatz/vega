@@ -6,7 +6,7 @@ import { delimiter, dirname, join } from 'node:path';
 import test, { after, before, describe } from 'node:test';
 import type { VerdictRecord, WorkItem } from './types.js';
 import { currentFeatureReview } from './cli-feature-current.js';
-import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo } from './git-repo.test.fixture.js';
 import { tryCommitAllLooseSync, tryExecGitSyncInProcess } from './core/git.js';
 import { withAmbientEnv } from './core/signing-env.js';
 

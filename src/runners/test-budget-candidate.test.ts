@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { checkReviewedCandidate, issueReviewedCandidate, type FeaturePatch, type IssueRequest } from '../cli-features.js';
 import { prepareLandingConfirmation } from '../cli-landing-confirmation.js';
-import { initCommittedGitRepo } from '../cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo } from '../git-repo.test.fixture.js';
 import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from '../core/git.js';
 import { evaluateLandingGuard } from '../core/landing-guard.js';
 import {
