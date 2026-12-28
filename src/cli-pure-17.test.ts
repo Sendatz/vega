@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import type { CliIO } from './cli-main.js';
 import { fixture, invoke } from './cli-ext.test.fixture.js';
 import { inProcessCliWorkExecutor, runCliInProcess, shellScript } from './cli-test-runner.test.fixture.js';
+import { tryExecFixtureGitSync } from './core/git-paths.test.fixture.js';
 import { configuredUnitTest } from './mission-exercise.test.fixture.js';
 import type { PreparedMissionRun } from './runners/mission.js';
 import type { WorkExecutor } from './runners/work.js';
@@ -17,7 +18,7 @@ const cleanMissionEnv: NodeJS.ProcessEnv = {
 };
 
 test('mission prepare discovers procedures at the selected base', async (t) => {
-  const { cwd, home, git } = fixture(t);
+  const { cwd, home, git } = fixture(t, tryExecFixtureGitSync);
   mkdirSync(join(home, '.claude'));
   mkdirSync(join(home, '.codex'));
   const build = '.claude/skills/cleanup/SKILL.md';
