@@ -1,6 +1,6 @@
 # Paired fixed tests
 
-Use a source build that includes paired tests. The 0.6.0 release predates this feature, and a later source build can still display 0.6.0. Run `svega help task` and look for both `--existing-test` and `--requirement-test` before you start.
+Paired tests are available in Vega 0.6.1. Run `svega help task` and look for both `--existing-test` and `--requirement-test` before you start.
 
 One planned change can register an existing behavior and a new requirement together. This example assumes the base commit has a `settings.json` containing `{"pageSize": 20, "categoryFilter": false}`.
 

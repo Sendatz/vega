@@ -300,7 +300,7 @@ svega task add "Add a search filter" --change --owner implementer --harness clau
 
 **Check existing behavior and a new requirement together**
 
-Register two fixed tests before work starts. The existing test must pass on the base commit, and the requirement test must fail at least one assertion there. This needs a source build newer than 0.6.0 until the next release. Replace `task-2` with the ID printed by `svega task add` and use absolute paths to your own test files.
+Register two fixed tests before work starts. The existing test must pass on the base commit, and the requirement test must fail at least one assertion there. Paired tests are available in Vega 0.6.1. Replace `task-2` with the ID printed by `svega task add` and use absolute paths to your own test files.
 
 ```sh
 svega task add "Add a category filter" --change --owner implementer --expected-result "Search offers a category filter and keeps 20 results per page"

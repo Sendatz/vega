@@ -4,6 +4,16 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-29
+
+### Added
+
+- `svega task reproduce` can register two fixed tests for a change with `--existing-test` and `--requirement-test`. On the original code, the existing test must pass and the requirement test must fail at least one assertion. Both tests must then pass completely on the change (#1135 through #1147).
+
+### Changed
+
+- CLI test fixtures now import less code that their tests do not need. The 12 MiB module budget is unchanged. Across 1,086 test units, the narrowest measured margin went from 85 to 23465 bytes. This was measured before the metadata changes for this release (#1148, #1149, #1150, #1151, #1152, #1153, #1154, #1155, #1156, #1157, #1158).
+
 ## [0.6.0] - 2026-12-28
 
 ### Added
