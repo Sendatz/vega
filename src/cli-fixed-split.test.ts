@@ -5,7 +5,7 @@ import { projectSplitNextAction, runTaskSplit, type SplitCliArgs, type TaskSplit
 import { makeScopeDecision, scopeTargetKey } from './core/scope-decision.js';
 import {
   applyGate, applyRepro, applyVerdict, createWork, decodeWorkStore, needsWorkSplit, nextAction, reconcile,
-  scopeTargetForReview, withScopeReview, type ReproRun,
+  scopeTargetForReview, stopWork, withScopeReview, type ReproRun,
 } from './core/work.js';
 import type { FixedTestPair, FixedTestResult, GateProof, WorkObservation, WorkStore } from './types.js';
 
@@ -101,4 +101,14 @@ test('a fixed-test split stops before base resolution or allocation while an ord
   const ordinary = attempt(heldStore(false));
   await assert.rejects(ordinary.run, /allocation reached/);
   assert.deepEqual(ordinary.calls, ['base', 'worktree']);
+});
+
+test('a stopped fixed-test parent gets the inactive-stage error instead of advice to stop itself', async () => {
+  const held = heldStore(true);
+  const items = held.items.map((item) => stopWork(item, 'user-requested-stop', 'replanned', NOW));
+  const store = decodeWorkStore(JSON.parse(JSON.stringify({ ...held, items })));
+  assert.ok(store);
+  const stopped = attempt(store);
+  await assert.rejects(stopped.run, /^Error: Cannot split task-1 in stage stopped\.$/);
+  assert.deepEqual(stopped.calls, []);
 });

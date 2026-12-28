@@ -97,6 +97,7 @@ export async function runTaskSplit<TWorktree extends IsolatedSplitWorktree>(args
   if (parent.stage !== 'in-progress' || parent.activeRun !== undefined) {
     throw new Error(`Cannot split ${displayId} in stage ${parent.stage}${parent.activeRun === undefined ? '' : ' while a run is active'}.`);
   }
+  if (hasRegisteredFixedTests(parent)) throw new Error(fixedTestReplan(parent));
   const linkedParent = parent as WorkItem & WorkSplitFields;
   if (linkedParent.splitInto !== undefined && specs.some((spec) => spec.worktree === undefined)) {
     throw new Error(`${displayId} is already split into ${linkedParent.splitInto.childIds.map(formatTaskDisplayId).join(', ')}.`);
