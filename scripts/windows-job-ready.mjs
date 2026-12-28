@@ -147,16 +147,19 @@ async function diagnose(context) {
   }));
 }
 
+export function stoppedCleanly(trial) {
+  return trial.ready && trial.stdoutBytes === READY.length && trial.stderrBytes === 0
+    && trial.status === 1 && trial.signal === null
+    && !trial.timedOut && trial.scratchRetired && trial.errors.length === 0;
+}
+
 export async function checkWindowsJobReady(packageRoot, temp, system = currentSystem) {
   const runners = realpathSync(join(packageRoot, 'dist', 'runners'));
   const { launchWindowsJob } = await import(pathToFileURL(join(runners, 'windows-job.js')).href);
   const context = { launchWindowsJob, relay: join(runners, 'windows-relay.js'), temp, system };
   const trial = await runTrial(context, 'pipe');
   report('ready', trial);
-  if (
-    trial.ready && trial.stdoutBytes === READY.length && trial.status === 1
-    && !trial.timedOut && trial.scratchRetired && trial.errors.length === 0
-  ) return;
+  if (stoppedCleanly(trial)) return;
   try {
     await diagnose(context);
   } catch (error) {
