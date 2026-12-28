@@ -1037,6 +1037,16 @@ export const inProcessCliWorkExecutor: WorkExecutor = markImmediateWorkExecutor(
   return defaultWorkExecutor(command, args, execOptions);
 });
 
+function describeAbnormalStop(error: unknown, timeoutMs: number): string {
+  if (!isObjectRecord(error)) return '';
+  const { code, killed, signal } = error;
+  if (typeof code === 'number' && killed !== true) return '';
+  const facts = [typeof signal === 'string' ? `signal ${signal}` : 'no signal'];
+  if (typeof code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(code)) facts.push(`code ${code}`);
+  if (killed === true) facts.push(typeof code === 'string' ? 'killed' : `killed at the ${timeoutMs}ms deadline`);
+  return `CLI subprocess stopped abnormally: ${facts.join(', ')}\n`;
+}
+
 export async function runCliInProcess(
   argv: readonly string[],
   options: {
@@ -1050,6 +1060,7 @@ export async function runCliInProcess(
   } = {},
 ): Promise<CliRunResult> {
   if (options.env?.NODE_OPTIONS) {
+    const timeoutMs = options.timeoutMs ?? 60_000;
     try {
       const subprocessPromise = execFileAsync(
         process.execPath,
@@ -1057,7 +1068,7 @@ export async function runCliInProcess(
         {
           cwd: options.cwd,
           env: options.env,
-          timeout: options.timeoutMs ?? 60_000,
+          timeout: timeoutMs,
           maxBuffer: 16 * 1024 * 1024,
         },
       );
@@ -1070,7 +1081,7 @@ export async function runCliInProcess(
       const code = isObjectRecord(error) && typeof error.code === 'number' ? error.code : 1;
       const stdout = isObjectRecord(error) && typeof error.stdout === 'string' ? error.stdout : '';
       const stderr = isObjectRecord(error) && typeof error.stderr === 'string' ? error.stderr : '';
-      return { code, status: code, stdout, stderr };
+      return { code, status: code, stdout, stderr: stderr === '' ? describeAbnormalStop(error, timeoutMs) : stderr };
     }
   }
   let stdout = '';
