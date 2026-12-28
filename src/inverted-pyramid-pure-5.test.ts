@@ -4,9 +4,10 @@ import { test } from 'node:test';
 import { resolveRepoStateDir } from './core/cache.js';
 import { defaultVerdictLedgerPath, loadVerdictLedger } from './core/verdict-ledger.js';
 import { fixture, recordArgs } from './inverted-pyramid.test.fixture.js';
+import { tryExecFixtureGitSync } from './core/git-paths.test.fixture.js';
 
 test('signed verdicts and countersigns enforce separate keys and reject tampering in the ledger', async (t) => {
-  const { env, git, cli, json, commit } = fixture(t);
+  const { env, git, cli, json, commit } = fixture(t, { execGit: tryExecFixtureGitSync });
   env.SVEGA_VERIFIER_SIGNING_KEY = 'verifier-secret';
   env.SVEGA_AUTHORIZED_VERIFIERS = ' review-bot, reviewer ';
   env.SVEGA_AUTHORIZED_ROOTS = ' release-bot, root ';

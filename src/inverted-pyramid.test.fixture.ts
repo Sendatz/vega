@@ -13,15 +13,17 @@ import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 
 import { tryCommitAllLooseSync } from './core/git.js';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-paths.test.fixture.js';
+import { tryExecFixtureGitSync } from './core/git-operations.test.fixture.js';
 
 
 export function fixture(
   t: TestContext,
   options: {
     readonly commandExecutor?: NonNullable<Parameters<typeof runCliInProcess>[1]>['commandExecutor'];
+    readonly execGit?: typeof tryExecFixtureGitSync;
   } = {},
 ) {
+  const execGit = options.execGit ?? tryExecFixtureGitSync;
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'svega-pyramid-')));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const cwd = join(root, 'repo');
@@ -36,7 +38,7 @@ export function fixture(
 
   function checkout(cwd: string, processEnv = env) {
     const git = (...args: string[]) => {
-      const fast = tryExecGitSyncInProcess(cwd, args, processEnv);
+      const fast = execGit(cwd, args, processEnv);
       if (fast !== undefined) return fast.trim();
       return execFileSync('git', args, { cwd, env: processEnv, encoding: 'utf8', stdio: 'pipe' }).trim();
     };

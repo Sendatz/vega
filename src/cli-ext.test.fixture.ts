@@ -12,7 +12,7 @@ import type { TestContext } from 'node:test';
 
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-paths.test.fixture.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 
 import type { PreparedMissionRun } from './runners/mission.js';
 
@@ -48,7 +48,7 @@ export async function invoke(...args: string[]) {
   return invokeWith({}, ...args);
 }
 
-export function fixture(t: TestContext) {
+export function fixture(t: TestContext, execGit = tryExecGitSyncInProcess) {
 
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'svega-cli-')));
 
@@ -66,7 +66,7 @@ export function fixture(t: TestContext) {
 
   const git = (...args: string[]) => {
 
-    const fast = tryExecGitSyncInProcess(cwd, args, gitEnv);
+    const fast = execGit(cwd, args, gitEnv);
 
     if (fast !== undefined) return Buffer.from(fast, 'utf8');
 
