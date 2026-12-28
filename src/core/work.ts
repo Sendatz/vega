@@ -33,6 +33,7 @@ import { readJsonIfExists, writeJsonAtomic } from './cache.js';
 import { isGateRuntimeReceipt } from './gate-runtime-receipt.js';
 import { acquireLock, readInProcessLockEpoch, releaseLock, waitForInProcessLockRelease } from './lock.js';
 import type { LockHandle } from './lock.js';
+import { createLockOwners, type LockOwners } from './lock-owner.js';
 import { mergeHold } from './merge-hold.js';
 import type { MergeHold } from './merge-hold.js';
 import type { RequiredCiVerdict, RequiredCheckState } from './required-ci.js';
@@ -612,11 +613,12 @@ function isWorkEventForItem(value: unknown, itemId: unknown, ownerId: unknown): 
 
 function isWorkActiveRun(value: unknown): value is WorkActiveRun {
   if (!isRecord(value)) return false;
-  const { kind, pid, token, startedAt } = value;
+  const { kind, pid, token, startedAt, ownerEvidence } = value;
   return (kind === 'repro' || kind === 'gate')
     && isCount(pid) && pid > 0
     && isText(token)
-    && isTimestamp(startedAt);
+    && isTimestamp(startedAt)
+    && (ownerEvidence === undefined || typeof ownerEvidence === 'string');
 }
 
 function isWorkItem(value: unknown): value is WorkItem {
@@ -870,8 +872,17 @@ function withoutActiveRun(item: WorkItem): WorkItem {
   return rest as WorkItem;
 }
 
-export function clearStaleActiveRun(item: WorkItem, isAlive: (pid: number) => boolean = pidIsAlive): WorkItem {
-  if (item.activeRun === undefined || isAlive(item.activeRun.pid)) return item;
+export type RunLiveness = (pid: number, ownerEvidence?: string) => boolean;
+
+const systemOwners = createLockOwners();
+const VERIFIED_BOOT = /^v1 [0-9a-f]/;
+
+export function activeRunIsAlive(pid: number, ownerEvidence?: string, owners: LockOwners = systemOwners): boolean {
+  return ownerEvidence === undefined ? pidIsAlive(pid) : !owners.isGone(pid, () => ownerEvidence);
+}
+
+export function clearStaleActiveRun(item: WorkItem, isAlive: RunLiveness = activeRunIsAlive): WorkItem {
+  if (item.activeRun === undefined || isAlive(item.activeRun.pid, item.activeRun.ownerEvidence)) return item;
   return withoutActiveRun(item);
 }
 
@@ -881,14 +892,20 @@ export function claimActiveRun(
   pid: number,
   token: string,
   now: string,
-  isAlive: (pid: number) => boolean = pidIsAlive,
+  isAlive: RunLiveness = activeRunIsAlive,
+  owners: LockOwners = systemOwners,
 ): WorkItem {
   assertWorkNotSplit(item);
   const cleaned = clearStaleActiveRun(item, isAlive);
   if (cleaned.activeRun !== undefined) {
     throw new Error(`${cleaned.id} has an active ${cleaned.activeRun.kind} run (PID ${cleaned.activeRun.pid}).`);
   }
-  return { ...cleaned, activeRun: { kind, pid, token, startedAt: now }, updatedAt: now };
+  const ownerEvidence = pid === process.pid ? owners.evidence() : '';
+  return {
+    ...cleaned,
+    activeRun: { kind, pid, token, startedAt: now, ...(VERIFIED_BOOT.test(ownerEvidence) ? { ownerEvidence } : {}) },
+    updatedAt: now,
+  };
 }
 
 export function assertActiveRunToken(item: WorkItem, token: string): void {
