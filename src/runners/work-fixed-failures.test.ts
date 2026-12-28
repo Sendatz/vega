@@ -27,7 +27,8 @@ const item = applyRepro(createWork({
   binding: { ownership: 'vega', worktreeRoot: '/tmp/fixed', branch: 'fixed', baseRef: 'main', baseSha: BASE },
 }, 'task-1', NOW), { ...run, fixedTests: pair(['requirement case']) }, true, NOW);
 const policy: RatchetedCheckResult = {
-  tool: 'policy', mode: 'baseline-fingerprint', status: 'fail', command: 'policy', durationMs: 1, suppressedBaselineCount: 0,
+  tool: 'policy', mode: 'baseline-fingerprint', status: 'fail', durationMs: 1, suppressedBaselineCount: 0,
+  command: 'svega TypeScript policy audit',
   blocking: [{
     tool: 'policy', ruleId: 'ts/no-non-null-assertion', file: 'src/a.ts', line: 3, column: 7, severity: 'error', message: 'Null.',
   }],
@@ -41,7 +42,7 @@ function gate(overrides: Partial<RunWorkGateOptions> = {}) {
     item, headSha: 'b'.repeat(40), baseSha: BASE, policyHash: '1'.repeat(64), now: NOW,
     snapshot: async () => 'c'.repeat(40), check: async () => report,
     test: async () => ({ mode: 'unit', status: 'pass', exitCode: 0, stderr: '', execution: { status: 'success' } }),
-    rerunRepro: async () => ({ error: new Error(FIXED) }),
+    rerunRepro: async () => new Error(FIXED),
     ...overrides,
   });
 }
@@ -65,7 +66,7 @@ test('a fixed test failure keeps every other cause and both snapshots', async ()
     },
     rerunRepro: async () => {
       calls.push('repro');
-      return { error: new Error(FIXED) };
+      return new Error(FIXED);
     },
   });
   assert.ok(!outcome.passed);

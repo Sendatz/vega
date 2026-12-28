@@ -4920,6 +4920,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     const recordedBaseIsAncestor = reproProof === undefined || reproProof.baseSha === gateBaseSha
       ? undefined
       : await isAncestor(reproProof.baseSha, gateBaseSha);
+    let failedFixedTests: FixedTestPair | undefined;
     const rerunRepro = reproProof === undefined
       ? undefined
       : async () => {
@@ -4941,22 +4942,25 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
             });
             return matchedFailure === undefined ? output : { ...output, matchedFailure };
           };
-          if (reproProof.isolated) {
-            return withDetachedWorktree(
-              state.root,
-              state.repoCacheRoot,
-              state.cacheRoot,
-              `gate-repro-${storedId}-${randomUUID().slice(0, 8)}`,
-              headSha,
-              (detachedPath) => rerun(detachedPath, true),
-            );
-          }
-          return rerun(worktreeRoot, false);
+          const result = reproProof.isolated
+            ? withDetachedWorktree(
+                state.root,
+                state.repoCacheRoot,
+                state.cacheRoot,
+                `gate-repro-${storedId}-${randomUUID().slice(0, 8)}`,
+                headSha,
+                (detachedPath) => rerun(detachedPath, true),
+              )
+            : rerun(worktreeRoot, false);
+          return result.catch((error: unknown) => {
+            if (!(error instanceof FixedTestError)) throw error;
+            if (error instanceof FixedTestAssertionError) failedFixedTests = error.results;
+            return error;
+          });
         };
 
     let gateReport: GateReport | undefined;
     let checkPolicyHash: string | undefined;
-    let failedFixedTests: FixedTestPair | undefined;
     let outcome: GateOutcome;
     const runtimeBefore = await captureGateRuntime(svegaRoot, process.argv[1]);
     try {
@@ -4987,13 +4991,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
           testModeName: testMode,
           test: () => executeTestMode(args, wtRepo, testMode, { requireConfigured: true, resolved }),
         }),
-        ...(rerunRepro === undefined ? {} : {
-          rerunRepro: () => rerunRepro().catch((error: unknown) => {
-            if (!(error instanceof FixedTestError)) throw error;
-            if (error instanceof FixedTestAssertionError) failedFixedTests = error.results;
-            return { error };
-          }),
-        }),
+        ...(rerunRepro === undefined ? {} : { rerunRepro }),
       });
     } catch (error) {
       if (!(error instanceof WorktreeSnapshotError)) throw error;
