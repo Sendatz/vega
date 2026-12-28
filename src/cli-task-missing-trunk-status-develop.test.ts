@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { assertUnmerged, files, item, reviewed, task } from './cli-task-missing-trunk.test.fixture.js';
-import { makeFixture } from './work-cli-git.test.fixture.js';
+import { makeFixture } from './work-cli-merge.test.fixture.js';
 
 test('task status observes a merge into a bound base branch with a non-default name', async (t) => {
   const f = makeFixture(t, files);

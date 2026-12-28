@@ -9,7 +9,7 @@ import { initCommittedGitRepo } from './git-repo.test.fixture.js';
 import { linkHostTools } from './host-tools.test.fixture.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { tryCommitAllLooseSync } from './core/git.js';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-operations.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-merge.test.fixture.js';
 import { defaultWorkStorePath } from './core/work.js';
 
 export interface Run { readonly code: number; readonly stdout: string; readonly stderr: string }

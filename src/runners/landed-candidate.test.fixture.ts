@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { inflateSync } from 'node:zlib';
 import { copyDirSync, copyTemplateDirSync } from '../core/cache.js';
 import { tryRefreshWorktreeIndexStatCacheSync } from '../core/git.js';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from '../core/git-paths.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from '../core/git-setup.test.fixture.js';
 import { withLandedCandidate } from './landed-candidate.js';
 
 export function installLandedCandidateGitEnv(): void {

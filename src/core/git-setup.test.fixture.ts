@@ -21,7 +21,7 @@ export function tryExecFixtureGitSync(
   envOverride?: NodeJS.ProcessEnv,
 ): string | undefined {
   const command = callerArgs[gitCommandIndex(callerArgs)];
-  const execute = command === 'cherry-pick' || command === 'rebase' || command === 'reset'
+  const execute = command === 'cherry-pick' || command === 'merge' || command === 'rebase' || command === 'reset'
     ? tryExecHistoryGitSync
     : tryExecFileGitSync;
   return execute(cwd, callerArgs, envOverride);
