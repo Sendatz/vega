@@ -44,6 +44,7 @@ import {
   detectGateLoosening,
 } from '../core/verdict-ledger.js';
 import { pendingTaskException } from '../core/work-exception.js';
+import { provesFixedTests } from '../core/work.js';
 import type { GateOutcome, ReproRun } from '../core/work.js';
 import { nodeReproMode } from '../core/repro-node-mode.js';
 import { reproProofGap } from '../core/repro-proof.js';
@@ -507,6 +508,10 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
   if (requiresRepro && reproResult === undefined) {
     failing.push('repro: rerun missing');
   }
+  const fixedTests = reproResult?.run.fixedTests;
+  if (!provesFixedTests(options.item, fixedTests, reproResult?.run)) {
+    failing.push('repro: fixed-tests');
+  }
   if (recordedRepro !== undefined && reproResult !== undefined) {
     const gap = reproProofGap(recordedRepro, reproResult, false, {
       kind: options.item.kind,
@@ -520,7 +525,7 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
       failing.push(`repro: exited ${reproResult.run.exitCode ?? 'unknown'} (expected 0)`);
     } else if (reproResult.run.baseSha !== options.baseSha) {
       failing.push('repro: base');
-    } else if (gap !== undefined) {
+    } else if (gap !== undefined && gap !== 'fixed-tests') {
       failing.push(`repro: ${gap}`);
     } else if (options.item.kind === 'bug' && recordedFailureUnproven(recordedRepro.command, reproResult.matchedFailure)) {
       failing.push('repro: assertion mismatch');
@@ -631,6 +636,7 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
             stderrDigest: reproResult.run.stderrDigest,
           },
         }),
+    ...(fixedTests === undefined ? {} : { fixedTests }),
     ...(exception === undefined ? {} : { exception }),
     ranAt,
   };

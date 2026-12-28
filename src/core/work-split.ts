@@ -2,7 +2,9 @@ import { createHash } from 'node:crypto';
 import type { WorkItem, WorkStore, WorkSplitFields } from '../types.js';
 import { pathApiFor } from './path-flavor.js';
 import { scopeTargetKey } from './scope-decision.js';
-import { latestScopeDecision, allocateWorkId, createWork, isOpenWorkItem, isWorkStore, resolveWorkItem } from './work.js';
+import {
+  latestScopeDecision, allocateWorkId, createWork, hasRegisteredFixedTests, isOpenWorkItem, isWorkStore, resolveWorkItem,
+} from './work.js';
 import type { NewWork } from './work.js';
 
 export interface SplitWorkResult {
@@ -78,6 +80,7 @@ export function splitWork(store: WorkStore, parentId: string, headSha: string, c
   }
   const parent = resolveWorkItem(store, parentId);
   if (parent === undefined) throw new Error(`Unknown split parent ${parentId}.`);
+  if (hasRegisteredFixedTests(parent)) throw new Error(`${parent.id} has registered fixed tests and cannot be split.`);
   const linkedParent = parent as WorkItem & WorkSplitFields;
   const decision = latestScopeDecision(parent);
   if (decision === undefined || decision.decision !== 'split' || decision.target.taskId !== parent.id

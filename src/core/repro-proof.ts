@@ -1,5 +1,6 @@
 import type { ReproProof, TestExecutionEvidence, WorkKind } from '../types.js';
 import { reproExercises } from './repro-exercise.js';
+import { fixedTestsMatch } from './work.js';
 import type { ReproRun } from './work.js';
 
 export interface ReproRerun {
@@ -19,7 +20,8 @@ export type ReproProofGap =
   | 'signal'
   | 'exit'
   | 'truncated'
-  | 'not-exercised';
+  | 'not-exercised'
+  | 'fixed-tests';
 
 export function reproProofGap(
   recorded: ReproProof,
@@ -48,5 +50,6 @@ export function reproProofGap(
   if (run.exitCode !== 0) return 'exit';
   if (rerun.stdoutTruncated || rerun.stderrTruncated) return 'truncated';
   if (!reproExercises(run.command, rerun.execution, needsReport)) return 'not-exercised';
+  if (!fixedTestsMatch(recorded, run.fixedTests, run)) return 'fixed-tests';
   return undefined;
 }

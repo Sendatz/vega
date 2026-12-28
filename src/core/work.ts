@@ -3,6 +3,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   ExceptionReceipt,
+  FixedTestPair,
   GateFailure,
   GateProof,
   GateRuntimeReceipt,
@@ -30,6 +31,7 @@ import type {
 import { pathApiFor } from './path-flavor.js';
 import { isAgentHarness } from './agent-router.js';
 import { readJsonIfExists, writeJsonAtomic } from './cache.js';
+import { isFixedTestPair, sameFixedTests } from './fixed-tests.js';
 import { isGateRuntimeReceipt } from './gate-runtime-receipt.js';
 import { acquireLock, readInProcessLockEpoch, releaseLock, waitForInProcessLockRelease } from './lock.js';
 import type { LockHandle } from './lock.js';
@@ -70,6 +72,7 @@ export interface ReproRun {
   readonly isolated: boolean;
   readonly durationMs: number;
   readonly workspaceDigest?: string;
+  readonly fixedTests?: FixedTestPair;
 }
 
 export type GateOutcome =
@@ -311,6 +314,49 @@ function isReproProof(value: unknown): value is ReproProof {
     && (workspaceDigest === undefined || isWorkspaceDigest(workspaceDigest));
 }
 
+const FIXED_TESTS_NOTE = 'fixed tests registered';
+
+type OutputDigests = Pick<ReproRun, 'stdoutDigest' | 'stderrDigest'>;
+type FixedTestBase = OutputDigests & Pick<ReproRun, 'exitCode' | 'isolated' | 'fixedTests'>;
+
+function matchesOutput(pair: unknown, stage: 'base' | 'head', output: OutputDigests | undefined): pair is FixedTestPair {
+  return output !== undefined && isFixedTestPair(pair, stage)
+    && pair.existing.stdoutDigest === output.stdoutDigest && pair.existing.stderrDigest === output.stderrDigest;
+}
+
+function isFixedTestBase(base: FixedTestBase): boolean {
+  return base.isolated && base.exitCode === 0 && matchesOutput(base.fixedTests, 'base', base);
+}
+
+export function fixedTestsMatch(base: FixedTestBase | undefined, head: unknown, output: OutputDigests | undefined): boolean {
+  const registered = base?.fixedTests;
+  if (base === undefined || registered === undefined) return head === undefined;
+  return isFixedTestBase(base) && matchesOutput(head, 'head', output) && sameFixedTests(registered, head);
+}
+
+function isFixedTestEvent(event: WorkEvent): boolean {
+  return event.cause === 'repro' && event.note === FIXED_TESTS_NOTE;
+}
+
+export function hasRegisteredFixedTests(item: WorkItem): boolean {
+  return item.history.some(isFixedTestEvent);
+}
+
+export function provesFixedTests(item: WorkItem, head: unknown, output: OutputDigests | undefined): boolean {
+  const recorded = 'repro' in item ? item.repro : undefined;
+  return hasRegisteredFixedTests(item) === (recorded?.fixedTests !== undefined)
+    && fixedTestsMatch(recorded, head, output);
+}
+
+function hasValidFixedTests(item: Record<string, unknown>, history: readonly WorkEvent[], task: FailureOwner): boolean {
+  const { repro } = task;
+  const registrations = history.filter(isFixedTestEvent).length;
+  if (registrations === 0) return repro?.fixedTests === undefined;
+  if (registrations > 1 || item.kind !== 'change' || item.splitInto !== undefined) return false;
+  return item.stage === 'stopped' || (repro !== undefined && repro.expectation === 'pass'
+    && repro.baseSha === task.baseSha && isFixedTestBase(repro));
+}
+
 function isFormalModelGateOutcome(value: unknown): boolean {
   if (!isRecord(value)) return false;
   const { id, origin, policy, blocking, solverStatus, mutantStatus, witnessStatus, driftStatus, durationMs } = value;
@@ -506,6 +552,7 @@ interface FailureOwner {
   readonly id: unknown;
   readonly ownerId: unknown;
   readonly baseSha: string;
+  readonly repro?: ReproProof | undefined;
 }
 
 function isBoundExceptionTarget(value: unknown, headSha: string, task: FailureOwner): boolean {
@@ -586,7 +633,7 @@ function followsItsException(receipt: ExceptionReceipt, history: readonly WorkEv
 }
 
 function isTaskGateProof(value: unknown, task: FailureOwner, history: readonly WorkEvent[]): value is GateProof {
-  if (!isGateProof(value)) return false;
+  if (!isGateProof(value) || !fixedTestsMatch(task.repro, value.fixedTests, value.reproRerun)) return false;
   const receipt = value.exception;
   if (receipt === undefined) return true;
   const { headSha, treeSha, baseSha, policyHash } = receipt.target;
@@ -642,7 +689,8 @@ function isWorkItem(value: unknown): value is WorkItem {
     || !workStages.has(stage)) {
     return false;
   }
-  const task = { id, ownerId, baseSha: binding.baseSha };
+  const task = { id, ownerId, baseSha: binding.baseSha, repro: isReproProof(repro) ? repro : undefined };
+  if (!hasValidFixedTests(value, history, task)) return false;
   if (!history.every((event) => event.exception === undefined || isIssuedForTask(event.exception, task))) return false;
   const hasValidFramedProof = kind === 'bug'
     ? isReproProof(repro)
@@ -948,6 +996,9 @@ export function applyRepro(item: WorkItem, run: ReproRun, allowPass: boolean, no
   if (item.stage !== 'created') {
     throw new Error(`Cannot reproduce ${displayId} in stage ${item.stage}. Reproduction is only legal in stage created.`);
   }
+  if (hasRegisteredFixedTests(item)) {
+    throw new Error(`Fixed tests are already registered for ${displayId} and cannot be replaced.`);
+  }
   if (item.kind === 'change' && !allowPass) {
     throw new Error(
       `Cannot record a base command on change task ${displayId} without --accept-passing-base. Run svega task reproduce ${displayId} --accept-passing-base -- <command>.`,
@@ -967,6 +1018,12 @@ export function applyRepro(item: WorkItem, run: ReproRun, allowPass: boolean, no
   }
   if (run.command.length === 0) {
     throw new Error('Base command must not be empty.');
+  }
+  if ('fixedTests' in run && (item.kind !== 'change' || item.repro !== undefined
+    || run.baseSha !== item.binding.baseSha || !isFixedTestBase(run))) {
+    throw new Error(
+      `Cannot register fixed tests for ${displayId}. A change task needs one valid isolated result on its assigned base and no earlier base result.`,
+    );
   }
   const attempts = item.reproAttempts + 1;
   if (item.kind === 'bug') {
@@ -1016,8 +1073,12 @@ export function applyRepro(item: WorkItem, run: ReproRun, allowPass: boolean, no
     durationMs: run.durationMs,
     ranAt: now,
     ...(run.workspaceDigest === undefined ? {} : { workspaceDigest: run.workspaceDigest }),
+    ...(run.fixedTests === undefined ? {} : { fixedTests: structuredClone(run.fixedTests) }),
   };
-  const event: WorkEvent = { at: now, from: 'created', to: 'created', cause: 'repro', note: 'pass' };
+  const event: WorkEvent = {
+    at: now, from: 'created', to: 'created', cause: 'repro',
+    note: run.fixedTests === undefined ? 'pass' : FIXED_TESTS_NOTE,
+  };
   return {
     ...coreFields(item),
     stage: 'created',
@@ -1056,6 +1117,9 @@ export function applyGate(item: WorkItem, outcome: GateOutcome, now: string): Wo
   const proof = proofFields(item);
   const implementation = snapshotTaskIdentity(item);
   if (outcome.passed) {
+    if (!provesFixedTests(item, outcome.proof.fixedTests, outcome.proof.reproRerun)) {
+      throw new Error(`Checks on ${displayId} do not match its registered fixed tests.`);
+    }
     const event: WorkEvent = {
       at: now, from: item.stage, to: 'checks-passed', cause: 'gate', implementation,
       ...(outcome.proof.runtime === undefined ? {} : { runtime: outcome.proof.runtime }),

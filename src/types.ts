@@ -1224,6 +1224,7 @@ export interface ReproProof {
   readonly durationMs: number;
   readonly ranAt: string;
   readonly workspaceDigest?: string;
+  readonly fixedTests?: FixedTestPair;
 }
 
 export interface GateProof {
@@ -1246,6 +1247,7 @@ export interface GateProof {
   readonly testExecution?: TestExecutionEvidence;
   readonly testBudgetDigest?: string;
   readonly reproRerun?: { readonly exitCode: 0; readonly stdoutDigest: string; readonly stderrDigest: string };
+  readonly fixedTests?: FixedTestPair;
   readonly exception?: ExceptionReceipt;
   readonly ranAt: string;
 }
