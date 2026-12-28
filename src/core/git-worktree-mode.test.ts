@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { deflateSync } from 'node:zlib';
 import { clearSyncTurnGitCache } from './git.js';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-replay.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-history.test.fixture.js';
 
 type Files = Readonly<Record<string, readonly ['100644' | '100755', string]>>;
 

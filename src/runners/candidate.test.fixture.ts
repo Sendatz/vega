@@ -19,7 +19,7 @@ import { deflateSync } from 'node:zlib';
 import { copyTemplateDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
 
 import { tryCommitAllLooseSync } from '../core/git.js';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from '../core/git-paths.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from '../core/git-reset-paths.test.fixture.js';
 
 import { withCandidate, type CandidateInput } from './candidate.js';
 
