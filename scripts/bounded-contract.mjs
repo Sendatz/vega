@@ -9,6 +9,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const scriptPath = fileURLToPath(import.meta.url);
 const windows = process.platform === 'win32';
+const systemRoot = process.env.SystemRoot ?? 'C:\\Windows';
+const sampleModes = new Set(['report', 'held', 'silent', 'held-child', 'silent-child', 'sibling']);
 const LIFETIME_MS = 60_000;
 const DEADLINE_MS = 20_000;
 const CLEANUP_MS = 10_000;
@@ -67,19 +69,29 @@ function trackSamples() {
 
 export async function checkBoundedCommands(packageRoot, temp) {
   const runner = join(packageRoot, 'dist', 'runners', 'bounded-command.js');
-  const { runBounded } = await import(pathToFileURL(runner).href);
-  const root = mkdtempSync(join(temp, 'bc-'));
-  const address = windows ? `\\\\.\\pipe\\svega-bounded-${randomUUID()}` : join(root, 's');
+  const { holdInterrupts, runBounded } = await import(pathToFileURL(runner).href);
   const { server, sockets, moment, close } = trackSamples();
+  const socketRoot = windows ? undefined : mkdtempSync('/tmp/svega-bc-');
+  const { host, release } = holdInterrupts();
+  const address = socketRoot === undefined ? `\\\\.\\pipe\\svega-bounded-${randomUUID()}` : join(socketRoot, 's');
+  const cwd = windows ? systemRoot : temp;
+  const env = {
+    ...(windows ? { SystemRoot: systemRoot, PATH: join(systemRoot, 'System32') } : { PATH: '/usr/bin:/bin' }),
+    SVEGA_BOUNDED_SOCKET: address,
+    SVEGA_BOUNDED_NODE: process.execPath,
+    SVEGA_BOUNDED_SCRIPT: scriptPath,
+  };
   const runs = [];
   const start = (launch, timeoutMs = DEADLINE_MS) => {
-    const env = { ...process.env, SVEGA_BOUNDED_SOCKET: address };
-    const run = runBounded({ ...launch, cwd: root, env, timeoutMs, maxBuffer: 65_536 });
+    const run = runBounded({ ...launch, cwd, env, timeoutMs, maxBuffer: 65_536 }, host);
     runs.push(run);
     return run;
   };
   const direct = (...args) => ({ command: process.execPath, args: [scriptPath, ...args] });
-  const shellText = (...args) => `"${process.execPath}" "${scriptPath}" ${args.join(' ')}`;
+  const shellProgram = windows
+    ? '"%SVEGA_BOUNDED_NODE%" "%SVEGA_BOUNDED_SCRIPT%"'
+    : '"$SVEGA_BOUNDED_NODE" "$SVEGA_BOUNDED_SCRIPT"';
+  const shellText = (...args) => `${shellProgram} ${args.join(' ')}`;
   const shell = (...args) => ({ command: shellText(...args) });
 
   const checkReports = async () => {
@@ -108,7 +120,6 @@ export async function checkBoundedCommands(packageRoot, temp) {
   };
 
   try {
-    if (!windows) assert.ok(Buffer.byteLength(address) <= 103, `Temporary path is too long for a local socket: ${address}`);
     server.listen(address);
     await once(server, 'listening');
     const sibling = start(direct('sibling', 'sibling'), LIFETIME_MS);
@@ -130,7 +141,11 @@ export async function checkBoundedCommands(packageRoot, temp) {
   } finally {
     await close();
     await Promise.allSettled(runs);
-    rmSync(root, { recursive: true, force: true, maxRetries: 3, retryDelay: 1_000 });
+    try {
+      if (socketRoot !== undefined) rmSync(socketRoot, { recursive: true, force: true });
+    } finally {
+      release();
+    }
   }
 }
 
@@ -178,4 +193,5 @@ function runSample([mode, name, ...args]) {
   }
 }
 
-if (process.argv[1] === scriptPath) runSample(process.argv.slice(2));
+const [entry, ...sample] = process.argv.slice(1);
+if (entry === scriptPath && process.env.SVEGA_BOUNDED_SOCKET && sampleModes.has(sample[0]) && sample[1]) runSample(sample);
