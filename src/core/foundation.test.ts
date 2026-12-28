@@ -9,7 +9,7 @@ import type { ChangedScope, GateFinding, RawCheckOutput } from '../types.js';
 import { appendGateLog, readGateLog } from './audit-log.js';
 import { ensureDir, readJsonIfExists, resolveCachePaths, resolveCacheRoot, writeJsonAtomic } from './cache.js';
 import { computeChangedScope, execGit, gitWorktreeRoot, parseUnifiedDiff } from './git.js';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-operations.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-paths.test.fixture.js';
 import { acquireLock, listStaleLocks, releaseLock } from './lock.js';
 import { appendOutcomeTrail, readOutcomeTrail, type TrailEntry } from './outcome-trail.js';
 import { applyRatchet, buildBaselineSnapshot, buildGateReport, findingFingerprint, loadBaseline, saveBaseline } from './ratchet.js';

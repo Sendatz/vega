@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
 import { ensureDir, resolveCacheRoot } from '../core/cache.js';
 import { tryCheckGitRefFormat } from '../core/git.js';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from '../core/git-operations.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from '../core/git-paths.test.fixture.js';
 import { decodeCallerRecords } from './caller-records.js';
 
 const posixOnly = { skip: process.platform === 'win32' };

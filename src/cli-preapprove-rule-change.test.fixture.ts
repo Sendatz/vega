@@ -2,7 +2,6 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
-import { tryExecFixtureGitSync } from './core/git-replay.test.fixture.js';
 import { defaultVerdictLedgerPath, loadVerdictLedger, pendingRuleApprovalsPath } from './core/verdict-ledger.js';
 import { envWithoutGh, makeFixture } from './work-cli.test.fixture.js';
 import type { RepoFixture } from './work-cli.test.fixture.js';
@@ -11,7 +10,7 @@ const obsoleteTest = "import test from 'node:test';\ntest('obsolete', () => {});
 
 export function standalone(t: TestContext, env: NodeJS.ProcessEnv = {}) {
   const files = { 'app.js': 'export const x = 1;\n', 'obsolete.test.js': obsoleteTest, 'extra.test.js': obsoleteTest };
-  const fx = makeFixture(t, files, tryExecFixtureGitSync);
+  const fx = makeFixture(t, files);
   const baseSha = fx.git(fx.repo, 'rev-parse', 'HEAD');
   fx.git(fx.repo, 'switch', '-qc', 'topic');
   fx.git(fx.repo, 'rm', '-q', 'obsolete.test.js');

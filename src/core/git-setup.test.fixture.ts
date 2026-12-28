@@ -1,6 +1,8 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-files.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecFileGitSync } from './git-files.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecReplayGitSync } from './git-replay.test.fixture.js';
+import { gitCommandIndex } from './git.js';
 
 const setupCommands: ReadonlySet<string> = new Set([
   'checkout', 'switch', 'restore', 'rebase', 'mv', 'merge', 'reset', 'cherry-pick', 'clean', 'rm',
@@ -13,8 +15,18 @@ export function isFixtureSetupCommand(args: readonly string[]): boolean {
     && (setupCommands.has(command) || (command === 'branch' && args[1]?.startsWith('--set-upstream-to') === true));
 }
 
+export function tryExecFixtureGitSync(
+  cwd: string,
+  callerArgs: readonly string[],
+  envOverride?: NodeJS.ProcessEnv,
+): string | undefined {
+  const command = callerArgs[gitCommandIndex(callerArgs)];
+  const execute = command === 'cherry-pick' || command === 'rebase' ? tryExecReplayGitSync : tryExecFileGitSync;
+  return execute(cwd, callerArgs, envOverride);
+}
+
 export function execFixtureGit(cwd: string, args: readonly string[]): string {
-  const output = tryExecGitSyncInProcess(cwd, args, {
+  const output = tryExecFixtureGitSync(cwd, args, {
     PATH: process.env.PATH ?? process.env.Path,
     GIT_CONFIG_NOSYSTEM: '1',
     GIT_CONFIG_GLOBAL: '/dev/null',

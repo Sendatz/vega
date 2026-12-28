@@ -3,6 +3,7 @@ import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { readPending, standalone } from './cli-preapprove-rule-change.test.fixture.js';
+import { tryExecFixtureGitSync } from './core/git-replay.test.fixture.js';
 
 test('unsigned mode: approval writes no verdict, the pass keeps its metrics, and edits or other PRs cannot reuse it', async (t) => {
   const { fx, json, run, approve, review, ledger, pendingPath, baseSha, commitFile } = standalone(t);
@@ -59,7 +60,7 @@ test('unsigned mode: approval writes no verdict, the pass keeps its metrics, and
   fx.git(fx.repo, 'add', '--', 'unrelated.txt');
   fx.git(fx.repo, 'commit', '-qm', 'Move trunk');
   fx.git(fx.repo, 'switch', '-q', 'topic');
-  fx.git(fx.repo, 'rebase', 'main');
+  assert.equal(tryExecFixtureGitSync(fx.repo, ['rebase', 'main'], fx.env), '');
   assert.partialDeepStrictEqual(await json(['pr', 'check-review', '--pr', '42']), { valid: true, carriedByPatchId: true });
   assert.equal(fx.git(fx.repo, 'status', '--porcelain'), '');
 });
