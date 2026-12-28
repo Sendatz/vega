@@ -359,23 +359,20 @@ test('budget-only reviewed candidate admission, prepareLandingConfirmation, and 
     protectedPaths: [],
   });
 
-  const issueReq: IssueRequest = {
+  const candidate: Omit<IssueRequest, 'caller'> = {
     repoRoot: repo,
     cacheRoot: cache,
     trunkSha,
     holdDir: holds,
     env,
     prNumber,
-    caller: 'Reviewer',
     headSha,
     records: [signedVerdict],
     items: [item],
   };
+  const readCandidate = () => checkReviewedCandidate(candidate, loadPatch);
 
-  const beforeIssue = await checkReviewedCandidate(
-    { repoRoot: repo, cacheRoot: cache, trunkSha, holdDir: holds, env, prNumber, headSha, records: [signedVerdict], items: [item] },
-    loadPatch,
-  );
+  const beforeIssue = await readCandidate();
   assert.equal(beforeIssue.valid, false);
   assert.equal(beforeIssue.eligible, false);
 
@@ -403,7 +400,7 @@ test('budget-only reviewed candidate admission, prepareLandingConfirmation, and 
       : { valid: false as const, reason: check.reasons.join(' ') };
   };
 
-  const guardBefore = await evaluateLandingGuard({
+  const evaluateGuard = () => evaluateLandingGuard({
     intent: { kind: 'pr-merge', selector: { type: 'number', number: prNumber } },
     repoRoot: repo,
     rule: guardRule,
@@ -415,52 +412,52 @@ test('budget-only reviewed candidate admission, prepareLandingConfirmation, and 
     verifyTestBudget: verifyCallback,
     deadlineMs: 5_000,
   });
+
+  const guardBefore = await evaluateGuard();
   assert.equal(guardBefore.action, 'block');
   if (guardBefore.action === 'block') {
     assert.match(guardBefore.reason, /requires a passing candidate test-budget receipt/);
   }
 
-  const issued = await issueReviewedCandidate(issueReq, loadPatch);
+  const issued = await issueReviewedCandidate({ ...candidate, caller: 'Reviewer' }, loadPatch);
   assert.equal(issued.valid, true, issued.reasons.join('\n'));
   assert.ok(issued.testBudgetDigest !== undefined);
   assert.ok(issued.receiptPath !== undefined);
 
-  const afterIssue = await checkReviewedCandidate(
-    { repoRoot: repo, cacheRoot: cache, trunkSha, holdDir: holds, env, prNumber, headSha, records: [signedVerdict], items: [item] },
-    loadPatch,
-  );
+  const afterIssue = await readCandidate();
   assert.equal(afterIssue.valid, true, afterIssue.reasons.join('\n'));
-  assert.equal(afterIssue.eligible, true, afterIssue.reasons.join('\n'));
+  assert.equal(afterIssue.eligible, false);
+  assert.deepEqual(afterIssue.reasons, ['no-required-features']);
   assert.equal(afterIssue.testBudgetDigest, issued.testBudgetDigest);
 
-  const confirm = await prepareLandingConfirmation({
+  const prepareConfirmation = () => prepareLandingConfirmation({
     repoRoot: repo,
     prNumber,
     headSha,
     trunkSha,
     mergeQueue: false,
     env,
-    readCandidate: () => checkReviewedCandidate(
-      { repoRoot: repo, cacheRoot: cache, trunkSha, holdDir: holds, env, prNumber, headSha, records: [signedVerdict], items: [item] },
-      loadPatch,
-    ),
+    readCandidate,
   });
-  assert.equal(await confirm({ prNumber, headSha, trunkSha, mergeQueue: false }), true);
+  await assert.rejects(prepareConfirmation(), /Reviewed candidate confirmation could not be prepared/);
 
-  const guardAfter = await evaluateLandingGuard({
-    intent: { kind: 'pr-merge', selector: { type: 'number', number: prNumber } },
-    repoRoot: repo,
-    rule: guardRule,
-    ledger: [signedVerdict],
-    workItems: [item],
-    policyHash,
-    authPolicy: { verifierSigningKey: SIGNING_KEY, authorizedVerifiers: ['Reviewer'], requireSignedReceipts: true },
-    resolvePullRequest: async () => ({ number: prNumber, headBranch: 'reviewed-topic', baseBranch: 'main', headSha }),
-    verifyTestBudget: verifyCallback,
-    deadlineMs: 5_000,
-  });
+  const guardAfter = await evaluateGuard();
   assert.equal(guardAfter.action, 'allow');
 
   await rm(issued.receiptPath);
-  assert.equal(await confirm({ prNumber, headSha, trunkSha, mergeQueue: false }), false);
+  const afterRemoval = await readCandidate();
+  assert.equal(afterRemoval.valid, false);
+  assert.equal(afterRemoval.eligible, false);
+  assert.deepEqual(afterRemoval.reasons, [
+    'Stored test-budget receipt is missing or malformed.',
+    'evidence-unverified',
+    'no-required-features',
+  ]);
+  await assert.rejects(prepareConfirmation(), /Reviewed candidate confirmation could not be prepared/);
+
+  const guardRemoved = await evaluateGuard();
+  assert.equal(guardRemoved.action, 'block');
+  if (guardRemoved.action === 'block') {
+    assert.match(guardRemoved.reason, /requires a passing candidate test-budget receipt/);
+  }
 });

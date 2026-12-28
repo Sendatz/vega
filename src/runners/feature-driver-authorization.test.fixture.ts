@@ -13,7 +13,7 @@ export const foregroundServiceCommands = process.platform === 'win32'
       teardown: fastTeardownCommand,
     }
   : {
-      s: "sh -c ': > \"$SVEGA_TMP_DIR/rdy\"; exec sleep 30' s",
+      s: "exec sh -c ': > \"$SVEGA_TMP_DIR/rdy\"; exec sleep 30' s",
       diagnose: 'i=0; while [ ! -f "$SVEGA_TMP_DIR/rdy" ] && [ "$i" -lt 100 ]; do sleep 0.02; i=$((i+1)); done; test -f "$SVEGA_TMP_DIR/rdy"',
       teardown: 'test -f "$SVEGA_TMP_DIR/rdy"',
     };

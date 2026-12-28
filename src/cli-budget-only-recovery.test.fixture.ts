@@ -66,20 +66,15 @@ async function budgetOnlyCandidate(root: string) {
 
   return {
     driverLog,
-    allowed: {
-      valid: true, reasons: [],
-      writes: [
-        `pr merge 42 --squash --match-head-commit ${headSha}`,
-        `pr merge 42 --squash --auto --match-head-commit ${headSha}`,
-      ],
-    },
-    blocked: {
+    current: { valid: true, reasons: ['no-required-features'], writes: [] },
+    outdated: {
       valid: false, writes: [],
       reasons: [
         'This budget receipt does not cover the resolved global and release holds. '
         + 'Its check started before a hold was resolved or came from svega pr verify-budget. '
         + 'Run svega pr verify-features --pr 42 --by <reviewer> before an unattended landing.',
         'evidence-unverified',
+        'no-required-features',
       ],
     },
     hold: (featureId: string) => recordAutomationHold(holdDir, {
@@ -94,8 +89,8 @@ async function budgetOnlyCandidate(root: string) {
     issueManually: () => issueCandidateTestBudget({
       ...people, repoRoot, cacheRoot, baseSha: trunkSha, headSha, trunkSha, signingKey: KEY, requireSignature: true, policy,
     }),
-    land: async () => {
-      const candidate = await checkReviewedCandidate(request, async () => patch);
+    land: async (settings: NodeJS.ProcessEnv = {}) => {
+      const candidate = await checkReviewedCandidate({ ...request, env: { ...request.env, ...settings } }, async () => patch);
       const writes: string[] = [];
       for (const mergeQueue of [false, true]) {
         let merged = false;
