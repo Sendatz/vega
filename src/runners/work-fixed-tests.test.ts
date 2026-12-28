@@ -109,7 +109,7 @@ test('ordinary change proofs carry no fixed test field', async () => {
 test('a policy finding offers no exception target without the registered pair', async () => {
   const check = async (): Promise<GateReport> => ({
     ...REPORT, status: 'fail', checks: [{
-      tool: 'policy', mode: 'baseline-fingerprint', status: 'fail', command: 'policy', durationMs: 1, suppressedBaselineCount: 0,
+      tool: 'policy', mode: 'baseline-fingerprint', status: 'fail', command: 'svega TypeScript policy audit', durationMs: 1, suppressedBaselineCount: 0,
       blocking: [{
         tool: 'policy', ruleId: 'ts/no-non-null-assertion', file: 'src/a.ts', line: 3, column: 7, severity: 'error', message: 'Null.',
       }],
