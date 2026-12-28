@@ -140,8 +140,14 @@ Builds that use the [common unattended decision](../../src/core/unattended.ts) r
 `no-required-features`, even when its budget receipt is valid, at `SVEGA_AUDIT_PERCENT` 0 or 100.
 Older builds can report it eligible. Keep unattended writes off on those builds.
 
-To see which behavior your build has, run `svega pr check-features --pr <n> --mode shadow` on a candidate with a current
-budget proof and an empty effective `verify.featureMap`. A decision that lists `no-required-features` comes from the common decision.
+To see which behavior your build has, run this on a candidate with a current budget proof and an empty effective
+`verify.featureMap`.
+
+```sh
+svega pr check-features --pr <n> --mode shadow --json
+```
+
+Read the `reasons` array in the JSON output. A decision that lists `no-required-features` comes from the common decision.
 If it does not, or you have not checked, use [attended operations](#merge-attended-instead) until you upgrade.
 
 A [shadow comparison](https://github.com/Sendatz/vega/pull/1111) covered 18 cases. As observed in this comparison, all 18 kept
@@ -175,9 +181,18 @@ svega pr merge --pr <n>
    `SVEGA_UNATTENDED_FEATURES`. Set `SVEGA_AUDIT_PERCENT`. Keep `testBudget` if you still want the budget checked.
    `svega doctor --base <base>` reports coverage gaps without running drivers. It does not check `required` or the opt-in list.
 3. To compare policies, use a disposable runner with separate Vega state and a review for each policy.
-   Run only `verify-features` and `check-features --mode shadow`. Run no merge command.
-   With `SVEGA_AUDIT_PERCENT=100`, an otherwise eligible covered candidate reports `sampled-for-review`.
-   This setting affects only processes that receive it and changes proof inputs.
+   Run only these two commands. Run no merge command.
+
+   ```sh
+   svega pr verify-features --pr <n> --by <reviewer> --json
+   svega pr check-features --pr <n> --mode shadow --json
+   ```
+
+   If `verify-features` reports `valid: false`, read its `reasons` and stop. Otherwise, read `eligible` and `reasons`
+   in the `check-features` output. With `SVEGA_AUDIT_PERCENT=100`, an otherwise eligible covered candidate reports
+   `sampled-for-review`. A `no-required-features` reason means the candidate requires no feature, so it is not a covered
+   sample. Fix the mapping from step 2. `sampled-for-review` alone does not prove coverage, because an older build can
+   report it for a budget-only candidate. This setting affects only processes that receive it and changes proof inputs.
 4. Issue fresh independent review and proof under the final policy and settings. Recheck holds and required CI before resuming.
 
 After a `*` or `@release` hold is resolved, run `svega pr verify-features` again before an unattended request.
