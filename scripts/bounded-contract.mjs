@@ -74,16 +74,15 @@ export async function checkBoundedCommands(packageRoot, temp) {
   const socketRoot = windows ? undefined : mkdtempSync('/tmp/svega-bc-');
   const { host, release } = holdInterrupts();
   const address = socketRoot === undefined ? `\\\\.\\pipe\\svega-bounded-${randomUUID()}` : join(socketRoot, 's');
-  const cwd = windows ? systemRoot : temp;
   const env = {
-    ...(windows ? { SystemRoot: systemRoot, PATH: join(systemRoot, 'System32') } : { PATH: '/usr/bin:/bin' }),
+    ...(windows ? { SystemRoot: systemRoot, PATH: temp } : { PATH: '/usr/bin:/bin' }),
     SVEGA_BOUNDED_SOCKET: address,
     SVEGA_BOUNDED_NODE: process.execPath,
     SVEGA_BOUNDED_SCRIPT: scriptPath,
   };
   const runs = [];
   const start = (launch, timeoutMs = DEADLINE_MS) => {
-    const run = runBounded({ ...launch, cwd, env, timeoutMs, maxBuffer: 65_536 }, host);
+    const run = runBounded({ ...launch, cwd: temp, env, timeoutMs, maxBuffer: 65_536 }, host);
     runs.push(run);
     return run;
   };
