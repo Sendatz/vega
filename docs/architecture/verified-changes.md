@@ -141,11 +141,12 @@ Builds that use the [common unattended decision](../../src/core/unattended.ts) r
 Older builds can report it eligible. Keep unattended writes off on those builds.
 
 To see which behavior your build has, run `svega pr check-features --pr <n> --mode shadow` on a candidate with a current
-budget proof and no mapped feature. A decision that lists `no-required-features` comes from the common decision.
+budget proof and an empty effective `verify.featureMap`. A decision that lists `no-required-features` comes from the common decision.
 If it does not, or you have not checked, use [attended operations](#merge-attended-instead) until you upgrade.
 
-A shadow comparison of 18 cases kept the same validity in all 18. Three changed from eligible to refused.
-The other 15 stayed ineligible or refused, though reasons can differ. Eight of the 18 decisions now list `no-required-features`.
+A [shadow comparison](https://github.com/Sendatz/vega/pull/1111) covered 18 cases. As observed in this comparison, all 18 kept
+the same validity and three changed from eligible to refused. The other 15 stayed ineligible or refused, though reasons
+can differ. Eight of the 18 decisions now list `no-required-features`.
 
 The three were eligible before only when sampling did not select them, for example at audit 0. An unset
 `SVEGA_AUDIT_PERCENT` also counts as 0 for a budget-only candidate if `SVEGA_UNATTENDED_FEATURES` is unset too.
