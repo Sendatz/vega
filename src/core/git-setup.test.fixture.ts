@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tryExecFixtureGitSync as tryExecFileGitSync } from './git-files.test.fixture.js';
-import { tryExecFixtureGitSync as tryExecReplayGitSync } from './git-replay.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecHistoryGitSync } from './git-history.test.fixture.js';
 import { gitCommandIndex } from './git.js';
 
 const setupCommands: ReadonlySet<string> = new Set([
@@ -21,7 +21,9 @@ export function tryExecFixtureGitSync(
   envOverride?: NodeJS.ProcessEnv,
 ): string | undefined {
   const command = callerArgs[gitCommandIndex(callerArgs)];
-  const execute = command === 'cherry-pick' || command === 'rebase' ? tryExecReplayGitSync : tryExecFileGitSync;
+  const execute = command === 'cherry-pick' || command === 'rebase' || command === 'reset'
+    ? tryExecHistoryGitSync
+    : tryExecFileGitSync;
   return execute(cwd, callerArgs, envOverride);
 }
 

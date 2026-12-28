@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { deflateSync, inflateSync } from 'node:zlib';
 import { clearSyncTurnGitCache, tryCommitAllLooseSync } from './git.js';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-replay.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-history.test.fixture.js';
 import { withAmbientEnv } from './signing-env.js';
 
 const lateText = 'late\n';

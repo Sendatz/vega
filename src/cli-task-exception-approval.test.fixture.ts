@@ -2,17 +2,18 @@ import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
+import { tryExecFixtureGitSync } from './core/git-reset.test.fixture.js';
 import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
 import { exceptionTargetId } from './core/task-exception-target.js';
 import { applyGate, defaultWorkStorePath, loadWorkStore, updateWorkStore } from './core/work.js';
 import type { ExceptionTarget, WorkItem } from './types.js';
-import { makeFixture } from './work-cli-git.test.fixture.js';
+import { makeFixture } from './work-cli.test.fixture.js';
 
 export const ROOT_KEY = 'synthetic-root-key';
 const EXPIRES = '2099-01-01T00:00:00Z';
 
 export async function seed(t: TestContext) {
-  const fx = makeFixture(t, { 'app.js': 'export const v = 1;\n' });
+  const fx = makeFixture(t, { 'app.js': 'export const v = 1;\n' }, tryExecFixtureGitSync);
   const env = { ...fx.env, SVEGA_ROOT_SIGNING_KEY: ROOT_KEY, SVEGA_AUTHORIZED_ROOTS: 'root-r,root-s,ana' };
   const baseSha = tryResolveLooseHeadSync(fx.repo) ?? fx.git(fx.repo, 'rev-parse', 'HEAD');
   const add = await fx.run(['task', 'add', 'Add flag', '--change', '--owner', 'ana'], { env });
