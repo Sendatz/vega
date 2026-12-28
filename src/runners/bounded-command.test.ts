@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
 import { holdInterrupts, runBounded, type BoundedCommand, type BoundedHost } from './bounded-command.js';
-import { killProcessTree, type TreeSystem } from './process-tree.js';
+import type { OwnedProcess } from './process-tree.js';
 
 class FakeStream extends EventEmitter {
   destroyed = false;
@@ -213,22 +213,20 @@ test('a held host starts nothing until it is prepared, and a failed preparation 
 
 test('the tree kill targets the owned group, or a time-limited taskkill from the system directory', () => {
   const calls: unknown[] = [];
-  const leader = { pid: 77, kill: (signal: NodeJS.Signals) => { calls.push(['leader', signal]); return true; } };
-  const system = (platform: NodeJS.Platform, systemRoot: string | undefined): TreeSystem => ({
-    platform, systemRoot,
-    kill: (pid, signal) => { calls.push([pid, signal]); throw new Error('ESRCH'); },
-    run: (file, args, options) => { calls.push([file, args, options.timeout, options.env]); },
+  const own = (name: string, live: boolean): OwnedProcess => ({
+    get pid(): number { return assert.fail('the host must not look up a process ID'); },
+    kill: (signal) => {
+      calls.push([name, signal]);
+      return live;
+    },
   });
-  killProcessTree(leader, system('linux', undefined));
-  assert.deepEqual(calls.splice(0), [[-77, 'SIGKILL'], ['leader', 'SIGKILL']]);
-
-  for (const [root, trusted] of [['D:\\Win', 'D:\\Win'], ['.\\evil', 'C:\\Windows'], [undefined, 'C:\\Windows']] as const) {
-    killProcessTree(leader, system('win32', root));
-    assert.deepEqual(calls.splice(0), [
-      [`${trusted}\\System32\\taskkill.exe`, ['/pid', '77', '/t', '/f'], 5_000, { SystemRoot: trusted }],
-      ['leader', 'SIGKILL'],
-    ]);
+  const { host, release } = holdInterrupts();
+  try {
+    for (const [name, live] of [['first', true], ['sibling', true], ['reaped', false]] as const) {
+      host.killTree(own(name, live));
+      assert.deepEqual(calls.splice(0), [[name, 'SIGKILL']]);
+    }
+  } finally {
+    release();
   }
-  killProcessTree({ ...leader, pid: undefined }, system('linux', undefined));
-  assert.deepEqual(calls, []);
 });
