@@ -1,6 +1,6 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-operations.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-files.test.fixture.js';
 
 const setupCommands: ReadonlySet<string> = new Set([
   'checkout', 'switch', 'restore', 'rebase', 'mv', 'merge', 'reset', 'cherry-pick', 'clean', 'rm',
