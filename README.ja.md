@@ -309,7 +309,7 @@ svega task reproduce task-2 --accept-passing-base --existing-test "/absolute/pat
 svega task run-checks task-2 --json
 ```
 
-`run-checks` は、コミットした変更に対して同じ2つのファイルをもう一度実行します。両方のテストがすべて成功する必要があり、ほかのチェックも通常どおり行います。失敗したら、修正してコミットし、もう一度実行します。2つのファイルはすべての Git 作業ツリーの外に置き、内容も場所も変えないでください。ファイルの例、結果の見方、制限は [CLI リファレンス](skills/svega/references/cli.md#paired-fixed-tests)（英語）を参照してください。
+`run-checks` は、コミットした変更に対して同じ2つのファイルをもう一度実行します。両方のテストがすべて成功する必要があり、ほかのチェックも通常どおり行います。失敗したら、修正してコミットし、もう一度実行します。2つのファイルはすべての Git 作業ツリーの外に置き、内容も場所も変えないでください。ファイルの例、結果の見方、制限は [2つの固定テストを使う手順](skills/svega/references/fixed-tests.md)（英語）を参照してください。
 
 <details>
 <summary><strong>1 回の実行にかかった費用を記録する</strong></summary>

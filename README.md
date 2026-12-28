@@ -309,7 +309,7 @@ svega task reproduce task-2 --accept-passing-base --existing-test "/absolute/pat
 svega task run-checks task-2 --json
 ```
 
-`run-checks` runs the same two files again on the committed change, and both must pass completely. All other checks still apply. After a failure, fix and commit, then run it again. Keep both files unchanged, in the same place, and outside every Git worktree. See [the CLI reference](skills/svega/references/cli.md#paired-fixed-tests) for example files, results, and restrictions.
+`run-checks` runs the same two files again on the committed change, and both must pass completely. All other checks still apply. After a failure, fix and commit, then run it again. Keep both files unchanged, in the same place, and outside every Git worktree. See [the paired fixed tests guide](skills/svega/references/fixed-tests.md) for example files, results, and restrictions.
 
 <details>
 <summary><strong>Record what one execution cost</strong></summary>
