@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import { runBounded, type BoundedCommand, type BoundedHost } from './bounded-command.js';
+import { holdInterrupts, runBounded, type BoundedCommand, type BoundedHost } from './bounded-command.js';
 import { killProcessTree, type TreeSystem } from './process-tree.js';
 
 class FakeStream extends EventEmitter {
@@ -181,6 +181,34 @@ test('a deadline beyond the Node timer range is clamped instead of firing at onc
   run.fire(2_147_483_647);
   run.child.end(0);
   assert.equal((await run.done).stopped, 'timeout');
+});
+
+test('a held host starts nothing until it is prepared, and a failed preparation is a launch failure', async () => {
+  const unused = (): never => assert.fail('must not be used');
+  const child = new FakeChild();
+  let ready = (): void => undefined;
+  let spawns = 0;
+  const host: BoundedHost = {
+    prepare: () => new Promise((resolve) => { ready = resolve; }),
+    spawn: () => {
+      spawns += 1;
+      queueMicrotask(() => { child.end(0); });
+      return child;
+    },
+    after: () => () => undefined, killTree: unused, onInterrupt: () => () => undefined, reraise: unused,
+  };
+  const held = holdInterrupts(host);
+  const done = runBounded(request, held.host);
+  await Promise.resolve();
+  assert.equal(spawns, 0);
+  ready();
+  assert.equal((await done).exitCode, 0);
+  assert.equal(spawns, 1);
+  held.release();
+
+  const error = Object.assign(new Error('private-value'), { code: 'ENOENT' });
+  const failed = await runBounded(request, { ...host, spawn: unused, prepare: () => Promise.reject(error) });
+  assert.equal(failed.failure, 'Command could not start (ENOENT)');
 });
 
 test('the tree kill targets the owned group, or a time-limited taskkill from the system directory', () => {

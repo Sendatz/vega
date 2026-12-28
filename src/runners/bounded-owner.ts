@@ -16,9 +16,10 @@ export type CommandReport =
 
 export interface OwnerHost {
   readonly control: EventEmitter & { readonly connected: boolean };
-  readonly spawn: (request: CommandRequest) => EventEmitter;
+  readonly spawn: (request: CommandRequest) => EventEmitter & { readonly pid?: number | undefined };
   readonly releaseOutput: () => void;
   readonly report: (report: CommandReport) => void;
+  readonly kill: (target: number) => void;
   readonly killGroup: () => void;
 }
 
@@ -28,7 +29,15 @@ export function ownCommand(host: OwnerHost): void {
   const { control } = host;
   if (!control.connected) return;
   for (const signal of GROUP_SIGNALS) control.on(signal, () => undefined);
-  control.on('disconnect', () => { host.killGroup(); });
+  let unreapedPid: number | undefined;
+  control.on('disconnect', () => {
+    if (unreapedPid !== undefined && unreapedPid > 1) {
+      for (const target of [unreapedPid, -unreapedPid]) {
+        try { host.kill(target); } catch {}
+      }
+    }
+    host.killGroup();
+  });
   control.once('message', (request: CommandRequest) => {
     const fail = (error: unknown): void => {
       const code = error instanceof Error && 'code' in error && typeof error.code === 'string' ? error.code : null;
@@ -36,8 +45,15 @@ export function ownCommand(host: OwnerHost): void {
     };
     try {
       const command = host.spawn(request);
-      command.on('error', fail);
-      command.on('exit', (code: number | null, signal: NodeJS.Signals | null) => { host.report({ code, signal }); });
+      unreapedPid = command.pid;
+      command.on('error', (error: unknown) => {
+        unreapedPid = undefined;
+        fail(error);
+      });
+      command.on('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+        unreapedPid = undefined;
+        host.report({ code, signal });
+      });
       host.releaseOutput();
     } catch (error) {
       fail(error);
@@ -56,6 +72,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       closeSync(4);
     },
     report: (report) => { process.send?.(report, undefined, undefined, () => undefined); },
+    kill: (target) => { process.kill(target, 'SIGKILL'); },
     killGroup: () => { process.kill(-process.pid, 'SIGKILL'); },
   });
 }

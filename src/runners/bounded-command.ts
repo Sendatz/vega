@@ -29,6 +29,7 @@ export type BoundedChild = EventEmitter & OwnedProcess & {
 };
 
 export interface BoundedHost {
+  readonly prepare?: (() => Promise<void>) | undefined;
   readonly spawn: (request: BoundedCommand) => BoundedChild;
   readonly after: (ms: number, run: () => void) => () => void;
   readonly killTree: (child: OwnedProcess) => void;
@@ -40,16 +41,27 @@ const DRAIN_MS = 2_000;
 const MAX_TIMER_MS = 2_147_483_647;
 const INTERRUPTS = ['SIGINT', 'SIGTERM', 'SIGHUP'] as const;
 
+const onWindows = process.platform === 'win32';
+let spawnOwned: typeof import('./bounded-posix.js').spawnOwned | undefined;
+
 const systemHost: BoundedHost = {
-  spawn: ({ command, args, cwd, env, windowsVerbatimArguments = false }) => spawn(command, [...(args ?? [])], {
-    cwd, env, windowsVerbatimArguments, windowsHide: true,
-    shell: args === undefined, detached: process.platform !== 'win32',
-  }),
+  prepare: onWindows ? undefined : async () => {
+    const posix: typeof import('./bounded-posix.js') = await import(new URL('./bounded-posix.js', import.meta.url).href);
+    spawnOwned = posix.spawnOwned;
+  },
+  spawn: (request) => {
+    if (spawnOwned !== undefined) return spawnOwned(request);
+    if (!onWindows) throw new Error('The command owner is not loaded');
+    const { command, args, cwd, env, windowsVerbatimArguments = false } = request;
+    return spawn(command, [...(args ?? [])], {
+      cwd, env, windowsVerbatimArguments, windowsHide: true, shell: args === undefined,
+    });
+  },
   after: (ms, run) => {
     const timer = setTimeout(run, ms);
     return () => { clearTimeout(timer); };
   },
-  killTree: killProcessTree,
+  killTree: onWindows ? killProcessTree : (child) => { child.kill('SIGKILL'); },
   onInterrupt: (run) => {
     for (const signal of INTERRUPTS) process.on(signal, run);
     return () => { for (const signal of INTERRUPTS) process.off(signal, run); };
@@ -81,6 +93,7 @@ export function holdInterrupts(host: BoundedHost = systemHost): { readonly host:
       killTree: (child) => { host.killTree(child); },
       onInterrupt: (run) => host.onInterrupt(run),
       reraise: () => undefined,
+      prepare: host.prepare,
     },
     release: () => {
       group.active -= 1;
@@ -96,13 +109,22 @@ function launchFailure(error: unknown): string {
   return `Command could not start (${code})`;
 }
 
+function launchFailed(error: unknown): BoundedResult {
+  return { exitCode: null, stopped: 'launch', failure: launchFailure(error), stdout: '', stderr: '' };
+}
+
 export function runBounded(request: BoundedCommand, host: BoundedHost = systemHost): Promise<BoundedResult> {
+  if (host.prepare === undefined) return supervise(request, host);
+  return host.prepare().then(() => supervise(request, host), launchFailed);
+}
+
+function supervise(request: BoundedCommand, host: BoundedHost): Promise<BoundedResult> {
   const { timeoutMs, maxBuffer } = request;
   let child: BoundedChild;
   try {
     child = host.spawn(request);
   } catch (error) {
-    return Promise.resolve({ exitCode: null, stopped: 'launch', failure: launchFailure(error), stdout: '', stderr: '' });
+    return Promise.resolve(launchFailed(error));
   }
   return new Promise((resolve) => {
     const releases: (() => void)[] = [];

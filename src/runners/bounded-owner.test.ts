@@ -5,9 +5,9 @@ import { ownCommand, type CommandRequest } from './bounded-owner.js';
 
 const request: CommandRequest = { command: 'tool', args: ['one'], cwd: '/work', env: { KEY: 'value' } };
 
-function start(connected = true, spawnError?: Error) {
+function start(connected = true, spawnError?: Error, pid?: number) {
   const control = Object.assign(new EventEmitter(), { connected });
-  const command = new EventEmitter();
+  const command = Object.assign(new EventEmitter(), { pid });
   const events: unknown[] = [];
   ownCommand({
     control,
@@ -18,6 +18,10 @@ function start(connected = true, spawnError?: Error) {
     },
     releaseOutput: () => { events.push('release'); },
     report: (report) => { events.push(report); },
+    kill: (target) => {
+      events.push(target);
+      throw new Error('no such process');
+    },
     killGroup: () => { events.push('kill'); },
   });
   return { control, command, events };
@@ -41,6 +45,21 @@ test('a host that disconnects before or during the command reclaims the group', 
     control.emit('disconnect');
     assert.equal(events.at(-1), 'kill');
   }
+});
+
+test('a disconnect also reclaims the direct child group only while that child is unreaped', () => {
+  const disconnect = (pid: number | undefined, ended?: 'exit' | 'error', launched = true): unknown[] => {
+    const { control, command, events } = start(true, undefined, pid);
+    if (launched) control.emit('message', request);
+    if (ended !== undefined) command.emit(ended, null, null);
+    events.length = 0;
+    control.emit('disconnect');
+    return events;
+  };
+  assert.deepEqual(disconnect(42), [42, -42, 'kill']);
+  assert.deepEqual(disconnect(42, undefined, false), ['kill']);
+  for (const ended of ['exit', 'error'] as const) assert.deepEqual(disconnect(42, ended), ['kill']);
+  for (const pid of [undefined, 0, 1]) assert.deepEqual(disconnect(pid), ['kill']);
 });
 
 test('the owner reports only the error code of a command that could not start', () => {
