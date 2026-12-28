@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { mkdir, readdir, readFile, realpath, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import test, { after, before } from 'node:test';
-import { hermeticGitEnv } from '../cli-test-runner.test.fixture.js';
-import { execGit, tryExecGitSyncInProcess } from '../core/git.js';
+import { execFixtureGit } from '../core/git-setup.test.fixture.js';
+import { execGit } from '../core/git.js';
 import { dispatchAgentJobs } from './agent-dispatch.js';
 import { finalizeMissionJob, prepareMission, runMissionGate } from './mission.js';
 import {
@@ -87,9 +87,7 @@ test('mission prepare attaches to an external orchestrator worktree without crea
 
   const otherRepo = join(root, 'other-repo');
   await mkdir(otherRepo);
-  assert.equal(tryExecGitSyncInProcess(otherRepo, ['init', '-q', '-b', 'main'], {
-    PATH: process.env.PATH ?? process.env.Path, ...hermeticGitEnv,
-  }), '');
+  execFixtureGit(otherRepo, ['init', '-q', '-b', 'main']);
   await writeFile(join(otherRepo, 'a.txt'), 'a\n');
   await execGit(otherRepo, ['add', '.']);
   await execGit(otherRepo, ['-c', 'user.name=Test', '-c', 'user.email=test@example.test', 'commit', '-q', '-m', 'init']);
