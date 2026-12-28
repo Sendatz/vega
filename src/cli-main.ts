@@ -141,7 +141,7 @@ import { reconcileWorkerIdentity, type WorkerIdentity } from './core/worker-iden
 import { acquireWorkLockWithRetry, allocateWorkId, applyGate, applyLanding, applyRepro, applyVerdict, assertActiveRunToken, claimActiveRun,
   clearActiveRun, clearStaleActiveRun, computeWorkMetrics, createWork, decodeStopReason, defaultWorkStorePath,
   formatTaskDisplayId, formatTaskLabel, formatTaskStageLabel, formatWorkNextText, formatWorkStatusText, isOpenWorkItem,
-  loadWorkStore, markLandingPending, nextAction, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
+  hasRegisteredFixedTests, loadWorkStore, markLandingPending, nextAction, resolveWorkItem, stopWork, stuckFindings, updateWorkStore,
   verifierKickoff, workArtifactsDir, gateScopeReview, scopeTargetForReview, validateReviewScope, withScopeReview } from './core/work.js';
 import type { GateOutcome, WorkVerdictInput } from './core/work.js';
 import { readObservationFile } from './core/observation-file.js';
@@ -170,7 +170,8 @@ import { MISSION_PROCESS_LIMITS, previewTsJsTestCommand, runGenericJsSyntaxCheck
 import { formatVerifyReportText, runUiVerify } from './runners/verify.js';
 import { checkReproCommandGuard, defaultWorkExecutor, immediateWorkExecResult, isImmediateWorkExecutor, markImmediateWorkExecutor, observeWork, readImmediateWorkExecResult, runReproCommand, runWorkGate, writeReproArtifacts } from './runners/work.js';
 import { isUnreadableNodeFailure, matchRecordedFailure } from './runners/repro-node-match.js';
-import type { WorkExecResult, WorkExecutor } from './runners/work.js';
+import { FixedTestAssertionError, FixedTestError, runFixedTests } from './runners/fixed-tests.js';
+import type { ReproCommandOutput, RunReproOptions, WorkExecResult, WorkExecutor } from './runners/work.js';
 import { runSuppressionAudit } from './core/suppression-audit.js';
 import { addTrustedSource, approveRepoTrust, computeConfigHash, evaluateRepoTrust, isTrustedSource, loadTrustStore,
   removeTrustedSource, revokeRepoTrust, saveTrustStore } from './core/trust.js';
@@ -178,7 +179,7 @@ import { attachCountersign, checkVerdictValidity, computeDeltaFingerprint, compu
   hasMatchingCountersign, legacyVerdictRootsPath, loadSharedVerdictLedger, loadSharedVerdictLedgerReadOnly, recordStandaloneVerdict, recordTaskVerdict, resolveCommit, resolveFirstExistingCommitRef, savePendingRuleApproval, verdictPrKey } from './core/verdict-ledger.js';
 import { executeUpgradeReconciliation } from './core/upgrade-apply.js';
 import { formatUpgradeApplyText, formatUpgradePlanText, type PreparedUpgradeUnit } from './core/upgrade.js';
-import type { BootstrapSelection, ChangedScope, ExceptionTarget, GateReport, GateSeverity, LandingAction, ModelReadinessSummary, PackLayer, PackOrigin,
+import type { BootstrapSelection, ChangedScope, ExceptionTarget, FixedTestPair, GateReport, GateSeverity, LandingAction, ModelReadinessSummary, PackLayer, PackOrigin,
   PackRegistration, PackScope, PatternCheckDefinition, PolicyPackManifest, PolicyPreset, PstackMode, RatchetMode,
   RatchetedCheckResult, RawCheckOutput, RejectedChange, StackId, TestBudgetReadinessSummary, TestImpactSelection, TestRunMode, TestRunResult, UpgradeAction, UpgradeUnitResult, VerdictAuthPolicy, VerdictRecord, WorkBinding, WorkItem,
   WorkKind, WorkNext, WorkObservation, WorkRemoteObservation, WorkStore } from './types.js';
@@ -4015,8 +4016,7 @@ async function resolveExternalWorkBinding(
   const [repoCommon, wtCommon, symbolic] = await Promise.all([
     gitCommonDir(repoRoot),
     gitCommonDir(worktreePath),
-    tryResolveSymbolicRef(worktreePath, 'HEAD').then((sym) =>
-      sym === null ? '' : typeof sym === 'string' ? sym : execGit(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => '')),
+    symbolicHeadRef(worktreePath),
   ]);
   if (!await isSameDirectory(repoCommon, wtCommon)) {
     throw new Error(`Worktree belongs to a different repository: ${requestedWorktree}`);
@@ -4432,10 +4432,51 @@ async function workAdd(args: Invocation, state: Awaited<ReturnType<typeof workSt
   return 0;
 }
 
-async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof workState>>): Promise<number> {
+type FixedTestPaths = readonly [string, string];
+
+function fixedTestPaths(args: Invocation, action: string): FixedTestPaths | undefined {
+  const [existing, ...moreExisting] = args.list('existing-test');
+  const [requirement, ...moreRequirement] = args.list('requirement-test');
+  if (existing === undefined && requirement === undefined) return undefined;
+  if (action !== 'reproduce' || existing === undefined || requirement === undefined
+    || moreExisting.length > 0 || moreRequirement.length > 0 || !args.flag('accept-passing-base')
+    || args.positionals.length !== 2 || args.commandArgs.length > 0) {
+    throw new Error('Pass --existing-test and --requirement-test once each, only as: svega task reproduce <id> --accept-passing-base --existing-test <absolute.cjs> --requirement-test <absolute.cjs>');
+  }
+  return [existing, requirement];
+}
+
+function reproConflict(item: WorkItem, registering: boolean): string | undefined {
+  const displayId = formatTaskDisplayId(item.id);
+  if (item.stage !== 'created') {
+    return `Cannot reproduce ${displayId} in stage ${item.stage}. Reproduction is only legal in stage created.`;
+  }
+  if (hasRegisteredFixedTests(item)) return `Fixed tests are already registered for ${displayId} and cannot be replaced.`;
+  if (registering && (item.kind !== 'change' || item.repro !== undefined)) {
+    return `Cannot register fixed tests for ${displayId}. It must be a change task with no earlier base result.`;
+  }
+  return undefined;
+}
+
+function runRepro(
+  args: Invocation,
+  argv: readonly string[],
+  options: Omit<RunReproOptions, 'argv' | 'env' | 'executor'>,
+  fixed?: Pick<Parameters<typeof runFixedTests>[0], 'paths' | 'policy' | 'recorded'>,
+): Promise<ReproCommandOutput> {
+  const settings = {
+    ...options, env: args.env,
+    ...(args.io.workExecutor === undefined ? {} : { executor: args.io.workExecutor }),
+  };
+  return fixed === undefined ? runReproCommand({ ...settings, argv }) : runFixedTests({ ...settings, ...fixed });
+}
+
+async function workRepro(
+  args: Invocation, state: Awaited<ReturnType<typeof workState>>, fixedPaths: FixedTestPaths | undefined,
+): Promise<number> {
   const rawId = required(args.positionals[1], 'Task ID');
   const argv = args.commandArgs;
-  if (argv.length === 0) {
+  if (argv.length === 0 && fixedPaths === undefined) {
     throw new Error(`Provide a command after --: svega task reproduce ${formatTaskDisplayId(rawId)} -- <command...>`);
   }
   const allowPass = args.flag('accept-passing-base') || args.flag('allow-pass');
@@ -4451,17 +4492,16 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
   const preItem = findWorkItemOrThrow(preStore, rawId);
   const storedId = preItem.id;
   const displayId = formatTaskDisplayId(storedId);
-  if (preItem.stage !== 'created') {
-    return refuse(`Cannot reproduce ${displayId} in stage ${preItem.stage}. Reproduction is only legal in stage created.`);
-  }
+  const preConflict = reproConflict(preItem, fixedPaths !== undefined);
+  if (preConflict !== undefined) return refuse(preConflict);
   if (preItem.kind === 'change' && !allowPass) {
     return refuse(`Cannot record a base command on change task ${displayId} without --accept-passing-base. Run svega task reproduce ${displayId} --accept-passing-base -- <command>.`);
   }
 
   const repo = await repository(args, state.root, undefined, undefined, { root: state.root, roots: state.roots });
   const { policy } = await resolvePolicy(args, repo);
-  const guardVerdict = checkReproCommandGuard(argv, policy);
-  if (guardVerdict.action === 'block') {
+  const guardVerdict = fixedPaths === undefined ? checkReproCommandGuard(argv, policy) : undefined;
+  if (guardVerdict?.action === 'block') {
     return refuse(`Base command blocked (${guardVerdict.ruleId ?? 'policy'}): ${guardVerdict.reason}`);
   }
 
@@ -4483,9 +4523,8 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
   const token = randomUUID();
   const claimed = await updateWorkStore(state.storePath, (store) => {
     const current = findWorkItemOrThrow(store, storedId);
-    if (current.stage !== 'created') {
-      throw new Error(`Cannot reproduce ${displayId} in stage ${current.stage}. Reproduction is only legal in stage created.`);
-    }
+    const conflict = reproConflict(current, fixedPaths !== undefined);
+    if (conflict !== undefined) throw new Error(conflict);
     const now = new Date().toISOString();
     const updated = claimActiveRun(current, 'repro', process.pid, token, now);
     return {
@@ -4498,19 +4537,23 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
   const scratchRoot = join(state.cacheRoot, 'scratch', `repro-${storedId}-${attempt}-${randomUUID().slice(0, 8)}`);
   try {
     await ensureDir(scratchRoot);
-    const [currentHead, fastClean] = await Promise.all([
-      resolveCommit(validatedWorktree, 'HEAD').catch(() => ''),
-      tryIsWorktreeCleanAtHead(validatedWorktree),
-    ]);
-    const dirty = fastClean === true ? '' : fastClean === false ? 'dirty'
-      : await execGit(validatedWorktree, ['status', '--porcelain', '--untracked-files=all']).catch(() => 'dirty');
-    const isolated = currentHead !== claimed.binding.baseSha || dirty.trim().length > 0;
+    const { branch, baseSha } = claimed.binding;
+    const assertRegistrationWorktree = async () => {
+      if (fixedPaths === undefined) return;
+      await assertBoundWorktreeIdentity(validatedWorktree, branch, baseSha, displayId);
+      if (await isWorktreeDirty(validatedWorktree)) {
+        throw new Error(`Bound worktree for ${displayId} must stay clean while fixed tests are registered.`);
+      }
+    };
+    await assertRegistrationWorktree();
+    const currentHead = await resolveCommit(validatedWorktree, 'HEAD').catch(() => '');
+    const isolated = fixedPaths !== undefined || currentHead !== baseSha
+      || await isWorktreeDirty(validatedWorktree).catch(() => true);
 
     const runBase = async (cwd: string) => {
-      const result = await runReproCommand({
-        argv, cwd, env: args.env, timeoutMs, scratchRoot, baseSha: claimed.binding.baseSha, isolated,
-        ...(args.io.workExecutor === undefined ? {} : { executor: args.io.workExecutor }),
-      });
+      const result = await runRepro(args, argv, {
+        cwd, timeoutMs, scratchRoot, baseSha, isolated,
+      }, fixedPaths === undefined ? undefined : { paths: fixedPaths, policy });
       return { output: result, unreadable: claimed.kind === 'bug' && isUnreadableNodeFailure(result, cwd) };
     };
     const { output, unreadable } = isolated
@@ -4519,10 +4562,11 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
           state.repoCacheRoot,
           state.cacheRoot,
           `repro-${storedId}-${attempt}-${randomUUID().slice(0, 8)}`,
-          claimed.binding.baseSha,
+          baseSha,
           runBase,
         )
       : await runBase(validatedWorktree);
+    await assertRegistrationWorktree();
 
     const artifacts = await writeReproArtifacts(workArtifactsDir(state.evidenceDir, storedId), attempt, output);
 
@@ -4601,8 +4645,12 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
     const lines = [
       `${formatTaskLabel(updated)} · ${formatTaskStageLabel(updated)} (exit ${output.run.exitCode ?? 0}, ${output.run.isolated ? 'isolated' : 'in-place'})`,
     ];
-    if (output.run.isolated) {
-      lines.push(`Note: ran in a fresh detached worktree at ${claimed.binding.baseSha.slice(0, 7)}; install dependencies in the command if required.`);
+    const { fixedTests } = output.run;
+    if (fixedTests !== undefined) {
+      const { existing, requirement } = fixedTests;
+      lines.push(`Fixed tests registered: ${existing.names.length} existing passed; new requirement failed on the base: ${requirement.failed.join('; ')}`);
+    } else if (output.run.isolated) {
+      lines.push(`Note: ran in a fresh detached worktree at ${baseSha.slice(0, 7)}; install dependencies in the command if required.`);
     }
     if (output.missingDependencyWarning) {
       lines.push('Warning: stderr matches a missing-dependency signature; the failure may not be the bug.');
@@ -4612,7 +4660,7 @@ async function workRepro(args: Invocation, state: Awaited<ReturnType<typeof work
     }
     const next = nextAction(
       updated,
-      { worktreeExists: true, branchHeadSha: currentHead || claimed.binding.baseSha, clean: true, remote: { available: true } },
+      { worktreeExists: true, branchHeadSha: currentHead || baseSha, clean: true, remote: { available: true } },
       { svegaRoot },
     );
     const nextLine = next.command ?? next.action;
@@ -4717,24 +4765,36 @@ function assertRedeclarable(item: WorkItem, identity: ReturnType<typeof declared
 
 class WorktreeSnapshotError extends Error {}
 
+async function symbolicHeadRef(worktreeRoot: string): Promise<string> {
+  const ref = await tryResolveSymbolicRef(worktreeRoot, 'HEAD');
+  if (ref === null) return '';
+  return ref ?? execGit(worktreeRoot, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => '');
+}
+
+async function isWorktreeDirty(worktreeRoot: string): Promise<boolean> {
+  const clean = await tryIsWorktreeCleanAtHead(worktreeRoot);
+  if (clean !== undefined) return !clean;
+  return (await execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all'])).trim() !== '';
+}
+
 async function assertBoundWorktreeIdentity(worktreeRoot: string, branch: string, headSha: string, displayId: string): Promise<void> {
   let branchRef: string;
   try {
     branchRef = await execGit(worktreeRoot, ['symbolic-ref', '--quiet', 'HEAD']);
   } catch {
-    throw new WorktreeSnapshotError(`Could not verify the bound worktree branch for ${displayId} during the gate.`);
+    throw new WorktreeSnapshotError(`Could not verify the bound worktree branch for ${displayId}.`);
   }
   if (branchRef.trimEnd() !== `refs/heads/${branch}`) {
-    throw new WorktreeSnapshotError(`Bound worktree for ${displayId} changed branches during the gate; expected ${branch}.`);
+    throw new WorktreeSnapshotError(`Bound worktree for ${displayId} changed branches; expected ${branch}.`);
   }
   let currentHead: string;
   try {
     currentHead = await resolveCommit(worktreeRoot, 'HEAD');
   } catch {
-    throw new WorktreeSnapshotError(`Could not verify the bound worktree HEAD for ${displayId} during the gate.`);
+    throw new WorktreeSnapshotError(`Could not verify the bound worktree HEAD for ${displayId}.`);
   }
   if (currentHead !== headSha) {
-    throw new WorktreeSnapshotError(`Bound worktree for ${displayId} changed HEAD during the gate.`);
+    throw new WorktreeSnapshotError(`Bound worktree for ${displayId} changed HEAD; expected ${headSha.slice(0, 7)}.`);
   }
 }
 
@@ -4769,18 +4829,15 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
   assertRedeclarable(preItem, identity);
 
   const worktreeRoot = realpathSync(preItem.binding.worktreeRoot);
-  const [branchRef, fastClean, headSha] = await Promise.all([
-    tryResolveSymbolicRef(worktreeRoot, 'HEAD').then((sym) =>
-      sym === null ? '' : typeof sym === 'string' ? sym : execGit(worktreeRoot, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => '')),
-    tryIsWorktreeCleanAtHead(worktreeRoot),
+  const [branchRef, dirty, headSha] = await Promise.all([
+    symbolicHeadRef(worktreeRoot),
+    isWorktreeDirty(worktreeRoot),
     resolveCommit(worktreeRoot, 'HEAD'),
   ]);
-  const dirty = fastClean === true ? '' : fastClean === false ? 'dirty'
-    : await execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all']);
   if (branchRef.trimEnd() !== `refs/heads/${preItem.binding.branch}`) {
     throw new Error(`Bound worktree for ${displayId} is not on branch ${preItem.binding.branch}.`);
   }
-  if (dirty.trim().length > 0) {
+  if (dirty) {
     throw new Error(`Bound worktree for ${displayId} has uncommitted changes. Commit them before running svega task run-checks ${displayId}.`);
   }
   if (headSha === preItem.binding.baseSha) {
@@ -4868,15 +4925,11 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
       : async () => {
           const reproScratch = join(scratchRoot, 'repro');
           const rerun = async (cwd: string, isolated: boolean) => {
-            const output = await runReproCommand({
-              argv: reproProof.command,
-              cwd,
-              env: args.env,
-              timeoutMs: 600_000,
-              scratchRoot: reproScratch,
-              baseSha: gateBaseSha,
-              isolated,
-              ...(args.io.workExecutor === undefined ? {} : { executor: args.io.workExecutor }),
+            const recorded = reproProof.fixedTests;
+            const output = await runRepro(args, reproProof.command, {
+              cwd, timeoutMs: 600_000, scratchRoot: reproScratch, baseSha: gateBaseSha, isolated,
+            }, recorded === undefined ? undefined : {
+              recorded, paths: [recorded.existing.path, recorded.requirement.path], policy: resolved.policy,
             });
             if (claimed.kind !== 'bug') return output;
             const matchedFailure = await matchRecordedFailure({
@@ -4903,6 +4956,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
 
     let gateReport: GateReport | undefined;
     let checkPolicyHash: string | undefined;
+    let failedFixedTests: FixedTestPair | undefined;
     let outcome: GateOutcome;
     const runtimeBefore = await captureGateRuntime(svegaRoot, process.argv[1]);
     try {
@@ -4936,7 +4990,8 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
         ...(rerunRepro === undefined ? {} : { rerunRepro }),
       });
     } catch (error) {
-      if (!(error instanceof WorktreeSnapshotError)) throw error;
+      if (!(error instanceof WorktreeSnapshotError || error instanceof FixedTestError)) throw error;
+      if (error instanceof FixedTestAssertionError) failedFixedTests = error.results;
       outcome = {
         passed: false,
         failure: { headSha, failing: [error.message], ranAt: new Date().toISOString() },
@@ -5055,6 +5110,7 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
     args.print(
       {
         item: updated, outcome, ...(fixFeedback === undefined ? {} : { fixFeedback }),
+        ...(failedFixedTests === undefined ? {} : { failedFixedTests }),
         ...(target === undefined ? {} : { exceptionTargetId: exceptionTargetId(target) }), next: nextLine,
       },
       [
@@ -5152,13 +5208,11 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
   }
 
   const worktreeRoot = realpathSync(item.binding.worktreeRoot);
-  const [headSha, fastClean] = await Promise.all([
+  const [headSha, dirty] = await Promise.all([
     resolveCommit(worktreeRoot, 'HEAD'),
-    tryIsWorktreeCleanAtHead(worktreeRoot),
+    isWorktreeDirty(worktreeRoot),
   ]);
-  const dirty = fastClean === true ? '' : fastClean === false ? 'dirty'
-    : await execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all']);
-  if (headSha !== item.gate.headSha || dirty.trim().length > 0) {
+  if (headSha !== item.gate.headSha || dirty) {
     throw new Error(`Checks are stale. Run svega task run-checks ${displayId}.`);
   }
 
@@ -5364,8 +5418,7 @@ async function assertExceptionTargetCurrent(
   const [topLevel, commonDir, branchRef, fastClean] = await Promise.all([
     gitWorktreeRoot(worktreeRoot).then((root) => realpathSync(root)),
     gitCommonDir(worktreeRoot),
-    tryResolveSymbolicRef(worktreeRoot, 'HEAD').then((sym) =>
-      sym === null ? '' : typeof sym === 'string' ? sym : execGit(worktreeRoot, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => '')),
+    symbolicHeadRef(worktreeRoot),
     tryIsWorktreeCleanAtHead(worktreeRoot),
   ]);
   const dirty = fastClean === true ? ''
@@ -6145,6 +6198,7 @@ async function work(args: Invocation): Promise<number> {
   if (action === undefined) {
     throw new Error('Task action must be one of add, reproduce, run-checks, record-review, split, approve-exception, check-merge, merge, stop, status, next, plan-waves, plan-next, check-worker, dispatch, intervention, record-regression, regressions');
   }
+  const fixedPaths = fixedTestPaths(args, action);
   if (action === 'plan-waves') return workPlanWaves(args);
   if (action === 'plan-next') return workPlanNext(args);
   if (action === 'check-worker') return workCheckWorker(args);
@@ -6169,7 +6223,7 @@ async function work(args: Invocation): Promise<number> {
   if (action === 'intervention' || action === 'record-regression' || action === 'regressions') return runTaskRecords(action, args, state);
   switch (action) {
     case 'add': return workAdd(args, state);
-    case 'reproduce': return workRepro(args, state);
+    case 'reproduce': return workRepro(args, state, fixedPaths);
     case 'run-checks': return workGate(args, state);
     case 'record-review': return workVerdict(args, state);
     case 'split': return workSplit(args, state);

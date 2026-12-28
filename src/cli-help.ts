@@ -192,6 +192,7 @@ const commands = {
   task: {
     usage: 'add "<title>" [--bug | --change] [--expected-result <text>] [--owner <id>] [--harness <id>] [--model <full-id>] [--branch <name>] [--worktree <path>] [--base <ref>]\n'
       + '       svega task reproduce <id> [--accept-passing-base] [--timeout-ms <n>] -- <command...>\n'
+      + '       svega task reproduce <id> --accept-passing-base --existing-test <absolute.cjs> --requirement-test <absolute.cjs> [--timeout-ms <n>]\n'
       + '       svega task run-checks <id> [--test-mode <name>] [--max-diff-lines <n>] [--hard-max-diff-lines <n>] [--harness <id> --model <full-id>]\n'
       + '       svega task record-review <id> (--pass | --pass-with-notes | --fail) --by <reviewerId> --evidence <text> [--evidence <text> ...] [--summary <text>] [--scope-target <key> --scope-decision <approve|split> --scope-reason <text>]\n'
       + '       svega task split <id> --children <file|-> [--base <ref>]\n'
@@ -212,7 +213,7 @@ const commands = {
       + '       svega task plan-waves --tasks <file|->',
     options: {
       tasks: option, bug: flag, change: flag, 'expected-result': option, contract: option, owner: option, model: option, harness: option, branch: option, worktree: option,
-      base: option, 'accept-passing-base': flag, 'allow-pass': flag, 'timeout-ms': option, 'test-mode': option, 'max-diff-lines': option, 'hard-max-diff-lines': option,
+      base: option, 'accept-passing-base': flag, 'allow-pass': flag, 'existing-test': repeated, 'requirement-test': repeated, 'timeout-ms': option, 'test-mode': option, 'max-diff-lines': option, 'hard-max-diff-lines': option,
       children: option,
       pass: flag, 'pass-with-notes': flag, 'pass-notes': flag, fail: flag, by: option, evidence: repeated, summary: option,
       finding: option, proof: option, 'expires-at': option,
