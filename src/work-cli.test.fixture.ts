@@ -27,7 +27,11 @@ export interface RepoFixture {
   readonly stateDir: () => string;
 }
 
-export function makeFixture(t: test.TestContext, files: Record<string, string> = { 'app.txt': 'v1\n' }): RepoFixture {
+export function makeFixture(
+  t: test.TestContext,
+  files: Record<string, string> = { 'app.txt': 'v1\n' },
+  fixtureGit: typeof tryExecGitSyncInProcess = tryExecGitSyncInProcess,
+): RepoFixture {
   const cacheRoot = resolveCacheRoot();
   mkdirSync(cacheRoot, { recursive: true });
   const root = realpathSync(mkdtempSync(join(cacheRoot, 'svega-work-cli-')));
@@ -55,7 +59,7 @@ export function makeFixture(t: test.TestContext, files: Record<string, string> =
   initCommittedGitRepo(repo, files, 'init');
 
   const git = (cwd: string, ...args: string[]) => {
-    const fast = tryExecGitSyncInProcess(cwd, args, baseEnv);
+    const fast = fixtureGit(cwd, args, baseEnv);
     if (fast !== undefined) return fast.trim();
     return execFileSync('git', args, { cwd, env: baseEnv, encoding: 'utf8' }).trim();
   };
