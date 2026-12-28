@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { writeFileSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { standalone } from './cli-preapprove-rule-change.test.fixture.js';
+import { tryExecFixtureGitSync } from './core/git-files.test.fixture.js';
 
 test('a failing review never needs approval, and approval needs a clean tree and a real gate loosening', async (t) => {
   const { fx, run, approve, ledger, baseSha, commitFile } = standalone(t);
@@ -17,7 +18,8 @@ test('a failing review never needs approval, and approval needs a clean tree and
   const dirty = await approve('44', 'root');
   assert.equal(dirty.code, 1, dirty.stdout);
   assert.match(dirty.stderr, /uncommitted|untracked/i);
-  fx.git(fx.repo, 'clean', '-fdq');
+  assert.equal(tryExecFixtureGitSync(fx.repo, ['clean', '-fdq'], fx.env), '');
+  assert.equal(existsSync(join(fx.repo, 'scratch.txt')), false);
 
   const head = fx.git(fx.repo, 'rev-parse', 'HEAD');
   commitFile('plain.txt', 'no loosening\n');
