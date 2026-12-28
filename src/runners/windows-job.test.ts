@@ -71,6 +71,22 @@ test('the Windows job script restores the host temporary directories before it s
   );
 });
 
+test('the Windows job script loads its commands from the system shell before it compiles, owns the job and starts the relay', () => {
+  const { plans, launch } = start();
+  launch();
+  const script = plans[0]?.args.at(-1) ?? '';
+  const positions = [
+    "$PSModuleAutoLoadingPreference = 'None'",
+    "Import-Module ($PSHOME + '\\Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1')",
+    'Add-Type ',
+    '[SvegaJob]::Own()',
+    'New-Object ',
+    '::Start(',
+  ].map((step) => script.indexOf(step));
+  assert.ok(positions.every((position) => position >= 0));
+  assert.deepEqual(positions, [...positions].sort((left, right) => left - right));
+});
+
 test('an unsupported platform or system directory starts nothing', () => {
   const refused: readonly Partial<WindowsJobHost<EventEmitter>>[] = [
     { platform: 'linux' },
