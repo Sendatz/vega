@@ -4,10 +4,11 @@ import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
 import { hermeticGitEnv, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { fixture, invoke } from './cli-ext.test.fixture.js';
+import { tryExecFixtureGitSync } from './core/git-operations.test.fixture.js';
 
 test('PreToolUse landing guard blocks unverified merges and pushes, allows verified patches, catches evasions, and fails closed', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const { cwd, home, root, git } = fixture(t);
+  const { cwd, home, root, git } = fixture(t, tryExecFixtureGitSync);
   git('remote', 'add', 'origin', 'https://github.com/acme/demo.git');
   writeFileSync(join(cwd, 'index.ts'), 'export const a = 1;\n');
   git('add', '.');

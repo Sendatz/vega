@@ -8,6 +8,8 @@ import { test } from 'node:test';
 
 import { fixture, recordArgs } from './inverted-pyramid.test.fixture.js';
 
+import { tryExecFixtureGitSync } from './core/git-paths.test.fixture.js';
+
 test('fleet rejects adding merged items directly, replaces owners, and requires verification before merge', async (t) => {
   const { cli, json } = fixture(t);
   const directMerged = await cli('fleet', 'add', '--id', 'bad', '--title', 'Bad', '--branch', 'bad', '--owner', 'builder', '--stage', 'merged');
@@ -38,7 +40,7 @@ test('evolve apply rejects an unknown rule ID without changing the pack', async 
 });
 
 test('verdict rejects invalid records, requires a patch-bound countersign, and carries across a rebase', async (t) => {
-  const { git, cli, json, commit } = fixture(t);
+  const { git, cli, json, commit } = fixture(t, { execGit: tryExecFixtureGitSync });
   const base = commit('unit.test.js', "test('regression', () => {});\n", 'Add regression coverage');
   git('switch', '-qc', 'topic');
   git('rm', '-q', 'unit.test.js');
