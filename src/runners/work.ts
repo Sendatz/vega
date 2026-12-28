@@ -132,7 +132,8 @@ export interface RunWorkGateOptions {
   readonly check: () => Promise<GateReport & { readonly changedFiles?: readonly string[] }>;
   readonly test?: () => Promise<Pick<TestRunResult, 'mode' | 'status' | 'exitCode' | 'stderr' | 'execution'> & Partial<Pick<TestRunResult, 'stdout' | 'budget'>>>;
   readonly testModeName?: string;
-  readonly rerunRepro?: () => Promise<ReproRerun & { readonly matchedFailure?: RecordedFailureMatch }>;
+  readonly rerunRepro?: () => Promise<(ReproRerun & { readonly matchedFailure?: RecordedFailureMatch })
+    | (Error & { readonly matchedFailure?: never })>;
   readonly recordedBaseIsAncestor?: boolean;
   readonly snapshot: () => Promise<string>;
   readonly now?: string;
@@ -462,8 +463,9 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
   const ranAt = options.now ?? new Date().toISOString();
   const beforeTree = await options.snapshot();
   const report = await options.check();
-  const testResult = options.test === undefined ? undefined : await options.test();
-  const reproResult = options.rerunRepro === undefined ? undefined : await options.rerunRepro();
+  const testResult = await options.test?.();
+  const rerun = await options.rerunRepro?.();
+  const reproResult = rerun instanceof Error ? undefined : rerun;
   const afterTree = await options.snapshot();
 
   const failing: string[] = [];
@@ -501,15 +503,17 @@ export async function runWorkGate(options: RunWorkGateOptions): Promise<GateOutc
     }
   }
   const recordedRepro = 'repro' in options.item ? options.item.repro : undefined;
-  const requiresRepro = options.item.kind === 'bug' || recordedRepro !== undefined || reproResult !== undefined;
+  const requiresRepro = options.item.kind === 'bug' || recordedRepro !== undefined || rerun !== undefined;
   if (requiresRepro && recordedRepro === undefined) {
     failing.push('repro: recorded proof missing');
   }
-  if (requiresRepro && reproResult === undefined) {
+  if (rerun instanceof Error) {
+    failing.push(rerun.message);
+  } else if (requiresRepro && reproResult === undefined) {
     failing.push('repro: rerun missing');
   }
   const fixedTests = reproResult?.run.fixedTests;
-  if (!provesFixedTests(options.item, fixedTests, reproResult?.run)) {
+  if (!(rerun instanceof Error) && !provesFixedTests(options.item, fixedTests, reproResult?.run)) {
     failing.push('repro: fixed-tests');
   }
   if (recordedRepro !== undefined && reproResult !== undefined) {
