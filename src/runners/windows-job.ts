@@ -17,9 +17,16 @@ export interface WindowsJobHost<Child extends EventEmitter> {
   readonly systemRoot: string | undefined;
   readonly node: string;
   readonly relay: string;
+  readonly temp: string | undefined;
+  readonly tmp: string | undefined;
   readonly makeScratch: () => string;
   readonly removeScratch: (path: string) => void;
   readonly spawn: (plan: WindowsJobPlan) => Child;
+}
+
+export interface WindowsJob<Child extends EventEmitter> {
+  readonly child: Child;
+  readonly retireScratch: () => void;
 }
 
 const SYSTEM_ROOT = /^[a-z]:(?:\\[^\\/:*?"<>|]+)+\\?$/i;
@@ -69,6 +76,8 @@ public static class SvegaJob {
   }
 }'
   [SvegaJob]::Own()
+  $env:TEMP = $env:SVEGA_JOB_TEMP
+  $env:TMP = $env:SVEGA_JOB_TMP
   $start = New-Object System.Diagnostics.ProcessStartInfo
   $start.FileName = $env:SVEGA_JOB_NODE
   $start.Arguments = '"' + $env:SVEGA_JOB_RELAY + '" --serve'
@@ -83,7 +92,9 @@ public static class SvegaJob {
 `;
 
 export function planWindowsJob(
-  { platform, systemRoot, node, relay }: Pick<WindowsJobHost<EventEmitter>, 'platform' | 'systemRoot' | 'node' | 'relay'>,
+  { platform, systemRoot, node, relay, temp, tmp }: Pick<
+    WindowsJobHost<EventEmitter>, 'platform' | 'systemRoot' | 'node' | 'relay' | 'temp' | 'tmp'
+  >,
   makeScratch: () => string,
 ): WindowsJobPlan & { readonly scratch: string } {
   if (platform !== 'win32') throw new Error('Windows job protection requires Windows');
@@ -99,32 +110,40 @@ export function planWindowsJob(
     cwd: system,
     env: {
       SystemRoot: systemRoot, PATH: system, PSModulePath: win32.join(shell, 'Modules'),
-      TEMP: scratch, TMP: scratch, SVEGA_JOB_NODE: node, SVEGA_JOB_RELAY: relay,
+      TEMP: scratch, TMP: scratch, SVEGA_JOB_TEMP: temp, SVEGA_JOB_TMP: tmp,
+      SVEGA_JOB_NODE: node, SVEGA_JOB_RELAY: relay,
     },
     scratch,
   };
 }
 
-export function launchWindowsJob<Child extends EventEmitter>(host: WindowsJobHost<Child>): Child {
+export function launchWindowsJob<Child extends EventEmitter>(host: WindowsJobHost<Child>): WindowsJob<Child> {
   const { scratch, ...plan } = planWindowsJob(host, host.makeScratch);
-  const clean = (): void => { host.removeScratch(scratch); };
+  let owned = true;
+  const retireScratch = (): void => {
+    if (!owned) return;
+    owned = false;
+    host.removeScratch(scratch);
+  };
   try {
     const child = host.spawn(plan);
-    child.once('error', clean);
-    child.once('exit', clean);
-    return child;
+    child.once('error', retireScratch);
+    child.once('exit', retireScratch);
+    return { child, retireScratch };
   } catch (error) {
-    clean();
+    retireScratch();
     throw error;
   }
 }
 
-export function startWindowsJob(): ChildProcessWithoutNullStreams {
+export function startWindowsJob(): WindowsJob<ChildProcessWithoutNullStreams> {
   return launchWindowsJob({
     platform: process.platform,
     systemRoot: process.env['SystemRoot'],
     node: process.execPath,
     relay: fileURLToPath(new URL('./windows-relay.js', import.meta.url)),
+    temp: process.env['TEMP'],
+    tmp: process.env['TMP'],
     makeScratch: () => {
       const parent = join(resolve(resolveCacheRoot()), 'scratch');
       mkdirSync(parent, { recursive: true, mode: 0o700 });
