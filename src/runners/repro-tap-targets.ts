@@ -178,7 +178,10 @@ export function fixedTapInventory(
   output: string,
   execution: TestExecutionEvidence,
   namesFile: NamesFile,
+  exitCode: number | null,
 ): { readonly names: readonly string[]; readonly failed: readonly string[] } | undefined {
+  const agrees = execution.status === 'success' && exitCode === 0 || execution.status === 'failure' && exitCode === 1;
+  if (!agrees) return undefined;
   const points = completeTapPoints(output, execution, namesFile);
   if (points === undefined || !points.every(isFixedPoint)) return undefined;
   return {

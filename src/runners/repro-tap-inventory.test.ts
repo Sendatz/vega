@@ -40,10 +40,14 @@ function report(entries: readonly Entry[]): string {
   ].join('\n');
 }
 
+function classify(output: string, exitCode: number) {
+  return classifyTestExecution({ exitCode, stdout: output, stderr: '' });
+}
+
 function read(output: string, exitCode: number, namesFile: (name: string) => boolean = () => false) {
-  const execution = classifyTestExecution({ exitCode, stdout: output, stderr: '' });
+  const execution = classify(output, exitCode);
   return {
-    inventory: fixedTapInventory(output, execution, namesFile),
+    inventory: fixedTapInventory(output, execution, namesFile, exitCode),
     targets: nodeReproTapTargets(output, execution, namesFile),
   };
 }
@@ -84,16 +88,28 @@ test('yields no inventory for names that are not plain while targets stay unchan
 test('yields no inventory for incomplete, inconsistent or non-assertion runs', () => {
   const red = report(mixed);
   const rejected = [
-    report([]),
     red.slice(0, red.indexOf('# duration_ms 4.5')),
     red.replace('1..4', '1..5'),
     red.replace('# pass 2', '# pass 3'),
     red.replace('# cancelled 0', '# cancelled 1'),
     red.replace("'ERR_ASSERTION'", "'ERR_TEST_FAILURE'"),
-    report([{ name: 'same', status: 'pass' }, { name: 'same', status: 'pass' }]),
     report([{ name: 'suite.test.mjs', status: 'fail' }]),
   ];
   for (const output of rejected) assert.equal(read(output, 1).inventory, undefined, output);
+  for (const output of [report([]), report([{ name: 'same', status: 'pass' }, { name: 'same', status: 'pass' }])]) {
+    assert.equal(read(output, 0).inventory, undefined, output);
+  }
+  const green = report(mixed.map(({ name }) => ({ name, status: 'pass' as const })));
+  const contradictory = [
+    { output: red, classified: 1, exits: [0, 2, null] },
+    { output: green, classified: 0, exits: [1, 2, null] },
+  ];
+  for (const { output, classified, exits } of contradictory) {
+    const execution = classify(output, classified);
+    for (const exit of exits) {
+      assert.equal(fixedTapInventory(output, execution, () => false, exit), undefined, `${execution.status} with exit ${exit}`);
+    }
+  }
   assert.equal(read(red, 0).inventory, undefined);
   assert.equal(read(red, 1, (name) => name === 'keeps order').inventory, undefined);
 });
