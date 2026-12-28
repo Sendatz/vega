@@ -1353,6 +1353,7 @@ export interface WorkActiveRun {
   readonly pid: number;
   readonly token: string;
   readonly startedAt: string;
+  readonly ownerEvidence?: string;
 }
 
 export interface WorkSplitFields {
