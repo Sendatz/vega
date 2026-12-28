@@ -11,6 +11,7 @@ import { checkBoundedCommands } from './bounded-contract.mjs';
 import { checkInstalledGit } from './git-contract.mjs';
 import { execNpm } from './npm-exec.mjs';
 import { superviseSmoke } from './smoke-process.mjs';
+import { checkWindowsJobReady } from './windows-job-ready.mjs';
 
 const repoRoot = fileURLToPath(new URL('..', import.meta.url));
 const pkg = JSON.parse(readFileSync(join(repoRoot, 'package.json'), 'utf8'));
@@ -146,6 +147,7 @@ export async function runSmokeChecks(temp, explicitTarball) {
     const child = spawnSync(launch.command, launch.args, { env: batchEnv, windowsVerbatimArguments: true, encoding: 'utf8' });
     assert.equal(child.status, 0, child.stderr);
     assert.deepEqual(JSON.parse(child.stdout), args, 'batch launchers must receive arguments unchanged');
+    await checkWindowsJobReady(packageRoot, temp);
   }
 
 }

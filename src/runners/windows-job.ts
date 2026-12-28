@@ -37,6 +37,8 @@ const SUPERVISOR = `
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 try {
+  $PSModuleAutoLoadingPreference = 'None'
+  Import-Module ($PSHOME + '\\Modules\\Microsoft.PowerShell.Utility\\Microsoft.PowerShell.Utility.psd1')
   Add-Type -TypeDefinition '
 using System;
 using System.ComponentModel;

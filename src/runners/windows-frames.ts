@@ -6,6 +6,7 @@ export interface RelayRequest {
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
   readonly windowsVerbatimArguments?: boolean | undefined;
+  readonly stdin?: 'ignore' | undefined;
 }
 
 export type RelayFrame =
@@ -77,19 +78,23 @@ function createLineReader(limit: number) {
   };
 }
 
-export function encodeRequest({ command, args, cwd, env, windowsVerbatimArguments }: RelayRequest): string {
-  return `${JSON.stringify({ command, args, cwd, env, windowsVerbatimArguments })}\n`;
+export function encodeRequest({ command, args, cwd, env, windowsVerbatimArguments, stdin }: RelayRequest): string {
+  return `${JSON.stringify({ command, args, cwd, env, windowsVerbatimArguments, stdin })}\n`;
 }
 
 function parseRequest(line: string): RelayRequest {
-  const { command, args, cwd, env, windowsVerbatimArguments, ...rest } = parseObject(line);
+  const { command, args, cwd, env, windowsVerbatimArguments, stdin, ...rest } = parseObject(line);
   if (
     typeof command !== 'string' || typeof cwd !== 'string' || !isEnvironment(env)
     || (args !== undefined && !isStrings(args))
     || (windowsVerbatimArguments !== undefined && typeof windowsVerbatimArguments !== 'boolean')
+    || (stdin !== undefined && stdin !== 'ignore')
     || Object.keys(rest).length > 0
   ) throw invalid();
-  return { command, args, cwd, env, windowsVerbatimArguments };
+  return {
+    command, args, cwd, env, windowsVerbatimArguments,
+    ...(stdin === undefined ? {} : { stdin: 'ignore' as const }),
+  };
 }
 
 export function createRequestReader(): { readonly push: (chunk: Buffer) => RelayRequest | undefined } {

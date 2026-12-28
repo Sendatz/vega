@@ -189,6 +189,20 @@ test('Windows runs the system taskkill with a limit, and only while the leader i
   assert.deepEqual(killedBy('win32', { signalCode: 'SIGKILL' }), []);
 });
 
+const { stoppedCleanly }: {
+  readonly stoppedCleanly: (trial: object) => boolean;
+} = await import(new URL('../scripts/windows-job-ready.mjs', import.meta.url).href);
+
+test('a ready Windows job that writes any error output before closing is rejected', () => {
+  const clean = {
+    ready: true, status: 1, signal: null, timedOut: false, scratchRetired: true,
+    errors: [], stdoutBytes: 17, stderrBytes: 0,
+  };
+  assert.equal(stoppedCleanly(clean), true);
+  assert.equal(stoppedCleanly({ ...clean, stderrBytes: 413 }), false);
+  assert.equal(stoppedCleanly({ ...clean, stderrBytes: 1 }), false);
+});
+
 test('a missing or reserved process ID is never signalled', () => {
   for (const pid of [undefined, 0, 1]) {
     assert.deepEqual(killedBy('linux', { pid }), []);

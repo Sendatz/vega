@@ -6,7 +6,7 @@ import { test, type TestContext } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
 import { tryAddLinkedWorktreeInProcess, tryExecGitWriteInProcess } from './core/git.js';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-operations.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-files.test.fixture.js';
 import { parsePackSource, tryUnpackSimpleTarGzInProcess } from './core/pack-sources.js';
 import { withAmbientEnv } from './core/signing-env.js';
 import { tryMaterializeSmallCandidate } from './runners/candidate.js';

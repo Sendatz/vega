@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type SpawnOptions } from 'node:child_process';
 import type { EventEmitter } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { createRequestReader, encodeFrame, OUTPUT_BYTES, type RelayFrame, type RelayRequest } from './windows-frames.js';
@@ -17,8 +17,11 @@ export interface RelayHost {
   readonly stop: (exitCode: number) => void;
 }
 
-export function relaySpawnOptions({ args, cwd, env, windowsVerbatimArguments = false }: RelayRequest) {
-  return { cwd, env, windowsVerbatimArguments, windowsHide: true, shell: args === undefined };
+export function relaySpawnOptions(
+  { args, cwd, env, windowsVerbatimArguments = false, stdin }: RelayRequest,
+): SpawnOptions {
+  const options: SpawnOptions = { cwd, env, windowsVerbatimArguments, windowsHide: true, shell: args === undefined };
+  return stdin === 'ignore' ? { ...options, stdio: ['ignore', 'pipe', 'pipe'] } : options;
 }
 
 export function serveRelay({ input, output, launch, stop }: RelayHost): void {

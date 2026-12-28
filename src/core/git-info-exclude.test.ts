@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test, { type TestContext } from 'node:test';
 import { computeChangedScope, enterGitCliTurnScope, leaveGitCliTurnScope, tryCommitAllLooseSync, tryIsWorktreeCleanAtHeadSync, tryListWorktreeFilesFast, tryReadLooseCommitTreeSync, tryResolveLooseHeadSync, tryWriteSnapshotTreeAndIndexInProcess, tryWriteSnapshotTreeInProcess } from './git.js';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-operations.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './git-files.test.fixture.js';
 import { withAmbientEnv } from './signing-env.js';
 
 const tracked = 'tracked.txt';
