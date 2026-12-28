@@ -298,6 +298,19 @@ svega task add "Add a search filter" --change --owner implementer --harness clau
 
 `--model` takes a full model ID and may be used alone. `--harness` requires `--model`. If you do not know them, omit both. See [the CLI reference](skills/svega/references/cli.md#implementation-harness-and-model).
 
+**Check existing behavior and a new requirement together**
+
+Register two fixed tests before work starts. The existing test must pass on the base commit, and the requirement test must fail at least one assertion there. This needs a source build newer than 0.6.0 until the next release. Replace `task-2` with the ID printed by `svega task add` and use absolute paths to your own test files.
+
+```sh
+svega task add "Add a category filter" --change --owner implementer --expected-result "Search offers a category filter and keeps 20 results per page"
+svega task reproduce task-2 --accept-passing-base --existing-test "/absolute/path/to/existing.cjs" --requirement-test "/absolute/path/to/requirement.cjs"
+# Commit the change in the worktree printed by task add.
+svega task run-checks task-2 --json
+```
+
+`run-checks` runs the same two files again on the committed change, and both must pass completely. All other checks still apply. After a failure, fix and commit, then run it again. Keep both files unchanged, in the same place, and outside every Git worktree. See [the CLI reference](skills/svega/references/cli.md#paired-fixed-tests) for example files, results, and restrictions.
+
 <details>
 <summary><strong>Record what one execution cost</strong></summary>
 
