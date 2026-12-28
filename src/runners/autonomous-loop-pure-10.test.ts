@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test, { after, before } from 'node:test';
-import { checkOutLinkCommit, hermeticGitEnv } from '../cli-test-runner.test.fixture.js';
+import { checkOutLinkCommit, hermeticGitEnv } from '../git-repo.test.fixture.js';
 import { loadExtensionsConfig, resolveRepoExtensions } from '../core/extensions.js';
 import { execGit, tryExecGitSyncInProcess } from '../core/git.js';
 import { mergePolicyPacks } from '../core/policy-pack.js';
