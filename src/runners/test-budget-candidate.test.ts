@@ -359,23 +359,20 @@ test('budget-only reviewed candidate admission, prepareLandingConfirmation, and 
     protectedPaths: [],
   });
 
-  const issueReq: IssueRequest = {
+  const candidate: Omit<IssueRequest, 'caller'> = {
     repoRoot: repo,
     cacheRoot: cache,
     trunkSha,
     holdDir: holds,
     env,
     prNumber,
-    caller: 'Reviewer',
     headSha,
     records: [signedVerdict],
     items: [item],
   };
+  const readCandidate = () => checkReviewedCandidate(candidate, loadPatch);
 
-  const beforeIssue = await checkReviewedCandidate(
-    { repoRoot: repo, cacheRoot: cache, trunkSha, holdDir: holds, env, prNumber, headSha, records: [signedVerdict], items: [item] },
-    loadPatch,
-  );
+  const beforeIssue = await readCandidate();
   assert.equal(beforeIssue.valid, false);
   assert.equal(beforeIssue.eligible, false);
 
@@ -422,15 +419,12 @@ test('budget-only reviewed candidate admission, prepareLandingConfirmation, and 
     assert.match(guardBefore.reason, /requires a passing candidate test-budget receipt/);
   }
 
-  const issued = await issueReviewedCandidate(issueReq, loadPatch);
+  const issued = await issueReviewedCandidate({ ...candidate, caller: 'Reviewer' }, loadPatch);
   assert.equal(issued.valid, true, issued.reasons.join('\n'));
   assert.ok(issued.testBudgetDigest !== undefined);
   assert.ok(issued.receiptPath !== undefined);
 
-  const afterIssue = await checkReviewedCandidate(
-    { repoRoot: repo, cacheRoot: cache, trunkSha, holdDir: holds, env, prNumber, headSha, records: [signedVerdict], items: [item] },
-    loadPatch,
-  );
+  const afterIssue = await readCandidate();
   assert.equal(afterIssue.valid, true, afterIssue.reasons.join('\n'));
   assert.equal(afterIssue.eligible, false);
   assert.deepEqual(afterIssue.reasons, ['no-required-features']);
@@ -443,10 +437,7 @@ test('budget-only reviewed candidate admission, prepareLandingConfirmation, and 
     trunkSha,
     mergeQueue: false,
     env,
-    readCandidate: () => checkReviewedCandidate(
-      { repoRoot: repo, cacheRoot: cache, trunkSha, holdDir: holds, env, prNumber, headSha, records: [signedVerdict], items: [item] },
-      loadPatch,
-    ),
+    readCandidate,
   });
   await assert.rejects(prepareConfirmation(), /Reviewed candidate confirmation could not be prepared/);
 
@@ -454,10 +445,7 @@ test('budget-only reviewed candidate admission, prepareLandingConfirmation, and 
   assert.equal(guardAfter.action, 'allow');
 
   await rm(issued.receiptPath);
-  const afterRemoval = await checkReviewedCandidate(
-    { repoRoot: repo, cacheRoot: cache, trunkSha, holdDir: holds, env, prNumber, headSha, records: [signedVerdict], items: [item] },
-    loadPatch,
-  );
+  const afterRemoval = await readCandidate();
   assert.equal(afterRemoval.valid, false);
   assert.equal(afterRemoval.eligible, false);
   assert.deepEqual(afterRemoval.reasons, [
