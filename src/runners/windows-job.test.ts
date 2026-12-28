@@ -39,7 +39,7 @@ test('the Windows job supervisor receives only fixed options and its own environ
   assert.equal(plan.file, 'C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe');
   assert.equal(plan.cwd, 'C:\\Windows\\System32');
   assert.deepEqual(plan.args.slice(0, -1), [
-    '-NoProfile', '-NonInteractive', '-InputFormat', 'Text', '-OutputFormat', 'Text', '-Command',
+    '-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-OutputFormat', 'Text', '-Command',
   ]);
   assert.deepEqual(plan.env, {
     SystemRoot: 'C:\\Windows',

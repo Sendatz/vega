@@ -69,12 +69,29 @@ function trackSamples() {
   return { server, sockets, moment, close };
 }
 
-function holdHost(holdInterrupts, windowsJob) {
+function observeJob(launch, jobs) {
+  const startedAt = performance.now();
+  const { child, retireScratch } = launch();
+  const seen = { readyMs: null, stdoutBytes: 0, stderrBytes: 0, supervisorExit: null };
+  jobs.push(() => ({ ...seen, requestBytesQueued: child.stdin?.bytesWritten ?? null }));
+  child.stdout?.on('data', (chunk) => { seen.stdoutBytes += chunk.length; });
+  child.stderr?.on('data', (chunk) => { seen.stderrBytes += chunk.length; });
+  child.once('exit', (code, signal) => { seen.supervisorExit = signal ?? code; });
+  return {
+    child,
+    retireScratch: () => {
+      seen.readyMs ??= Math.round(performance.now() - startedAt);
+      retireScratch();
+    },
+  };
+}
+
+function holdHost(holdInterrupts, windowsJob, jobs) {
   const system = holdInterrupts();
   if (windowsJob === undefined) return system;
   const held = holdInterrupts({
     ...system.host,
-    spawn: (request) => windowsJob.spawnOwned(request),
+    spawn: (request) => windowsJob.spawnOwned(request, () => observeJob(windowsJob.startWindowsJob, jobs)),
     killTree: (child) => { child.kill('SIGKILL'); },
   });
   return {
@@ -93,10 +110,11 @@ function outcome({ exitCode, stopped, failure }) {
 export async function checkBoundedCommands(packageRoot, temp) {
   const load = (name) => import(pathToFileURL(join(packageRoot, 'dist', 'runners', name)).href);
   const { holdInterrupts, runBounded } = await load('bounded-command.js');
-  const windowsJob = windows ? await load('bounded-windows.js') : undefined;
+  const windowsJob = windows ? { ...await load('bounded-windows.js'), ...await load('windows-job.js') } : undefined;
+  const jobs = [];
   const { server, sockets, moment, close } = trackSamples();
   const socketRoot = windows ? undefined : mkdtempSync('/tmp/svega-bc-');
-  const { host, release } = holdHost(holdInterrupts, windowsJob);
+  const { host, release } = holdHost(holdInterrupts, windowsJob, jobs);
   const address = socketRoot === undefined ? `\\\\.\\pipe\\svega-bounded-${randomUUID()}` : join(socketRoot, 's');
   const env = {
     ...(windows ? { SystemRoot: systemRoot, PATH: temp } : { PATH: '/usr/bin:/bin' }),
@@ -184,6 +202,10 @@ export async function checkBoundedCommands(packageRoot, temp) {
     sockets.get('sibling').write(`finish ${token}\n`);
     assert.deepEqual(await sibling, { exitCode: 0, stdout: token, stderr: '' },
       'The concurrent sibling must still do new work after the other commands are reclaimed');
+  } catch (error) {
+    if (jobs.length === 0) throw error;
+    const observed = JSON.stringify(jobs.map((observe) => observe()));
+    throw new Error(`${error.message}\nWindows jobs in start order: ${observed}`, { cause: error });
   } finally {
     await close();
     await Promise.allSettled(runs);
