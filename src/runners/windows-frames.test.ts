@@ -10,8 +10,8 @@ const output = encodeFrame({ type: 'output', channel: 'stdout', data: Buffer.fro
 
 test('frames keep every byte and each kind of result when the pipe splits them anywhere', () => {
   const results: RelayFrame[] = [
-    { type: 'exit', code: 4_294_967_295 }, { type: 'signal', signal: 'SIGKILL' },
-    { type: 'error', code: 'ENOENT' }, { type: 'error', code: null },
+    { type: 'exit', code: 137 }, { type: 'exit', code: 4_294_967_295 }, { type: 'signal', signal: 'SIGKILL' },
+    { type: 'error', code: 'ENOENT' }, { type: 'error', code: 'é😀' }, { type: 'error', code: null },
   ];
   for (const result of results) {
     const frames: RelayFrame[] = [
@@ -37,6 +37,9 @@ test('malformed, reordered and repeated frames are rejected for good', () => {
     ready + raw({ type: 'exit', code: 0, extra: true }),
     ready + raw({ type: 'exit', code: 1.5 }),
     ready + raw({ type: 'exit', code: null }),
+    ready + raw({ type: 'exit', code: -1 }),
+    ready + raw({ type: 'exit', code: 4_294_967_296 }),
+    ready + raw({ code: 0, type: 'exit' }),
     ready + raw({ type: 'signal', signal: 'other' }),
     'a'.repeat(131_073),
   ];
@@ -49,10 +52,49 @@ test('malformed, reordered and repeated frames are rejected for good', () => {
 });
 
 test('a stream that ends before its result is complete is rejected', () => {
-  for (const stream of ['', ready, ready + output, ready + exit.slice(0, -1)]) {
+  const streams: [string, string][] = [
+    ['', ready + exit], [ready, exit], [ready + output, exit], [ready + exit.slice(0, -1), '\n'],
+  ];
+  for (const [stream, rest] of streams) {
     const reader = createFrameReader();
     reader.push(Buffer.from(stream));
     assert.throws(() => { reader.end(); }, rejected);
+    assert.throws(() => reader.push(Buffer.from(rest)), rejected);
+    assert.throws(() => { reader.end(); }, rejected);
+  }
+});
+
+test('frames are readable whatever order their fields were written in', () => {
+  const pairs: [RelayFrame, RelayFrame][] = [
+    [{ code: 0, type: 'exit' }, { type: 'exit', code: 0 }],
+    [{ signal: 'SIGTERM', type: 'signal' }, { type: 'signal', signal: 'SIGTERM' }],
+    [{ code: 'ENOENT', type: 'error' }, { type: 'error', code: 'ENOENT' }],
+    [
+      { data: Buffer.from('a'), channel: 'stderr', type: 'output' },
+      { type: 'output', channel: 'stderr', data: Buffer.from('a') },
+    ],
+  ];
+  for (const [frame, expected] of pairs) {
+    const wire = Buffer.from(ready + encodeFrame(frame));
+    assert.deepEqual(createFrameReader().push(wire), [{ type: 'ready' }, expected]);
+  }
+});
+
+test('bytes that are not valid UTF-8 are rejected instead of replaced', () => {
+  const reader = createFrameReader();
+  const error = Buffer.from(ready + raw({ type: 'error', code: 'ÿ' }), 'latin1');
+  assert.throws(() => reader.push(error), rejected);
+  assert.throws(() => { reader.end(); }, rejected);
+
+  const valid = { command: 'tool', args: ['one'], cwd: '.', env: { KEY: 'x' } };
+  const requests = [
+    { ...valid, command: 'ÿ' }, { ...valid, args: ['ÿ'] }, { ...valid, cwd: 'ÿ' },
+    { ...valid, env: { KEY: 'ÿ' } }, { ...valid, env: { ÿ: 'x' } },
+  ];
+  for (const request of requests) {
+    const requestReader = createRequestReader();
+    assert.throws(() => requestReader.push(Buffer.from(raw(request), 'latin1')), rejected);
+    assert.throws(() => requestReader.push(Buffer.from(raw(valid))), rejected);
   }
 });
 

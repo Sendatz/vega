@@ -1,3 +1,5 @@
+import { isUtf8 } from 'node:buffer';
+
 export interface RelayRequest {
   readonly command: string;
   readonly args?: readonly string[] | undefined;
@@ -16,6 +18,8 @@ export type RelayFrame =
 export const OUTPUT_BYTES = 65_536;
 const FRAME_BYTES = 131_072;
 const REQUEST_BYTES = 4_194_304;
+const MAX_EXIT_CODE = 4_294_967_295;
+const FRAME_KEYS = ['type', 'channel', 'data', 'code', 'signal'];
 
 const invalid = (): Error => new Error('Invalid relay message');
 
@@ -29,6 +33,11 @@ function isStrings(value: unknown): value is string[] {
 
 function isEnvironment(value: unknown): value is Record<string, string> {
   return isRecord(value) && isStrings(Object.values(value));
+}
+
+function decodeLine(line: Buffer): string {
+  if (!isUtf8(line)) throw invalid();
+  return line.toString('utf8');
 }
 
 function parseObject(line: string): Record<string, unknown> {
@@ -52,12 +61,12 @@ function createLineReader(limit: number) {
   };
   return {
     pending: (): boolean => size > 0,
-    push: (chunk: Buffer): string[] => {
-      const lines: string[] = [];
+    push: (chunk: Buffer): Buffer[] => {
+      const lines: Buffer[] = [];
       let start = 0;
       for (let end = chunk.indexOf(10); end !== -1; end = chunk.indexOf(10, start)) {
         take(chunk.subarray(start, end));
-        lines.push(Buffer.concat(parts).toString('utf8'));
+        lines.push(Buffer.concat(parts));
         parts = [];
         size = 0;
         start = end + 1;
@@ -93,14 +102,14 @@ export function createRequestReader(): { readonly push: (chunk: Buffer) => Relay
       if (line === undefined) return undefined;
       received = true;
       if (extra.length > 0 || lines.pending()) throw invalid();
-      return parseRequest(line);
+      return parseRequest(decodeLine(line));
     },
   };
 }
 
 export function encodeFrame(frame: RelayFrame): string {
   const message = frame.type === 'output' ? { ...frame, data: frame.data.toString('base64') } : frame;
-  return `${JSON.stringify(message)}\n`;
+  return `${JSON.stringify(message, FRAME_KEYS)}\n`;
 }
 
 function toFrame({ type, channel, data, code, signal }: Record<string, unknown>): RelayFrame | undefined {
@@ -108,7 +117,9 @@ function toFrame({ type, channel, data, code, signal }: Record<string, unknown>)
   if (type === 'output' && (channel === 'stdout' || channel === 'stderr') && typeof data === 'string' && data !== '') {
     return { type, channel, data: Buffer.from(data, 'base64') };
   }
-  if (type === 'exit' && typeof code === 'number' && Number.isInteger(code)) return { type, code };
+  if (type === 'exit' && typeof code === 'number' && Number.isInteger(code) && code >= 0 && code <= MAX_EXIT_CODE) {
+    return { type, code };
+  }
   if (type === 'signal' && typeof signal === 'string' && /^SIG[A-Z0-9]+$/.test(signal)) return { type, signal };
   if (type === 'error' && (typeof code === 'string' || code === null)) return { type, code };
   return undefined;
@@ -123,8 +134,8 @@ function parseFrame(line: string): RelayFrame {
 export function createFrameReader(): { readonly push: (chunk: Buffer) => RelayFrame[]; readonly end: () => void } {
   const lines = createLineReader(FRAME_BYTES);
   let state: 'starting' | 'running' | 'complete' | 'failed' = 'starting';
-  const accept = (line: string): RelayFrame => {
-    const frame = parseFrame(line);
+  const accept = (line: Buffer): RelayFrame => {
+    const frame = parseFrame(decodeLine(line));
     if (state === 'complete' || (state === 'starting') !== (frame.type === 'ready')) throw invalid();
     state = frame.type === 'ready' || frame.type === 'output' ? 'running' : 'complete';
     return frame;
@@ -142,7 +153,9 @@ export function createFrameReader(): { readonly push: (chunk: Buffer) => RelayFr
       }
     },
     end: () => {
-      if (state !== 'complete') throw invalid();
+      if (state === 'complete') return;
+      state = 'failed';
+      throw invalid();
     },
   };
 }
