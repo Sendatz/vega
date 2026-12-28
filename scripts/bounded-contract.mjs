@@ -1,0 +1,197 @@
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { connect, createServer } from 'node:net';
+import { join } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+
+const scriptPath = fileURLToPath(import.meta.url);
+const windows = process.platform === 'win32';
+const systemRoot = process.env.SystemRoot ?? 'C:\\Windows';
+const sampleModes = new Set(['report', 'held', 'silent', 'held-child', 'silent-child', 'sibling']);
+const LIFETIME_MS = 60_000;
+const DEADLINE_MS = 20_000;
+const CLEANUP_MS = 10_000;
+const oddArgs = ['', 'two words', 'quote"inside', 'C:\\work tree\\', '$HOME %PATH% *', 'a&b|c', 'é'];
+
+async function within(promise, ms, message) {
+  let timer;
+  const expired = new Promise((_, reject) => {
+    timer = setTimeout(() => { reject(new Error(message)); }, ms);
+  });
+  try {
+    await Promise.race([promise, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function trackSamples() {
+  const moments = new Map();
+  const sockets = new Map();
+  const connections = new Set();
+  const moment = (key) => {
+    if (!moments.has(key)) moments.set(key, { ...Promise.withResolvers(), done: false });
+    return moments.get(key);
+  };
+  const record = (key) => {
+    const entry = moment(key);
+    entry.done = true;
+    entry.resolve();
+  };
+  const server = createServer((socket) => {
+    let text = '';
+    connections.add(socket);
+    socket.setEncoding('utf8');
+    socket.on('error', () => undefined);
+    socket.on('data', (chunk) => {
+      const lines = (text + chunk).split('\n');
+      text = lines.pop();
+      for (const line of lines) {
+        const [name, event] = line.split(' ');
+        record(line);
+        if (event !== 'started') continue;
+        sockets.set(name, socket);
+        socket.once('close', () => { record(`${name} closed`); });
+        socket.write('go\n');
+      }
+    });
+  });
+  const close = async () => {
+    const closed = new Promise((resolve) => { server.close(resolve); });
+    for (const socket of connections) socket.destroy();
+    await closed;
+  };
+  return { server, sockets, moment, close };
+}
+
+export async function checkBoundedCommands(packageRoot, temp) {
+  const runner = join(packageRoot, 'dist', 'runners', 'bounded-command.js');
+  const { holdInterrupts, runBounded } = await import(pathToFileURL(runner).href);
+  const { server, sockets, moment, close } = trackSamples();
+  const socketRoot = windows ? undefined : mkdtempSync('/tmp/svega-bc-');
+  const { host, release } = holdInterrupts();
+  const address = socketRoot === undefined ? `\\\\.\\pipe\\svega-bounded-${randomUUID()}` : join(socketRoot, 's');
+  const cwd = windows ? systemRoot : temp;
+  const env = {
+    ...(windows ? { SystemRoot: systemRoot, PATH: join(systemRoot, 'System32') } : { PATH: '/usr/bin:/bin' }),
+    SVEGA_BOUNDED_SOCKET: address,
+    SVEGA_BOUNDED_NODE: process.execPath,
+    SVEGA_BOUNDED_SCRIPT: scriptPath,
+  };
+  const runs = [];
+  const start = (launch, timeoutMs = DEADLINE_MS) => {
+    const run = runBounded({ ...launch, cwd, env, timeoutMs, maxBuffer: 65_536 }, host);
+    runs.push(run);
+    return run;
+  };
+  const direct = (...args) => ({ command: process.execPath, args: [scriptPath, ...args] });
+  const shellProgram = windows
+    ? '"%SVEGA_BOUNDED_NODE%" "%SVEGA_BOUNDED_SCRIPT%"'
+    : '"$SVEGA_BOUNDED_NODE" "$SVEGA_BOUNDED_SCRIPT"';
+  const shellText = (...args) => `${shellProgram} ${args.join(' ')}`;
+  const shell = (...args) => ({ command: shellText(...args) });
+
+  const checkReports = async () => {
+    const [odd, chained] = await Promise.all([
+      start(direct('report', 'odd', ...oddArgs)),
+      start({ command: `${shellText('report', 'first', 'one')} || ${shellText('report', 'second', 'two')}` }),
+    ]);
+    assert.deepEqual(odd, { exitCode: 137, stdout: `${JSON.stringify(oddArgs)}\n`, stderr: 'odd warning\n' },
+      'A direct command must keep its arguments, both streams and exit code 137');
+    assert.deepEqual(chained, { exitCode: 137, stdout: '["one"]\n["two"]\n', stderr: 'first warning\nsecond warning\n' },
+      'A shell command must keep shell operators, both streams and exit code 137');
+  };
+  const checkEarlyLeader = async (mode, path, launch) => {
+    const name = `${mode}-${path}`;
+    const result = await start(launch(mode, name));
+    const seen = JSON.stringify(result);
+    assert.ok(moment(`${name} started`).done, `${name}: the child never started: ${seen}`);
+    if (mode === 'held') {
+      assert.ok(moment(`${name} orphaned`).done, `${name}: the leader did not exit before the deadline: ${seen}`);
+      assert.equal(result.stopped, 'timeout', `${name}: held output must end in a timeout: ${seen}`);
+      assert.equal(result.stdout, 'child ready\n', `${name}: output from the child must be kept`);
+    } else {
+      assert.deepEqual(result, { exitCode: 7, stdout: '', stderr: '' }, `${name}: the leader exit code must be kept`);
+    }
+    await within(moment(`${name} closed`).promise, CLEANUP_MS, `${name}: the child survived its bounded command`);
+  };
+
+  try {
+    server.listen(address);
+    await once(server, 'listening');
+    const sibling = start(direct('sibling', 'sibling'), LIFETIME_MS);
+    await within(moment('sibling started').promise, DEADLINE_MS, 'The concurrent sibling never started');
+
+    await Promise.all([
+      checkReports(),
+      checkEarlyLeader('held', 'direct', direct),
+      checkEarlyLeader('held', 'shell', shell),
+      checkEarlyLeader('silent', 'direct', direct),
+      checkEarlyLeader('silent', 'shell', shell),
+    ]);
+
+    assert.ok(!moment('sibling closed').done, 'Cleanup of other commands must not end the concurrent sibling');
+    const token = randomUUID();
+    sockets.get('sibling').write(`finish ${token}\n`);
+    assert.deepEqual(await sibling, { exitCode: 0, stdout: token, stderr: '' },
+      'The concurrent sibling must still do new work after the other commands are reclaimed');
+  } finally {
+    await close();
+    await Promise.allSettled(runs);
+    try {
+      if (socketRoot !== undefined) rmSync(socketRoot, { recursive: true, force: true });
+    } finally {
+      release();
+    }
+  }
+}
+
+function runLeader(mode, name) {
+  const output = mode === 'held' ? 'inherit' : 'ignore';
+  // On Windows, libuv ends a non-detached child when its Node parent exits, which would hide a missing cleanup.
+  const child = spawn(process.execPath, [scriptPath, `${mode}-child`, name], {
+    detached: windows, windowsHide: true, stdio: ['ignore', output, output, 'ipc'],
+  });
+  child.once('message', () => { process.exit(7); });
+}
+
+function runConnected(mode, name) {
+  const socket = connect(process.env.SVEGA_BOUNDED_SOCKET);
+  socket.setEncoding('utf8');
+  socket.on('error', () => undefined);
+  socket.on('close', () => { process.exit(9); });
+  socket.on('connect', () => { socket.write(`${name} started\n`); });
+  if (mode === 'sibling') {
+    let text = '';
+    socket.on('data', (chunk) => {
+      text += chunk;
+      const token = /finish (\S+)\n/.exec(text)?.[1];
+      if (token !== undefined) process.stdout.write(token, () => { process.exit(0); });
+    });
+    return;
+  }
+  process.once('disconnect', () => { socket.write(`${name} orphaned\n`); });
+  socket.once('data', () => {
+    if (mode === 'held-child') process.stdout.write('child ready\n');
+    process.send('ready');
+  });
+}
+
+function runSample([mode, name, ...args]) {
+  setTimeout(() => { process.exit(9); }, LIFETIME_MS).unref();
+  if (mode === 'report') {
+    process.stdout.write(`${JSON.stringify(args)}\n`);
+    process.stderr.write(`${name} warning\n`);
+    process.exitCode = 137;
+  } else if (mode === 'held' || mode === 'silent') {
+    runLeader(mode, name);
+  } else {
+    runConnected(mode, name);
+  }
+}
+
+const [entry, ...sample] = process.argv.slice(1);
+if (entry === scriptPath && process.env.SVEGA_BOUNDED_SOCKET && sampleModes.has(sample[0]) && sample[1]) runSample(sample);
