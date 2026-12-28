@@ -654,7 +654,7 @@ export async function settleAll(pending: readonly Promise<unknown>[], gate: Fail
 export async function runDrained(
   items: readonly number[],
   concurrency: number,
-  run: (item: number, gate: FailureGate) => Promise<void>,
+  prepare: (item: number, gate: FailureGate) => Promise<(() => Promise<void>) | undefined>,
 ): Promise<void> {
   const gate: FailureGate = {};
   let nextSlot = 0;
@@ -663,7 +663,8 @@ export async function runDrained(
       const item = items[nextSlot++];
       if (item === undefined) continue;
       try {
-        await run(item, gate);
+        const launch = await prepare(item, gate);
+        if (gate.first === undefined) await launch?.();
       } catch (reason) {
         gate.first ??= { reason };
       }
@@ -768,7 +769,7 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
   const artifacts = new Array<UnitRunArtifact>(plannedUnits.length);
   await runDrained(scheduleOrder, concurrency, async (idx, gate) => {
     const target = plannedTargets[idx];
-    if (target === undefined) return;
+    if (target === undefined) return undefined;
     const { unit, runnablePath } = target;
     const preloadLogPath = join(budgetDir, `unit-${idx}.preload.jsonl`);
     const reporterLogPath = join(budgetDir, `unit-${idx}.reporter.jsonl`);
@@ -824,16 +825,18 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
       SVEGA_BUDGET_REPORTER_CONFIG: repCfgPath,
     };
 
-    const res = await runSingleNodeChild(executable, childArgs, worktreeRoot, childEnv, timeoutMs);
-    artifacts[idx] = {
-      unit,
-      preloadLogPath,
-      reporterLogPath,
-      exitCode: res.exitCode,
-      signal: res.signal,
-      timedOut: res.timedOut,
-      stdout: res.stdout,
-      stderr: res.stderr,
+    return async () => {
+      const res = await runSingleNodeChild(executable, childArgs, worktreeRoot, childEnv, timeoutMs);
+      artifacts[idx] = {
+        unit,
+        preloadLogPath,
+        reporterLogPath,
+        exitCode: res.exitCode,
+        signal: res.signal,
+        timedOut: res.timedOut,
+        stdout: res.stdout,
+        stderr: res.stderr,
+      };
     };
   });
 
