@@ -132,6 +132,8 @@ svega test-ui                  # run configured Playwright or custom UI verifica
 
 `test-ui` stops a command after 30 minutes (1800000 ms). Set `verify.timeoutMs` to a positive integer in a rule set or `.svega.json` to change the limit. A timeout is an error, even if the command then exits 0. Cleanup of detached child processes is not guaranteed.
 
+Run these checks as foreground work. The same process handling covers `test-ui` and its `verify` command, custom checks and configured test commands, and each Node test unit that Vega observes. On Linux and macOS each command gets its own process group, and Vega ends what remains in that group when the command finishes or is stopped. A service that deliberately leaves the group, or one that was already running, is not covered, so manage it yourself. On Windows the command runs in a Job Object set up by the system's Windows PowerShell. If Vega cannot set that up, it refuses to run the command instead of running it unmanaged. Windows startup uses part of the command timeout. After stopping a command, Vega may briefly wait for its output to close. This applies only to commands from the current run. Vega does not scan the whole system or promise cleanup after a crash or an unverified reboot.
+
 `filePatternChecks` match file text in-process without running a shell command. Literal patterns such as `debugger;` match anywhere in the target files, including comments, filtered by changed lines by default.
 
 ### `shared-rules-locked` — Includes shared rules that cannot be overridden
@@ -395,6 +397,42 @@ svega task status
 ```
 
 The default is a squash merge. To keep the reviewed commit SHA in the target branch history, first check eligibility with `svega task check-merge <id> --merge-commit`, then create the merge commit with `svega task merge <id> --merge-commit`. This works only for an attended full merge. Vega refuses `--auto-merge`, `--merge-queue`, `--risk-auto`, `--stacked` and `--mode stack`. `task merge` also stops when the target branch requires a merge queue or Vega cannot confirm that it has none. If GitHub rejects the merge commit, Vega does not fall back to another method.
+
+### A check is still waiting after a reboot
+
+Only one full task check runs at a time in a shared task list. If `svega task run-checks task-2` finds another one still recorded as active, it exits with code 1. Waiting means there is no free place to run the check. It does not mean a test failed. With `--json`, the reply looks like this.
+
+```json
+{"status":"waiting","retryable":true,"reason":"full-check-capacity","blockingTasks":["task-1"]}
+```
+
+Find each blocking task under `.items[]` and read its `.activeRun`, which includes the recorded process ID (PID) and start time.
+
+```sh
+svega task status --json
+```
+
+On Linux, Vega can use verified boot, PID namespace and process start time to tell that a PID was reused within the same boot and namespace. After a reboot, from a different namespace, or without enough of this information, it can keep an old run on hold even when that PID is no longer visible. Older records and systems without this information are judged by whether the PID is alive.
+
+Check the original execution log and the worker or orchestrator on the computer that started the run. Do not signal the recorded PID, because another program may be using it now. Do not edit task records. If the work is still running or you cannot confirm that it ended, wait or keep investigating.
+
+Stop the blocking task only if you are certain its earlier work ended and you intend to give up on that task. Do not stop someone else's task without their authority.
+
+```sh
+svega task stop task-1 --reason user-requested-stop --note "Confirmed the original worker ended" --json
+```
+
+This permanently stops the task in Vega. It does not kill a process. If the reply includes `keptWorktree`, keep that directory and inspect its changes. Then retry the waiting task.
+
+```sh
+svega task run-checks task-2
+```
+
+To redo the stopped work, open a new task. Inspect the old changes and recover only what you need.
+
+```sh
+svega task add "<title>" --change --expected-result "<expected result>" --owner "<owner>"
+```
 
 ### Approve one non-null assertion for one task
 
