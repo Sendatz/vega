@@ -8,7 +8,7 @@ import { activateRiskFakeGh, landingEnvironment } from './cli-landing.test.fixtu
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-operations.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-paths.test.fixture.js';
 import { defaultWorkStorePath } from './core/work.js';
 
 export const source = 'export const empty = null;\n';

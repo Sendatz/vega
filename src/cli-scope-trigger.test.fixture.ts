@@ -5,7 +5,7 @@ import { delimiter, join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-operations.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-paths.test.fixture.js';
 import { defaultWorkStorePath, workArtifactsDir } from './core/work.js';
 import { envWithoutGh } from './work-cli.test.fixture.js';
 
