@@ -34,8 +34,21 @@ interface Script {
 
 export class FixedTestError extends Error {}
 
+export class FixedTestAssertionError extends FixedTestError {
+  readonly results: FixedTestPair;
+
+  constructor(message: string, results: FixedTestPair) {
+    super(message);
+    this.results = results;
+  }
+}
+
 function refusal(role: Role, reason: string): FixedTestError {
   return new FixedTestError(`The ${role} test ${reason}.`);
+}
+
+function assertionRefusal(role: Role, stage: 'base' | 'head', failed: readonly string[]): FixedTestError {
+  return refusal(role, `failed on the ${stage}: ${failed.slice(0, 3).join('; ').slice(0, 300)}`);
 }
 
 async function attempt<T>(role: Role, action: () => T | Promise<T>): Promise<T> {
@@ -106,13 +119,14 @@ function readResult(script: Script, output: ReproCommandOutput, options: FixedTe
   if (inventory === undefined || (exitCode !== 0 && exitCode !== 1)) {
     throw refusal(role, `did not produce a complete report of passing cases and assertion failures (exit ${exitCode})`);
   }
-  const stage = options.recorded === undefined ? 'base' : 'head';
+  const { recorded } = options;
+  const stage = recorded === undefined ? 'base' : 'head';
   const mustFail = stage === 'base' && role === 'requirement';
   if (mustFail && inventory.failed.length === 0) throw refusal(role, 'must fail at least one assertion on the base');
-  if (!mustFail && inventory.failed.length > 0) {
-    throw refusal(role, `failed on the ${stage}: ${inventory.failed.slice(0, 3).join('; ').slice(0, 300)}`);
-  }
-  return { path, sourceDigest, ...inventory, exitCode, stdoutDigest, stderrDigest };
+  const result: FixedTestResult = { path, sourceDigest, ...inventory, exitCode, stdoutDigest, stderrDigest };
+  const comparable = recorded !== undefined && sameFixedTests(recorded, { ...recorded, [role]: result });
+  if (!mustFail && !comparable && inventory.failed.length > 0) throw assertionRefusal(role, stage, inventory.failed);
+  return result;
 }
 
 async function runScript(script: Script, scripts: readonly Script[], options: FixedTestOptions) {
@@ -147,11 +161,18 @@ export async function runFixedTests(
   const first = await attempt('existing', () => runScript(existing, scripts, options));
   const second = await attempt('requirement', () => runScript(requirement, scripts, options));
   const fixedTests = { existing: first.result, requirement: second.result };
+  if (recorded !== undefined) {
+    if (!sameFixedTests(recorded, fixedTests)) {
+      throw new FixedTestError('The reported test cases differ from the base run.');
+    }
+    const failures = scripts.flatMap(({ role }) => {
+      const { failed } = fixedTests[role];
+      return failed.length > 0 ? [assertionRefusal(role, 'head', failed).message] : [];
+    });
+    if (failures.length > 0) throw new FixedTestAssertionError(failures.join(' '), fixedTests);
+  }
   if (!isFixedTestPair(fixedTests, recorded === undefined ? 'base' : 'head')) {
     throw new FixedTestError('The existing and requirement tests must report valid, distinct case names.');
-  }
-  if (recorded !== undefined && !sameFixedTests(recorded, fixedTests)) {
-    throw new FixedTestError('The reported test cases differ from the base run.');
   }
   return { ...first.output, run: { ...first.output.run, fixedTests } };
 }
