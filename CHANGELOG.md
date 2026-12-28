@@ -4,6 +4,16 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-29
+
+### Added
+
+- `svega task reproduce` can register two fixed tests for a change with `--existing-test` and `--requirement-test`. On the original code, the existing test must pass and the requirement test must fail at least one assertion. Both tests must then pass completely on the change (#1135 through #1147).
+
+### Changed
+
+- Git, Node.js and GitHub test helpers are now split by use, so CLI test fixtures can load only the helpers they need (#1148, #1149, #1150, #1151, #1152, #1153, #1154, #1155, #1156, #1157, #1158). Across 1,086 test files, the smallest margin under the unchanged 12 MiB module limit went from 85 to 23,465 bytes.
+
 ## [0.6.0] - 2026-12-28
 
 ### Added
