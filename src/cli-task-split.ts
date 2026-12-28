@@ -3,7 +3,7 @@ import { resolve } from 'node:path';
 import { parseWorkSplitSpecs } from './core/work-split-plan.js';
 import { persistWorkSplit, splitProgress } from './core/work-split-store-update.js';
 import {
-  formatTaskDisplayId, formatTaskLabel, isOpenWorkItem, latestScopeDecision,
+  formatTaskDisplayId, formatTaskLabel, hasRegisteredFixedTests, isOpenWorkItem, latestScopeDecision,
   loadWorkStore, needsWorkSplit, resolveWorkItem, type NewWork,
 } from './core/work.js';
 import type { WorkBinding, WorkItem, WorkNext, WorkSplitFields, WorkStore } from './types.js';
@@ -61,9 +61,15 @@ function validateSplitCliArgs(args: SplitCliArgs): { readonly rawId: string; rea
   return { rawId, source, ...(defaultBase === undefined ? {} : { defaultBase }) };
 }
 
+function fixedTestReplan(item: WorkItem): string {
+  const id = formatTaskDisplayId(item.id);
+  return `${id} has registered fixed tests and cannot be split. Commit its current work on ${item.binding.branch}, stop ${id}, then create separate tasks, each with its own test pair.`;
+}
+
 export function projectSplitNextAction(store: WorkStore, item: WorkItem, action: WorkNext): WorkNext {
   if (item.stage !== 'in-progress' || !needsWorkSplit(item)) return action;
   const displayId = formatTaskDisplayId(item.id);
+  if (hasRegisteredFixedTests(item)) return { ...action, action: fixedTestReplan(item) };
   const linked = item as WorkItem & WorkSplitFields;
   if (linked.splitInto === undefined) return { ...action, command: `svega task split ${displayId} --children <file|->` };
   try {
@@ -91,6 +97,7 @@ export async function runTaskSplit<TWorktree extends IsolatedSplitWorktree>(args
   if (parent.stage !== 'in-progress' || parent.activeRun !== undefined) {
     throw new Error(`Cannot split ${displayId} in stage ${parent.stage}${parent.activeRun === undefined ? '' : ' while a run is active'}.`);
   }
+  if (hasRegisteredFixedTests(parent)) throw new Error(fixedTestReplan(parent));
   const linkedParent = parent as WorkItem & WorkSplitFields;
   if (linkedParent.splitInto !== undefined && specs.some((spec) => spec.worktree === undefined)) {
     throw new Error(`${displayId} is already split into ${linkedParent.splitInto.childIds.map(formatTaskDisplayId).join(', ')}.`);
