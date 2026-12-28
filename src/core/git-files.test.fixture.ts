@@ -2,7 +2,7 @@ import {
   lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
-import { tryExecFixtureGitSync as tryExecOtherFixtureGitSync } from './git-operations.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecOtherFixtureGitSync } from './git-replay.test.fixture.js';
 import {
   detectRepoObjectFormatSync, getSyncTurnCommonDirState, gitCommandIndex, inspectWorktreeConfigSafetySync, needsWindowsAttributes,
   parseGeneralDircV2Index, parseGitCall, readLooseBlobBytesInDirs, resolveLocalGitDirsSync, runGitCall, unsafeLocalTreeConfig,

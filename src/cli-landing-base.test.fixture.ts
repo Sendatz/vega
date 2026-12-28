@@ -8,7 +8,7 @@ import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fi
 import { linkHostTools } from './host-tools.test.fixture.js';
 import { copyTemplateDirSync, ensureDir, resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
 import { tryCommitAllLooseSync } from './core/git.js';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-operations.test.fixture.js';
+import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-replay.test.fixture.js';
 
 export interface Run { readonly code: number; readonly stdout: string; readonly stderr: string }
 
