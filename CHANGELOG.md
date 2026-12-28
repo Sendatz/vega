@@ -4,14 +4,31 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-28
+
 ### Added
 
 - Attended `svega task merge <id> --merge-commit` (preview with `svega task check-merge <id> --merge-commit`) creates a merge commit. Use it when the reviewed commit SHA must stay in target branch history, such as for a model `syncedCommitSha` anchor. Squash remains the default. It is refused with `--auto-merge`, `--merge-queue`, `--risk-auto`, `--stacked` or `--mode stack`, and `task merge` stops if a merge queue is required or cannot be ruled out (#888).
+- The local Vega Dashboard (source repository) adds Windows support, loads history in bounded amounts, saves job timing data and fetches missing attempts while their charts are visible (#1003, #1005, #1006, #1007, #1009).
 
 ### Changed
 
 - **Migration:** in `svega agents economics --json`, `economics[].totalCostUsd` and `economics[].averageCostUsd` can now be `null`, so handle that before doing arithmetic. The total is `null` unless every run is priced. The average covers priced runs and is `null` only when none are. A measured zero stays `0` (#893).
 - `svega test-ui` commands now time out after 30 minutes by default; set `verify.timeoutMs` (positive integer, milliseconds) to change it. A timeout is an error even if the command then exits `0` (#885). TypeScript checks run through an injected executor likewise fail when it reports `timedOut: true` with exit `0` (#886).
+- **Migration** for unattended merges (`--risk-auto`, `--auto-merge`, `--merge-queue`). A candidate now needs matched required features that are opted in through `SVEGA_UNATTENDED_FEATURES`, even when its `testBudget` receipt is valid. With an empty effective `verify.featureMap`, `svega pr check-features --pr <n> --mode shadow --json` lists `no-required-features`. Merge attended without those flags, or add explicit feature coverage and verify it before resuming. A budget receipt does not prove behavior. Attended merges and budget verification are unchanged. See [the migration steps](https://github.com/Sendatz/vega/blob/v0.6.0/docs/architecture/verified-changes.md#budget-only-admission-gap) (#1111, #1114).
+- **Migration** for Windows. Direct and shell commands with a time limit now require a job that Vega owns, set up through the system Windows PowerShell. Its startup counts against the existing deadline, so a very short deadline can expire and may need to be longer. If the job cannot be set up, Vega does not launch the command without it (#1120, #1121, #1124, #1126, #1129, #1131).
+- When `testBudget` measures Node test units, Vega now reclaims the foreground child processes of each unit and limits each output stream to 16 MiB per unit. An interrupted, timed-out or oversized unit fails the measurement. The Windows startup cost above also applies (#1132).
+- Production Git now uses the installed Git for operations that the in-process Git does not support. It stops after an interrupted write (#1096, #1097, #1098, #1099, #1100, #1101, #1102, #1103, #1104, #1105, #1106, #1107, #1108).
+- The bundled Vega skill now requires every role to clean up its disposable resources. The repository test runner removes per-run test caches and checks the built test suites against their sources (#972, #973, #987).
+- A scope decision now applies only to the exact version that was reviewed (#956).
+- The TypeScript dependency stays at 6.0.3.
+
+### Fixed
+
+- Invalid reports and timeouts no longer count as success (#873, #880, #881).
+- On Linux and macOS, Vega now cleans up the foreground process group of commands it supervises. Cleanup of detached child processes is still not guaranteed (#1112, #1115, #1118).
+- On Linux, Vega now compares the boot, PID namespace and process start time to detect a reused PID. When ownership is uncertain, including after a reboot, the check stays held and Vega does not kill processes across the system (#1113).
+- If the test measurement observer fails during setup, Vega now lets running test units finish before it reports the failure (#1130).
 
 ## [0.5.3] - 2026-12-24
 
