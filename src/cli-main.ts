@@ -4987,11 +4987,17 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
           testModeName: testMode,
           test: () => executeTestMode(args, wtRepo, testMode, { requireConfigured: true, resolved }),
         }),
-        ...(rerunRepro === undefined ? {} : { rerunRepro }),
+        ...(rerunRepro === undefined ? {} : {
+          rerunRepro: () => rerunRepro().catch((error: unknown) => {
+            if (!(error instanceof FixedTestError)) throw error;
+            if (error instanceof FixedTestAssertionError) failedFixedTests = error.results;
+            return { error };
+          }),
+        }),
       });
     } catch (error) {
-      if (!(error instanceof WorktreeSnapshotError || error instanceof FixedTestError)) throw error;
-      if (error instanceof FixedTestAssertionError) failedFixedTests = error.results;
+      if (!(error instanceof WorktreeSnapshotError)) throw error;
+      failedFixedTests = undefined;
       outcome = {
         passed: false,
         failure: { headSha, failing: [error.message], ranAt: new Date().toISOString() },
