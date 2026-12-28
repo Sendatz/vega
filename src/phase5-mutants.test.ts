@@ -57,7 +57,7 @@ async function fixture(t: TestContext) {
 test('Phase 5 trust blocks custom checks and tests until the current config hash is approved', async (t) => {
   const { root, repo, json } = await fixture(t);
   const probe = join(root, 'probe.cjs');
-  const spy = join(root, 'observe-shell.cjs');
+  const spy = join(root, 'spy.cjs');
   const trace = join(root, 'shell.log');
   const check = join(root, 'check.marker');
   const unit = join(root, 'test.marker');
@@ -65,24 +65,23 @@ test('Phase 5 trust blocks custom checks and tests until the current config hash
   await writeFile(spy, `
 const { ChildProcess } = require('node:child_process');
 const { appendFileSync } = require('node:fs');
-const { basename } = require('node:path');
-const spawn = ChildProcess.prototype.spawn;
+const { basename, isAbsolute } = require('node:path');
+const { spawn } = ChildProcess.prototype;
 ChildProcess.prototype.spawn = function (options) {
-  const name = basename(options.file).toLowerCase();
-  if (['sh', 'bash', 'dash', 'zsh', 'cmd.exe', 'powershell.exe', 'pwsh.exe'].includes(name)) {
-    appendFileSync(process.env.SVEGA_FIXTURE_SHELL_TRACE, name + '\\n');
+  const { file, args: [, script = ''] } = options;
+  if (/^(sh|bash|dash|zsh|(cmd|powershell|pwsh)\\.exe)$/i.test(basename(file))
+    || file === process.execPath && isAbsolute(script) && basename(script) === 'bounded-owner.js') {
+    appendFileSync(${JSON.stringify(trace)}, '1');
   }
   return spawn.call(this, options);
 };
 `);
   const command = (marker: string) => [process.execPath, probe, marker].map((arg) => `"${arg}"`).join(' ');
-  const overlay = { checks: [{ id: 'fixture-check', command: command(check) }], tests: {
-    'fixture-mode': { command: command(unit) },
-  } };
+  const overlay = { checks: [{ id: 'fixture-check', command: command(check) }], tests: { 'fixture-mode': { command: command(unit) } } };
   const config = join(repo, '.svega.json');
   await writeFile(config, JSON.stringify(overlay));
 
-  const env = { NODE_OPTIONS: `--require "${spy.replaceAll('\\', '/')}"`, SVEGA_FIXTURE_SHELL_TRACE: trace };
+  const env = { NODE_OPTIONS: `--require "${spy.replaceAll('\\', '/')}"` };
   const checkGate = (code: number) => json(['check'], code, env);
   const testGate = (code: number) => json(['test', '--mode', 'fixture-mode'], code, env);
   async function assertBlocked(status: string) {
@@ -95,7 +94,7 @@ ChildProcess.prototype.spawn = function (options) {
   assert.equal((await json(['trust', 'approve'])).status, 'trusted');
   assert.equal((await checkGate(0)).status, 'pass');
   assert.equal((await testGate(0)).status, 'pass');
-  assert.equal((await readFile(trace, 'utf8')).trim().split('\n').length, 2);
+  assert.equal(await readFile(trace, 'utf8'), '11');
   for (const marker of [check, unit, trace]) await rm(await realpath(marker));
   await writeFile(config, JSON.stringify(overlay, null, 2));
   await assertBlocked('changed');
