@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { after, before, describe, test, type TestContext } from 'node:test';
 import { pathToFileURL } from 'node:url';
 import { copyDirSync, ensureDir, resolveCacheRoot } from '../core/cache.js';
-import { tryExecFixtureGitSync } from '../core/git-operations.test.fixture.js';
+import { tryExecFixtureGitSync } from '../core/git-merge.test.fixture.js';
 import { localCommit } from './candidate.js';
 
 type ObjectFormat = 'sha1' | 'sha256';
