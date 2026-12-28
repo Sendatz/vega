@@ -89,7 +89,6 @@ export async function runTaskSplit<TWorktree extends IsolatedSplitWorktree>(args
   const specs = parseWorkSplitSpecs(source === '-' ? await args.readStdin() : await readFile(resolve(args.cwd, source), 'utf8'));
   const store = await ports.reconcileTarget(rawId);
   const parent = findItemOrThrow(store, rawId);
-  if (hasRegisteredFixedTests(parent)) throw new Error(fixedTestReplan(parent));
   const displayId = formatTaskDisplayId(parent.id);
   const decision = latestScopeDecision(parent);
   if (decision?.decision !== 'split' || decision.target.taskId !== parent.id || decision.target.ownerId !== parent.ownerId) {
