@@ -52,6 +52,21 @@ export interface LineRange {
   readonly end: number;
 }
 
+export interface FixedTestResult {
+  readonly path: string;
+  readonly sourceDigest: string;
+  readonly names: readonly string[];
+  readonly failed: readonly string[];
+  readonly exitCode: 0 | 1;
+  readonly stdoutDigest: string;
+  readonly stderrDigest: string;
+}
+
+export interface FixedTestPair {
+  readonly existing: FixedTestResult;
+  readonly requirement: FixedTestResult;
+}
+
 export interface ChangedScope {
   readonly baseRef: string;
   readonly baseSha: string;
