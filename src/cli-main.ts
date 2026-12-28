@@ -4016,8 +4016,7 @@ async function resolveExternalWorkBinding(
   const [repoCommon, wtCommon, symbolic] = await Promise.all([
     gitCommonDir(repoRoot),
     gitCommonDir(worktreePath),
-    tryResolveSymbolicRef(worktreePath, 'HEAD').then((sym) =>
-      sym === null ? '' : typeof sym === 'string' ? sym : execGit(worktreePath, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => '')),
+    symbolicHeadRef(worktreePath),
   ]);
   if (!await isSameDirectory(repoCommon, wtCommon)) {
     throw new Error(`Worktree belongs to a different repository: ${requestedWorktree}`);
@@ -4447,10 +4446,13 @@ function fixedTestPaths(args: Invocation, action: string): FixedTestPaths | unde
   return [existing, requirement];
 }
 
-function fixedTestConflict(item: WorkItem, registering: boolean): string | undefined {
+function reproConflict(item: WorkItem, registering: boolean): string | undefined {
   const displayId = formatTaskDisplayId(item.id);
+  if (item.stage !== 'created') {
+    return `Cannot reproduce ${displayId} in stage ${item.stage}. Reproduction is only legal in stage created.`;
+  }
   if (hasRegisteredFixedTests(item)) return `Fixed tests are already registered for ${displayId} and cannot be replaced.`;
-  if (registering && (item.kind !== 'change' || ('repro' in item && item.repro !== undefined))) {
+  if (registering && (item.kind !== 'change' || item.repro !== undefined)) {
     return `Cannot register fixed tests for ${displayId}. It must be a change task with no earlier base result.`;
   }
   return undefined;
@@ -4490,10 +4492,7 @@ async function workRepro(
   const preItem = findWorkItemOrThrow(preStore, rawId);
   const storedId = preItem.id;
   const displayId = formatTaskDisplayId(storedId);
-  if (preItem.stage !== 'created') {
-    return refuse(`Cannot reproduce ${displayId} in stage ${preItem.stage}. Reproduction is only legal in stage created.`);
-  }
-  const preConflict = fixedTestConflict(preItem, fixedPaths !== undefined);
+  const preConflict = reproConflict(preItem, fixedPaths !== undefined);
   if (preConflict !== undefined) return refuse(preConflict);
   if (preItem.kind === 'change' && !allowPass) {
     return refuse(`Cannot record a base command on change task ${displayId} without --accept-passing-base. Run svega task reproduce ${displayId} --accept-passing-base -- <command>.`);
@@ -4524,10 +4523,7 @@ async function workRepro(
   const token = randomUUID();
   const claimed = await updateWorkStore(state.storePath, (store) => {
     const current = findWorkItemOrThrow(store, storedId);
-    if (current.stage !== 'created') {
-      throw new Error(`Cannot reproduce ${displayId} in stage ${current.stage}. Reproduction is only legal in stage created.`);
-    }
-    const conflict = fixedTestConflict(current, fixedPaths !== undefined);
+    const conflict = reproConflict(current, fixedPaths !== undefined);
     if (conflict !== undefined) throw new Error(conflict);
     const now = new Date().toISOString();
     const updated = claimActiveRun(current, 'repro', process.pid, token, now);
@@ -4541,27 +4537,22 @@ async function workRepro(
   const scratchRoot = join(state.cacheRoot, 'scratch', `repro-${storedId}-${attempt}-${randomUUID().slice(0, 8)}`);
   try {
     await ensureDir(scratchRoot);
+    const { branch, baseSha } = claimed.binding;
     const assertRegistrationWorktree = async () => {
       if (fixedPaths === undefined) return;
-      const { branch, baseSha } = claimed.binding;
       await assertBoundWorktreeIdentity(validatedWorktree, branch, baseSha, displayId);
-      if (await tryIsWorktreeCleanAtHead(validatedWorktree) !== true
-        && (await execGit(validatedWorktree, ['status', '--porcelain', '--untracked-files=all'])).trim() !== '') {
+      if (await isWorktreeDirty(validatedWorktree)) {
         throw new Error(`Bound worktree for ${displayId} must stay clean while fixed tests are registered.`);
       }
     };
     await assertRegistrationWorktree();
-    const [currentHead, fastClean] = await Promise.all([
-      resolveCommit(validatedWorktree, 'HEAD').catch(() => ''),
-      tryIsWorktreeCleanAtHead(validatedWorktree),
-    ]);
-    const dirty = fastClean === true ? '' : fastClean === false ? 'dirty'
-      : await execGit(validatedWorktree, ['status', '--porcelain', '--untracked-files=all']).catch(() => 'dirty');
-    const isolated = fixedPaths !== undefined || currentHead !== claimed.binding.baseSha || dirty.trim().length > 0;
+    const currentHead = await resolveCommit(validatedWorktree, 'HEAD').catch(() => '');
+    const isolated = fixedPaths !== undefined || currentHead !== baseSha
+      || await isWorktreeDirty(validatedWorktree).catch(() => true);
 
     const runBase = async (cwd: string) => {
       const result = await runRepro(args, argv, {
-        cwd, timeoutMs, scratchRoot, baseSha: claimed.binding.baseSha, isolated,
+        cwd, timeoutMs, scratchRoot, baseSha, isolated,
       }, fixedPaths === undefined ? undefined : { paths: fixedPaths, policy });
       return { output: result, unreadable: claimed.kind === 'bug' && isUnreadableNodeFailure(result, cwd) };
     };
@@ -4571,7 +4562,7 @@ async function workRepro(
           state.repoCacheRoot,
           state.cacheRoot,
           `repro-${storedId}-${attempt}-${randomUUID().slice(0, 8)}`,
-          claimed.binding.baseSha,
+          baseSha,
           runBase,
         )
       : await runBase(validatedWorktree);
@@ -4659,7 +4650,7 @@ async function workRepro(
       const { existing, requirement } = fixedTests;
       lines.push(`Fixed tests registered: ${existing.names.length} existing passed; new requirement failed on the base: ${requirement.failed.join('; ')}`);
     } else if (output.run.isolated) {
-      lines.push(`Note: ran in a fresh detached worktree at ${claimed.binding.baseSha.slice(0, 7)}; install dependencies in the command if required.`);
+      lines.push(`Note: ran in a fresh detached worktree at ${baseSha.slice(0, 7)}; install dependencies in the command if required.`);
     }
     if (output.missingDependencyWarning) {
       lines.push('Warning: stderr matches a missing-dependency signature; the failure may not be the bug.');
@@ -4669,7 +4660,7 @@ async function workRepro(
     }
     const next = nextAction(
       updated,
-      { worktreeExists: true, branchHeadSha: currentHead || claimed.binding.baseSha, clean: true, remote: { available: true } },
+      { worktreeExists: true, branchHeadSha: currentHead || baseSha, clean: true, remote: { available: true } },
       { svegaRoot },
     );
     const nextLine = next.command ?? next.action;
@@ -4774,6 +4765,18 @@ function assertRedeclarable(item: WorkItem, identity: ReturnType<typeof declared
 
 class WorktreeSnapshotError extends Error {}
 
+async function symbolicHeadRef(worktreeRoot: string): Promise<string> {
+  const ref = await tryResolveSymbolicRef(worktreeRoot, 'HEAD');
+  if (ref === null) return '';
+  return ref ?? execGit(worktreeRoot, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => '');
+}
+
+async function isWorktreeDirty(worktreeRoot: string): Promise<boolean> {
+  const clean = await tryIsWorktreeCleanAtHead(worktreeRoot);
+  if (clean !== undefined) return !clean;
+  return (await execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all'])).trim() !== '';
+}
+
 async function assertBoundWorktreeIdentity(worktreeRoot: string, branch: string, headSha: string, displayId: string): Promise<void> {
   let branchRef: string;
   try {
@@ -4826,18 +4829,15 @@ async function workGate(args: Invocation, state: Awaited<ReturnType<typeof workS
   assertRedeclarable(preItem, identity);
 
   const worktreeRoot = realpathSync(preItem.binding.worktreeRoot);
-  const [branchRef, fastClean, headSha] = await Promise.all([
-    tryResolveSymbolicRef(worktreeRoot, 'HEAD').then((sym) =>
-      sym === null ? '' : typeof sym === 'string' ? sym : execGit(worktreeRoot, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => '')),
-    tryIsWorktreeCleanAtHead(worktreeRoot),
+  const [branchRef, dirty, headSha] = await Promise.all([
+    symbolicHeadRef(worktreeRoot),
+    isWorktreeDirty(worktreeRoot),
     resolveCommit(worktreeRoot, 'HEAD'),
   ]);
-  const dirty = fastClean === true ? '' : fastClean === false ? 'dirty'
-    : await execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all']);
   if (branchRef.trimEnd() !== `refs/heads/${preItem.binding.branch}`) {
     throw new Error(`Bound worktree for ${displayId} is not on branch ${preItem.binding.branch}.`);
   }
-  if (dirty.trim().length > 0) {
+  if (dirty) {
     throw new Error(`Bound worktree for ${displayId} has uncommitted changes. Commit them before running svega task run-checks ${displayId}.`);
   }
   if (headSha === preItem.binding.baseSha) {
@@ -5208,13 +5208,11 @@ async function workVerdict(args: Invocation, state: Awaited<ReturnType<typeof wo
   }
 
   const worktreeRoot = realpathSync(item.binding.worktreeRoot);
-  const [headSha, fastClean] = await Promise.all([
+  const [headSha, dirty] = await Promise.all([
     resolveCommit(worktreeRoot, 'HEAD'),
-    tryIsWorktreeCleanAtHead(worktreeRoot),
+    isWorktreeDirty(worktreeRoot),
   ]);
-  const dirty = fastClean === true ? '' : fastClean === false ? 'dirty'
-    : await execGit(worktreeRoot, ['status', '--porcelain', '--untracked-files=all']);
-  if (headSha !== item.gate.headSha || dirty.trim().length > 0) {
+  if (headSha !== item.gate.headSha || dirty) {
     throw new Error(`Checks are stale. Run svega task run-checks ${displayId}.`);
   }
 
@@ -5420,8 +5418,7 @@ async function assertExceptionTargetCurrent(
   const [topLevel, commonDir, branchRef, fastClean] = await Promise.all([
     gitWorktreeRoot(worktreeRoot).then((root) => realpathSync(root)),
     gitCommonDir(worktreeRoot),
-    tryResolveSymbolicRef(worktreeRoot, 'HEAD').then((sym) =>
-      sym === null ? '' : typeof sym === 'string' ? sym : execGit(worktreeRoot, ['symbolic-ref', '--quiet', 'HEAD']).catch(() => '')),
+    symbolicHeadRef(worktreeRoot),
     tryIsWorktreeCleanAtHead(worktreeRoot),
   ]);
   const dirty = fastClean === true ? ''
