@@ -640,6 +640,38 @@ function buildEnforcedZeroMap(budget: ModeBudget): Readonly<Partial<Record<CostM
   return out;
 }
 
+export interface FailureGate {
+  first?: { readonly reason: unknown };
+}
+
+export async function settleAll(pending: readonly Promise<unknown>[], gate: FailureGate = {}): Promise<void> {
+  await Promise.all(pending.map((operation) => operation.catch((reason: unknown) => {
+    gate.first ??= { reason };
+  })));
+  if (gate.first !== undefined) throw gate.first.reason;
+}
+
+export async function runDrained(
+  items: readonly number[],
+  concurrency: number,
+  prepare: (item: number, gate: FailureGate) => Promise<(() => Promise<void>) | undefined>,
+): Promise<void> {
+  const gate: FailureGate = {};
+  let nextSlot = 0;
+  await settleAll(Array.from({ length: concurrency }, async () => {
+    while (gate.first === undefined && nextSlot < items.length) {
+      const item = items[nextSlot++];
+      if (item === undefined) continue;
+      try {
+        const launch = await prepare(item, gate);
+        if (gate.first === undefined) await launch?.();
+      } catch (reason) {
+        gate.first ??= { reason };
+      }
+    }
+  }), gate);
+}
+
 const UNSUPPORTED_FUEL_READING: MetricReading = {
   kind: 'unsupported',
   reason: 'General cross-architecture deterministic CPU instruction metering is unsupported on V8',
@@ -701,7 +733,7 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
 
   const preloadPath = join(budgetDir, 'vega-budget-preload.mjs');
   const reporterPath = join(budgetDir, 'vega-budget-reporter.mjs');
-  await Promise.all([
+  await settleAll([
     writeFile(preloadPath, buildPreloadModuleSource(), { mode: 0o600 }),
     writeFile(reporterPath, buildReporterModuleSource(), { mode: 0o600 }),
   ]);
@@ -735,69 +767,65 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
   }
 
   const artifacts = new Array<UnitRunArtifact>(plannedUnits.length);
-  let cursor = 0;
-  await Promise.all(Array.from({ length: concurrency }, async () => {
-    while (cursor < scheduleOrder.length) {
-      const orderSlot = cursor++;
-      const idx = scheduleOrder[orderSlot];
-      if (idx === undefined) continue;
-      const target = plannedTargets[idx];
-      if (target === undefined) continue;
-      const { unit, runnablePath } = target;
-      const preloadLogPath = join(budgetDir, `unit-${idx}.preload.jsonl`);
-      const reporterLogPath = join(budgetDir, `unit-${idx}.reporter.jsonl`);
-      const unitCfgPath = join(budgetDir, `unit-${idx}.cfg.json`);
-      const repCfgPath = join(budgetDir, `unit-${idx}.rep.cfg.json`);
-      const unitEnforcedZero: Partial<Record<CostMetric, boolean>> = {};
-      for (const [metricKey, enabled] of Object.entries(enforcedZero)) {
-        if (enabled !== true) continue;
-        const typedMetric = metricKey as CostMetric;
-        if (activeBaseline === undefined || effectiveUnitMetricCeiling(activeBaseline, unit.path, typedMetric) === 0) {
-          unitEnforcedZero[typedMetric] = true;
-        }
+  await runDrained(scheduleOrder, concurrency, async (idx, gate) => {
+    const target = plannedTargets[idx];
+    if (target === undefined) return undefined;
+    const { unit, runnablePath } = target;
+    const preloadLogPath = join(budgetDir, `unit-${idx}.preload.jsonl`);
+    const reporterLogPath = join(budgetDir, `unit-${idx}.reporter.jsonl`);
+    const unitCfgPath = join(budgetDir, `unit-${idx}.cfg.json`);
+    const repCfgPath = join(budgetDir, `unit-${idx}.rep.cfg.json`);
+    const unitEnforcedZero: Partial<Record<CostMetric, boolean>> = {};
+    for (const [metricKey, enabled] of Object.entries(enforcedZero)) {
+      if (enabled !== true) continue;
+      const typedMetric = metricKey as CostMetric;
+      if (activeBaseline === undefined || effectiveUnitMetricCeiling(activeBaseline, unit.path, typedMetric) === 0) {
+        unitEnforcedZero[typedMetric] = true;
       }
-      await Promise.all([
-        writeFile(unitCfgPath, JSON.stringify({
-          nonce,
-          unitId: unit.path,
-          worktreeRoot,
-          preloadLogPath,
-          preloadUrl,
-          enforcedZero: unitEnforcedZero,
-        }), { mode: 0o600 }),
-        writeFile(repCfgPath, JSON.stringify({
-          nonce,
-          unitId: unit.path,
-        }), { mode: 0o600 }),
-      ]);
-
-      const filteredFlags = nodeArgs.filter((arg, i) => {
-        if (arg === '--test' || arg.startsWith('--test-reporter')) return false;
-        if (i > 0 && (nodeArgs[i - 1] === '--test-reporter' || nodeArgs[i - 1] === '--test-reporter-destination')) return false;
-        return true;
-      });
-
-      const childArgs = [
-        '--import',
+    }
+    await settleAll([
+      writeFile(unitCfgPath, JSON.stringify({
+        nonce,
+        unitId: unit.path,
+        worktreeRoot,
+        preloadLogPath,
         preloadUrl,
-        '--test',
-        '--experimental-test-isolation=none',
-        `--test-reporter=${stdoutReporter}`,
-        '--test-reporter-destination=stdout',
-        `--test-reporter=${pathToFileURL(reporterPath).href}`,
-        `--test-reporter-destination=${reporterLogPath}`,
-        ...filteredFlags,
-        runnablePath,
-      ];
+        enforcedZero: unitEnforcedZero,
+      }), { mode: 0o600 }),
+      writeFile(repCfgPath, JSON.stringify({
+        nonce,
+        unitId: unit.path,
+      }), { mode: 0o600 }),
+    ], gate);
 
-      const childEnv: NodeJS.ProcessEnv = {
-        ...env,
-        NODE_OPTIONS: undefined,
-        NODE_TEST_CONTEXT: undefined,
-        SVEGA_BUDGET_UNIT_CONFIG: unitCfgPath,
-        SVEGA_BUDGET_REPORTER_CONFIG: repCfgPath,
-      };
+    const filteredFlags = nodeArgs.filter((arg, i) => {
+      if (arg === '--test' || arg.startsWith('--test-reporter')) return false;
+      if (i > 0 && (nodeArgs[i - 1] === '--test-reporter' || nodeArgs[i - 1] === '--test-reporter-destination')) return false;
+      return true;
+    });
 
+    const childArgs = [
+      '--import',
+      preloadUrl,
+      '--test',
+      '--experimental-test-isolation=none',
+      `--test-reporter=${stdoutReporter}`,
+      '--test-reporter-destination=stdout',
+      `--test-reporter=${pathToFileURL(reporterPath).href}`,
+      `--test-reporter-destination=${reporterLogPath}`,
+      ...filteredFlags,
+      runnablePath,
+    ];
+
+    const childEnv: NodeJS.ProcessEnv = {
+      ...env,
+      NODE_OPTIONS: undefined,
+      NODE_TEST_CONTEXT: undefined,
+      SVEGA_BUDGET_UNIT_CONFIG: unitCfgPath,
+      SVEGA_BUDGET_REPORTER_CONFIG: repCfgPath,
+    };
+
+    return async () => {
       const res = await runSingleNodeChild(executable, childArgs, worktreeRoot, childEnv, timeoutMs);
       artifacts[idx] = {
         unit,
@@ -809,8 +837,8 @@ export async function observeNodeTestTree(input: ObservedNodeTreeInput): Promise
         stdout: res.stdout,
         stderr: res.stderr,
       };
-    }
-  }));
+    };
+  });
 
   const unitObservations: UnitBudgetObservation[] = [];
   const firstEffects: Record<string, TestBudgetFirstEffect[]> = {};
