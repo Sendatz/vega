@@ -3,8 +3,8 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { delimiter, dirname, join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { defaultVerdictLedgerPath, loadVerdictLedger, pendingRuleApprovalsPath } from './core/verdict-ledger.js';
-import { envWithoutGh, makeFixture } from './work-cli.test.fixture.js';
-import type { RepoFixture } from './work-cli.test.fixture.js';
+import { envWithoutGh, makeFixture } from './work-cli-git.test.fixture.js';
+import type { RepoFixture } from './work-cli-git.test.fixture.js';
 
 const obsoleteTest = "import test from 'node:test';\ntest('obsolete', () => {});\n";
 

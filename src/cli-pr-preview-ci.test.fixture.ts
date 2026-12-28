@@ -3,7 +3,7 @@ import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { recordedGh, requiredCiReply, type GhReply } from './cli-required-ci-reader.test.fixture.js';
-import { makeFixture } from './work-cli.test.fixture.js';
+import { makeFixture } from './work-cli-git.test.fixture.js';
 
 export const SPELLINGS = [['pr', 'check-merge'], ['land', 'check']] as const;
 const STALE = 'c'.repeat(40);

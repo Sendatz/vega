@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { keepTest, offlineEnv, readPending } from './cli-preapprove-rule-change.test.fixture.js';
 import { defaultVerdictLedgerPath, loadVerdictLedger, pendingRuleApprovalsPath } from './core/verdict-ledger.js';
-import { makeFixture } from './work-cli.test.fixture.js';
+import { makeFixture } from './work-cli-git.test.fixture.js';
 
 test('linked task: fresh content invalidates stale rule-change approval and passes once re-approved', async (t) => {
   const fx = makeFixture(t, {

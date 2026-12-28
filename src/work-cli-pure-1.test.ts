@@ -4,7 +4,7 @@ import { join, delimiter } from 'node:path';
 import test from 'node:test';
 import { defaultWorkStorePath } from './core/work.js';
 import { lastNonEmptyLine, makeFakeGhDir } from './work-cli-ext.test.fixture.js';
-import { envWithoutGh, makeFixture } from './work-cli.test.fixture.js';
+import { envWithoutGh, makeFixture } from './work-cli-git.test.fixture.js';
 
 test('canonical task lifecycle: add, reproduce, run-checks, record-review, check-merge --stacked, merge --stacked refusal, merge, and offline merge', async (t) => {
   const fx = makeFixture(t, { 'search.js': 'export const empty = null;\n' });

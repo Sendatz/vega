@@ -6,7 +6,7 @@ import { inProcessCliWorkExecutor } from './cli-test-runner.test.fixture.js';
 import { tryCommitAllLooseSync } from './core/git.js';
 import { defaultWorkStorePath } from './core/work.js';
 import { immediateWorkExecResult, markImmediateWorkExecutor, type WorkExecutor } from './runners/work.js';
-import { makeFixture, type RepoFixture } from './work-cli.test.fixture.js';
+import { makeFixture, type RepoFixture } from './work-cli-git.test.fixture.js';
 
 export type GhBehavior = 'batch' | 'fail' | 'change' | 'unreachable' | 'mismatched' | 'partial'
   | 'logged-out' | 'no-remote' | 'non-github' | 'repo-partial' | 'repo-malformed' | 'malformed' | 'hanging';
