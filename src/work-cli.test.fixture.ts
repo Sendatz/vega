@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync }
 import { delimiter, join, dirname } from 'node:path';
 import type test from 'node:test';
 import { resolveCacheRoot, resolveRepoStateDir } from './core/cache.js';
-import { tryExecFixtureGitSync as tryExecGitSyncInProcess } from './core/git-paths.test.fixture.js';
+import { tryExecGitSyncInProcess } from './core/git.js';
 import { initCommittedGitRepo, runCliInProcess } from './cli-test-runner.test.fixture.js';
 import { cachedRealGitPath } from './host-tools.test.fixture.js';
 import type { WorkExecutor } from './runners/work.js';
@@ -30,6 +30,7 @@ export interface RepoFixture {
 export function makeFixture(
   t: test.TestContext,
   files: Record<string, string> = { 'app.txt': 'v1\n' },
+  executor: typeof tryExecGitSyncInProcess = tryExecGitSyncInProcess,
 ): RepoFixture {
   const cacheRoot = resolveCacheRoot();
   mkdirSync(cacheRoot, { recursive: true });
@@ -58,7 +59,7 @@ export function makeFixture(
   initCommittedGitRepo(repo, files, 'init');
 
   const git = (cwd: string, ...args: string[]) => {
-    const fast = tryExecGitSyncInProcess(cwd, args, baseEnv);
+    const fast = executor(cwd, args, baseEnv);
     if (fast !== undefined) return fast.trim();
     return execFileSync('git', args, { cwd, env: baseEnv, encoding: 'utf8' }).trim();
   };

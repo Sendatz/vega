@@ -6,7 +6,7 @@ import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
 import { exceptionTargetId } from './core/task-exception-target.js';
 import { applyGate, defaultWorkStorePath, loadWorkStore, updateWorkStore } from './core/work.js';
 import type { ExceptionTarget, WorkItem } from './types.js';
-import { makeFixture } from './work-cli.test.fixture.js';
+import { makeFixture } from './work-cli-git.test.fixture.js';
 
 export const ROOT_KEY = 'synthetic-root-key';
 const EXPIRES = '2099-01-01T00:00:00Z';

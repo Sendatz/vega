@@ -4,7 +4,7 @@ import test from 'node:test';
 import { keepTest, offlineEnv } from './cli-preapprove-rule-change.test.fixture.js';
 import { defaultVerdictLedgerPath, pendingRuleApprovalsPath } from './core/verdict-ledger.js';
 import { defaultWorkStorePath } from './core/work.js';
-import { makeFixture } from './work-cli.test.fixture.js';
+import { makeFixture } from './work-cli-git.test.fixture.js';
 
 test('linked task: owner comes from the task and a rejected change stays rejected after approval', async (t) => {
   const fx = makeFixture(t, {

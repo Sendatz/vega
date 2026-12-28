@@ -6,7 +6,7 @@ import { join, delimiter } from 'node:path';
 
 import test from 'node:test';
 
-import { makeFixture } from './work-cli.test.fixture.js';
+import { makeFixture } from './work-cli-git.test.fixture.js';
 
 import { makeFakeGhDir } from './work-cli-ext.test.fixture.js';
 
