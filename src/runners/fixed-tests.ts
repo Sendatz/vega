@@ -34,10 +34,18 @@ interface Script {
 
 export class FixedTestError extends Error {}
 
-function failure(role: Role, error: unknown): FixedTestError {
-  if (error instanceof FixedTestError) return error;
-  const detail = error instanceof Error ? error.message : String(error);
-  return new FixedTestError(`The ${role} test could not run: ${detail}`, { cause: error });
+function refusal(role: Role, reason: string): FixedTestError {
+  return new FixedTestError(`The ${role} test ${reason}.`);
+}
+
+async function attempt<T>(role: Role, action: () => T | Promise<T>): Promise<T> {
+  try {
+    return await action();
+  } catch (error) {
+    if (error instanceof FixedTestError) throw error;
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new FixedTestError(`The ${role} test could not run: ${detail}`, { cause: error });
+  }
 }
 
 function digestSource(path: string): string | undefined {
@@ -59,74 +67,67 @@ function isInGitWorktree(path: string): boolean {
 }
 
 function prepare(role: Role, path: string, options: FixedTestOptions): Script {
-  const refuse = (reason: string) => new FixedTestError(`The ${role} test ${reason}.`);
-  try {
-    if (resolve(path) !== path || !path.endsWith('.cjs') || /[\p{Cc}*?[\]{}]/u.test(path)) {
-      throw refuse('must be one absolute, canonical .cjs path without wildcards');
-    }
-    const sourceDigest = digestSource(path);
-    if (sourceDigest === undefined) {
-      throw refuse(`must be a readable, unlinked regular file of 1 to ${MAX_SOURCE_BYTES} bytes at its canonical path`);
-    }
-    if (isInGitWorktree(path) || isInside(realpathSync.native(options.cwd), path)) {
-      throw refuse('must be outside every Git worktree and the checkout');
-    }
-    const recorded = options.recorded?.[role];
-    if (recorded !== undefined && (recorded.path !== path || recorded.sourceDigest !== sourceDigest)) {
-      throw refuse('changed since the base run');
-    }
-    const argv = [process.execPath, '--permission', '--allow-fs-read=.', '--test-reporter=tap', path];
-    const verdict = checkReproCommandGuard(argv, options.policy);
-    if (verdict.action === 'block') throw refuse(`command is blocked (${verdict.ruleId ?? 'policy'}): ${verdict.reason}`);
-    return { role, path, sourceDigest, argv };
-  } catch (error) {
-    throw failure(role, error);
+  if (resolve(path) !== path || !path.endsWith('.cjs') || /[\p{Cc}*?[\]{}]/u.test(path)) {
+    throw refusal(role, 'must be one absolute, canonical .cjs path without wildcards');
   }
+  const sourceDigest = digestSource(path);
+  if (sourceDigest === undefined) {
+    throw refusal(role, `must be a readable, unlinked regular file of 1 to ${MAX_SOURCE_BYTES} bytes at its canonical path`);
+  }
+  if (isInGitWorktree(path) || isInside(realpathSync.native(options.cwd), path)) {
+    throw refusal(role, 'must be outside every Git worktree and the checkout');
+  }
+  const recorded = options.recorded?.[role];
+  if (recorded !== undefined && (recorded.path !== path || recorded.sourceDigest !== sourceDigest)) {
+    throw refusal(role, 'changed since the base run');
+  }
+  const argv = [process.execPath, '--permission', '--allow-fs-read=.', '--test-reporter=tap', path];
+  const verdict = checkReproCommandGuard(argv, options.policy);
+  if (verdict.action === 'block') {
+    throw refusal(role, `command is blocked (${verdict.ruleId ?? 'policy'}): ${verdict.reason}`);
+  }
+  return { role, path, sourceDigest, argv };
 }
 
 function assertUnchanged(scripts: readonly Script[]): void {
   for (const { role, path, sourceDigest } of scripts) {
-    if (digestSource(path) !== sourceDigest) throw new FixedTestError(`The ${role} test source changed during the run.`);
+    if (digestSource(path) !== sourceDigest) throw refusal(role, 'source changed during the run');
   }
 }
 
 function readResult(script: Script, output: ReproCommandOutput, options: FixedTestOptions): FixedTestResult {
   const { role, path, sourceDigest } = script;
-  const { run } = output;
-  const refuse = (reason: string) => new FixedTestError(`The ${role} test ${reason}.`);
-  if (run.timedOut) throw refuse('timed out');
-  if (typeof run.signal === 'string') throw refuse(`was stopped by ${run.signal}`);
-  if (output.stdoutTruncated || output.stderrTruncated) throw refuse('printed too much output');
-  const { exitCode } = run;
+  const { exitCode, signal, timedOut, stdoutDigest, stderrDigest } = output.run;
+  if (timedOut) throw refusal(role, 'timed out');
+  if (typeof signal === 'string') throw refusal(role, `was stopped by ${signal}`);
+  if (output.stdoutTruncated || output.stderrTruncated) throw refusal(role, 'printed too much output');
   const namesFile = workspaceFiles({ cwd: options.cwd, root: options.cwd });
   const inventory = fixedTapInventory(output.stdout.toString('utf8'), output.execution, namesFile, exitCode);
   if (inventory === undefined || (exitCode !== 0 && exitCode !== 1)) {
-    throw refuse(`did not produce a complete report of passing cases and assertion failures (exit ${exitCode})`);
+    throw refusal(role, `did not produce a complete report of passing cases and assertion failures (exit ${exitCode})`);
   }
   const stage = options.recorded === undefined ? 'base' : 'head';
   const mustFail = stage === 'base' && role === 'requirement';
-  if (mustFail && inventory.failed.length === 0) throw refuse('must fail at least one assertion on the base');
+  if (mustFail && inventory.failed.length === 0) throw refusal(role, 'must fail at least one assertion on the base');
   if (!mustFail && inventory.failed.length > 0) {
-    throw refuse(`failed on the ${stage}: ${inventory.failed.slice(0, 3).join('; ').slice(0, 300)}`);
+    throw refusal(role, `failed on the ${stage}: ${inventory.failed.slice(0, 3).join('; ').slice(0, 300)}`);
   }
-  return { path, sourceDigest, ...inventory, exitCode, stdoutDigest: run.stdoutDigest, stderrDigest: run.stderrDigest };
+  return { path, sourceDigest, ...inventory, exitCode, stdoutDigest, stderrDigest };
 }
 
 async function runScript(script: Script, scripts: readonly Script[], options: FixedTestOptions) {
-  const { cwd, timeoutMs, scratchRoot, baseSha, isolated, executor = defaultWorkExecutor } = options;
-  try {
-    const output = await runReproCommand({
-      argv: script.argv, cwd, env: {}, timeoutMs, scratchRoot, baseSha, isolated,
-      executor: (command, args, settings) => {
-        assertUnchanged(scripts);
-        return executor(command, args, settings);
-      },
-    });
-    assertUnchanged(scripts);
-    return { output, result: readResult(script, output, options) };
-  } catch (error) {
-    throw failure(script.role, error);
-  }
+  const { executor = defaultWorkExecutor } = options;
+  const output = await runReproCommand({
+    ...options,
+    argv: script.argv,
+    env: {},
+    executor: (command, args, settings) => {
+      assertUnchanged(scripts);
+      return executor(command, args, settings);
+    },
+  });
+  assertUnchanged(scripts);
+  return { output, result: readResult(script, output, options) };
 }
 
 export async function runFixedTests(
@@ -137,14 +138,14 @@ export async function runFixedTests(
   if (recorded !== undefined && !isFixedTestPair(recorded, 'base')) {
     throw new FixedTestError('The recorded base result is not a valid fixed test pair.');
   }
-  const existing = prepare('existing', paths[0], options);
-  const requirement = prepare('requirement', paths[1], options);
+  const existing = await attempt('existing', () => prepare('existing', paths[0], options));
+  const requirement = await attempt('requirement', () => prepare('requirement', paths[1], options));
   if (existing.path === requirement.path || existing.sourceDigest === requirement.sourceDigest) {
     throw new FixedTestError('The existing and requirement tests must be different files with different sources.');
   }
   const scripts = [existing, requirement];
-  const first = await runScript(existing, scripts, options);
-  const second = await runScript(requirement, scripts, options);
+  const first = await attempt('existing', () => runScript(existing, scripts, options));
+  const second = await attempt('requirement', () => runScript(requirement, scripts, options));
   const fixedTests = { existing: first.result, requirement: second.result };
   if (!isFixedTestPair(fixedTests, recorded === undefined ? 'base' : 'head')) {
     throw new FixedTestError('The existing and requirement tests must report valid, distinct case names.');
@@ -152,5 +153,5 @@ export async function runFixedTests(
   if (recorded !== undefined && !sameFixedTests(recorded, fixedTests)) {
     throw new FixedTestError('The reported test cases differ from the base run.');
   }
-  return { ...second.output, run: { ...second.output.run, fixedTests } };
+  return { ...first.output, run: { ...first.output.run, fixedTests } };
 }

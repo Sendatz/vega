@@ -99,14 +99,14 @@ async function rejects(result: Promise<unknown>, pattern: RegExp): Promise<void>
 test('runFixedTests binds both sources and reports on the base and the head', async (t) => {
   const { checkout, paths, calls, run } = await setup(t);
   const base = await run();
-  assert.deepEqual(calls.map(({ argv }) => argv), paths.map((path) => [
+  const commands = paths.map((path) => [
     process.execPath, '--permission', '--allow-fs-read=.', '--test-reporter=tap', path,
-  ]));
+  ]);
+  assert.deepEqual(calls.map(({ argv }) => argv), commands);
   for (const { cwd, env } of calls) {
     assert.equal(cwd, checkout);
     assert.deepEqual(Object.keys(env).sort(), ['TMPDIR', 'XDG_CACHE_HOME']);
   }
-  assert.equal(base.run.exitCode, 1);
   assert.deepEqual(base.run.fixedTests, {
     existing: {
       path: paths[0], sourceDigest: sha256(sources.existing), names: cases.existing, failed: [], exitCode: 0,
@@ -118,7 +118,17 @@ test('runFixedTests binds both sources and reports on the base and the head', as
     },
   });
   const head = await run(green, { recorded: base.run.fixedTests });
-  assert.equal(head.run.exitCode, 0);
+  assert.deepEqual(calls.map(({ argv }) => argv), commands);
+  const existingReport = tap(cases.existing, []);
+  for (const { run: outer, stdout } of [base, head]) {
+    assert.deepEqual(outer.command, commands[0]);
+    assert.equal(outer.exitCode, 0);
+    assert.equal(stdout.toString('utf8'), existingReport);
+    assert.equal(outer.stdoutDigest, sha256(existingReport));
+  }
+  assert.deepEqual(head.run.fixedTests.existing, base.run.fixedTests.existing);
+  assert.equal(head.run.fixedTests.requirement.exitCode, 0);
+  assert.equal(head.run.fixedTests.requirement.stdoutDigest, sha256(tap(cases.requirement, [])));
   assert.deepEqual(head.run.fixedTests.requirement.failed, []);
 });
 
