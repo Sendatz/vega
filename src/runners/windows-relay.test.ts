@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
+import { spawnOwned } from './bounded-windows.js';
 import { createFrameReader, encodeFrame, encodeRequest, type RelayRequest } from './windows-frames.js';
 import { relaySpawnOptions, serveRelay } from './windows-relay.js';
 
@@ -142,6 +143,30 @@ test('a broken pipe stops the relay without a result', () => {
     source.emit('error', new Error('broken'));
     assert.deepEqual(relay.stops, [1]);
     assert.deepEqual(relay.frames(), [{ type: 'ready' }]);
+  }
+});
+
+test('the Windows bridge carries ignored standard input to the launched command only when requested', () => {
+  for (const options of [{}, { stdin: 'ignore' }] as const) {
+    const relay = start();
+    const destroy = (): void => undefined;
+    const supervisor = Object.assign(new EventEmitter(), {
+      stdin: Object.assign(new EventEmitter(), {
+        destroy,
+        write: (text: string): boolean => relay.input.emit('data', Buffer.from(text)),
+      }),
+      stdout: Object.assign(new EventEmitter(), { destroy }),
+      kill: (): boolean => true,
+      unref: (): void => undefined,
+    });
+    const child = spawnOwned({ ...request, ...options }, () => ({ child: supervisor, retireScratch: () => undefined }), {});
+    supervisor.stdout.emit('data', Buffer.from(encodeFrame({ type: 'ready' })));
+    const [launched] = relay.launched;
+    assert.ok(launched);
+    const ignored = 'stdin' in options;
+    assert.equal('stdin' in launched, ignored);
+    assert.deepEqual(relaySpawnOptions(launched).stdio, ignored ? ['ignore', 'pipe', 'pipe'] : undefined);
+    assert.equal(child.stdin, supervisor.stdin);
   }
 });
 

@@ -107,6 +107,10 @@ test('a request keeps its exact options and is accepted only once', () => {
   assert.throws(() => reader.push(wire), rejected);
   assert.throws(() => createRequestReader().push(Buffer.concat([wire, wire])), rejected);
 
+  const ignoring = { ...request, stdin: 'ignore' as const };
+  assert.deepEqual(createRequestReader().push(Buffer.from(encodeRequest(ignoring))), ignoring);
+  assert.equal(encodeRequest({ ...request, stdin: undefined }), encodeRequest(request));
+
   const shell = createRequestReader().push(Buffer.from(encodeRequest({ command: 'echo hi', cwd: '.', env: {} })));
   assert.equal(shell?.command, 'echo hi');
   assert.equal(shell?.args, undefined);
@@ -118,6 +122,7 @@ test('an invalid request is rejected without repeating its content', () => {
     'private-value\n', raw([]), raw({ ...valid, command: 1 }), raw({ ...valid, cwd: undefined }),
     raw({ ...valid, args: 'one' }), raw({ ...valid, args: [1] }), raw({ ...valid, env: { KEY: 1 } }),
     raw({ ...valid, windowsVerbatimArguments: 'yes' }), raw({ ...valid, detached: true }),
+    ...['pipe', 'inherit', '', null, true, 0, ['ignore']].map((stdin) => raw({ ...valid, stdin })),
   ];
   for (const request of requests) {
     assert.throws(() => createRequestReader().push(Buffer.from(request)), rejected);

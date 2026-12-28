@@ -10,6 +10,7 @@ export interface BoundedCommand {
   readonly timeoutMs: number;
   readonly maxBuffer: number;
   readonly windowsVerbatimArguments?: boolean;
+  readonly stdin?: 'ignore';
 }
 
 export type StopReason = 'timeout' | 'overflow' | 'interrupt' | 'signal' | 'output' | 'launch';
@@ -52,9 +53,10 @@ const systemHost: BoundedHost = {
   spawn: (request) => {
     if (spawnOwned !== undefined) return spawnOwned(request);
     if (!onWindows) throw new Error('The command owner is not loaded');
-    const { command, args, cwd, env, windowsVerbatimArguments = false } = request;
+    const { command, args, cwd, env, windowsVerbatimArguments = false, stdin } = request;
     return spawn(command, [...(args ?? [])], {
       cwd, env, windowsVerbatimArguments, windowsHide: true, shell: args === undefined,
+      stdio: stdin === 'ignore' ? ['ignore', 'pipe', 'pipe'] : 'pipe',
     });
   },
   after: (ms, run) => {

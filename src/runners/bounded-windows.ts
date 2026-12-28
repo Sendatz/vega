@@ -57,12 +57,12 @@ function outputOf(source: Pipe | null | undefined) {
 }
 
 export function spawnOwned(
-  { command, args, cwd, env, windowsVerbatimArguments }: RelayRequest,
+  { command, args, cwd, env, windowsVerbatimArguments, stdin }: RelayRequest,
   launch: () => OwnedJob = startWindowsJob,
   hostEnv: NodeJS.ProcessEnv = process.env,
 ) {
   const request = encodeRequest({
-    command, args, cwd: resolve(cwd), env: commandEnv(env, hostEnv), windowsVerbatimArguments,
+    command, args, cwd: resolve(cwd), env: commandEnv(env, hostEnv), windowsVerbatimArguments, stdin,
   });
   const { child: supervisor, retireScratch } = startJob(launch);
   const reader = createFrameReader();

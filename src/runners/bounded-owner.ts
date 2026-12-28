@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, type SpawnOptions } from 'node:child_process';
 import type { EventEmitter } from 'node:events';
 import { closeSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +8,7 @@ export interface CommandRequest {
   readonly args?: readonly string[] | undefined;
   readonly cwd: string;
   readonly env: NodeJS.ProcessEnv;
+  readonly stdin?: 'ignore' | undefined;
 }
 
 export type CommandReport =
@@ -24,6 +25,10 @@ export interface OwnerHost {
 }
 
 const GROUP_SIGNALS = ['SIGHUP', 'SIGINT', 'SIGQUIT', 'SIGTERM', 'SIGALRM', 'SIGUSR1', 'SIGUSR2'] as const;
+
+export function commandSpawnOptions({ args, cwd, env, stdin }: CommandRequest): SpawnOptions {
+  return { cwd, env, shell: args === undefined, stdio: [stdin === 'ignore' ? 'ignore' : 'inherit', 3, 4] };
+}
 
 export function ownCommand(host: OwnerHost): void {
   const { control } = host;
@@ -64,9 +69,7 @@ export function ownCommand(host: OwnerHost): void {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   ownCommand({
     control: process,
-    spawn: ({ command, args, cwd, env }) => spawn(command, [...(args ?? [])], {
-      cwd, env, shell: args === undefined, stdio: ['inherit', 3, 4],
-    }),
+    spawn: (request) => spawn(request.command, [...(request.args ?? [])], commandSpawnOptions(request)),
     releaseOutput: () => {
       closeSync(3);
       closeSync(4);

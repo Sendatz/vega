@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import test from 'node:test';
-import { ownCommand, type CommandRequest } from './bounded-owner.js';
+import { commandSpawnOptions, ownCommand, type CommandRequest } from './bounded-owner.js';
 
 const request: CommandRequest = { command: 'tool', args: ['one'], cwd: '/work', env: { KEY: 'value' } };
 
@@ -36,6 +36,17 @@ test('the owner reports the command result and keeps its group until the host di
   assert.deepEqual(events.splice(0), [{ code: 7, signal: null }]);
   control.emit('disconnect');
   assert.deepEqual(events, ['kill']);
+});
+
+test('the owned command inherits standard input unless it asks to ignore it', () => {
+  const { cwd, env } = request;
+  assert.deepEqual(commandSpawnOptions(request), { cwd, env, shell: false, stdio: ['inherit', 3, 4] });
+  assert.deepEqual(commandSpawnOptions({ ...request, stdin: 'ignore' }), {
+    cwd, env, shell: false, stdio: ['ignore', 3, 4],
+  });
+  assert.deepEqual(commandSpawnOptions({ command: 'echo hi', cwd, env, stdin: 'ignore' }), {
+    cwd, env, shell: true, stdio: ['ignore', 3, 4],
+  });
 });
 
 test('a host that disconnects before or during the command reclaims the group', () => {
