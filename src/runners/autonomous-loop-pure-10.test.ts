@@ -2,10 +2,9 @@ import assert from 'node:assert/strict';
 import { mkdir, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test, { after, before } from 'node:test';
-import { checkOutLinkCommit } from '../cli-test-runner.test.fixture.js';
+import { checkOutLinkCommit, hermeticGitEnv } from '../cli-test-runner.test.fixture.js';
 import { loadExtensionsConfig, resolveRepoExtensions } from '../core/extensions.js';
-import { execFixtureGit } from '../core/git-setup.test.fixture.js';
-import { execGit } from '../core/git.js';
+import { execGit, tryExecGitSyncInProcess } from '../core/git.js';
 import { mergePolicyPacks } from '../core/policy-pack.js';
 import { prepareMission, runMission } from './mission.js';
 import {
@@ -22,7 +21,9 @@ test('reports required mission procedures missing when their files are unavailab
   const outside = join(cacheRoot, 'outside.md');
   await mkdir(packDir, { recursive: true });
   await writeFile(outside, 'Content outside both procedure roots.\n');
-  execFixtureGit(repoRoot, ['config', 'core.symlinks', 'true']);
+  assert.equal(tryExecGitSyncInProcess(repoRoot, ['config', 'core.symlinks', 'true'], {
+    PATH: process.env.PATH ?? process.env.Path, ...hermeticGitEnv,
+  }), '');
   await symlink(outside, join(repoRoot, 'BUILD.md'));
   await symlink('..', join(packDir, 'redirect'));
   await execGit(repoRoot, ['add', 'BUILD.md']);
