@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { after, before } from 'node:test';
-import { hermeticGitEnv, initCommittedGitRepo } from '../cli-test-runner.test.fixture.js';
+import { hermeticGitEnv, initCommittedGitRepo } from '../git-repo.test.fixture.js';
 import type { AgentRoutingConfig } from '../core/agent-router.js';
 import { withAmbientEnv } from '../core/signing-env.js';
 import { prepareMission, type PreparedMissionRun } from './mission.js';

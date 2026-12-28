@@ -7,7 +7,7 @@ import test from 'node:test';
 import { deflateSync } from 'node:zlib';
 import { runCliLanding, type CliLandingInput } from './cli-landing-admission.js';
 import { checkReviewedCandidate } from './cli-features.js';
-import { initEmptyMainGitRepo } from './cli-test-runner.test.fixture.js';
+import { initEmptyMainGitRepo } from './git-repo.test.fixture.js';
 import { ensureDir, resolveCacheRoot } from './core/cache.js';
 import { candidateVerdict } from './core/candidate-verdict.js';
 import type { EvaluatedTrunkImpact, LandingExecutor } from './core/landing.js';

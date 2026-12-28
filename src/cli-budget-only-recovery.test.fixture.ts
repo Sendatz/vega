@@ -7,7 +7,7 @@ import {
   checkReviewedCandidate, issueReviewedCandidate, type FeaturePatch, type TestBudgetCandidatePolicy,
 } from './cli-features.js';
 import { runCliLanding } from './cli-landing-admission.js';
-import { hermeticGitEnv, initCommittedGitRepo } from './cli-test-runner.test.fixture.js';
+import { hermeticGitEnv, initCommittedGitRepo } from './git-repo.test.fixture.js';
 import { recordAutomationHold, resolveAutomationHold } from './core/automation-hold.js';
 import { tryCommitAllLooseSync, tryResolveLooseHeadSync } from './core/git.js';
 import type { LandingExecutor } from './core/landing.js';

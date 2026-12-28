@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test, { type TestContext } from 'node:test';
-import { initCommittedGitRepo } from '../cli-test-runner.test.fixture.js';
+import { initCommittedGitRepo } from '../git-repo.test.fixture.js';
 import { tryResolveLooseHeadSync } from '../core/git.js';
 import type { ModeBudget, TestBudgetPlan } from '../types.js';
 import { runGenericTest } from './generic.js';

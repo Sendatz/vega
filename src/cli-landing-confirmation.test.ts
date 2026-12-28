@@ -8,7 +8,7 @@ import test from 'node:test';
 import { deflateSync } from 'node:zlib';
 import { checkReviewedCandidate } from './cli-features.js';
 import { prepareLandingConfirmation } from './cli-landing-confirmation.js';
-import { initEmptyMainGitRepo } from './cli-test-runner.test.fixture.js';
+import { initEmptyMainGitRepo } from './git-repo.test.fixture.js';
 import { executeReviewedLanding, type EvaluatedTrunkImpact, type LandingExecutor } from './core/landing.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 
