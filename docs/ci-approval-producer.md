@@ -55,7 +55,7 @@ Check `producer.workflowPath`, `eventName`, `workflowRef`, `runId`, `runAttempt`
 
 ## How CI and release enforce approval
 
-The [approval requirement](../.github/workflows/ci-approval-required.yml) runs only through `workflow_call`. Both callers pin `Sendatz/vega/.github/workflows/ci-approval-required.yml@5ac9b7945df889551aa21c1dc5b024c485b1734b` with `actions: read` and `contents: read`. It accepts no caller inputs or secrets. GitHub supplies the event, repository, revision, and read-only token.
+The [approval requirement](../.github/workflows/ci-approval-required.yml) runs only through `workflow_call`. Both callers pin `Sendatz/vega/.github/workflows/ci-approval-required.yml@3014372026d5aae7eb743623982e87482d41ddb8` with `actions: read` and `contents: read`. It accepts no caller inputs or secrets. GitHub supplies the event, repository, revision, and read-only token.
 
 The job checks the reusable workflow's repository, file path, and commit SHA before checkout. It loads the scripts from `job.workflow_repository` at `job.workflow_sha` into `enforcement`. These [job context fields](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#job-context) identify the workflow defining the job. They are unavailable on GitHub Enterprise Server, where validation fails. The job checks out `github.sha` separately into `candidate`. Neither checkout persists credentials. The scripts read candidate files as data without installing dependencies or executing candidate code.
 

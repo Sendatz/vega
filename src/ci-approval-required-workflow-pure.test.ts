@@ -94,7 +94,7 @@ test('callers pin approval and fail before checkout', () => {
   for (const caller of ['ci', 'release']) {
     assert.equal(job(caller, 'approval'), [
       'approval:',
-      `    uses: ${repository}/${file}@5ac9b7945df889551aa21c1dc5b024c485b1734b`,
+      `    uses: ${repository}/${file}@3014372026d5aae7eb743623982e87482d41ddb8`,
       '    permissions:',
       '      actions: read',
       '      contents: read',
