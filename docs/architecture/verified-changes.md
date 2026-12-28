@@ -140,7 +140,16 @@ Builds that use the [common unattended decision](../../src/core/unattended.ts) r
 `no-required-features`, even when its budget receipt is valid, at `SVEGA_AUDIT_PERCENT` 0 or 100.
 Older builds can report it eligible. Keep unattended writes off on those builds.
 
-A shadow comparison of 18 cases found three that change from eligible to refused. The other 15 were already ineligible or refused.
+To see which behavior your build has, run `svega pr check-features --pr <n> --mode shadow` on a candidate with a current
+budget proof and no mapped feature. A decision that lists `no-required-features` comes from the common decision.
+If it does not, or you have not checked, use [attended operations](#merge-attended-instead) until you upgrade.
+
+A shadow comparison of 18 cases kept the same validity in all 18. Three changed from eligible to refused.
+The other 15 stayed ineligible or refused, though reasons can differ. Eight of the 18 decisions now list `no-required-features`.
+
+The three were eligible before only when sampling did not select them, for example at audit 0. An unset
+`SVEGA_AUDIT_PERCENT` also counts as 0 for a budget-only candidate if `SVEGA_UNATTENDED_FEATURES` is unset too.
+Sampling can only restrict eligibility further.
 
 | Budget-only case | Before | With the common decision |
 | --- | --- | --- |
@@ -171,6 +180,7 @@ svega pr merge --pr <n>
 4. Issue fresh independent review and proof under the final policy and settings. Recheck holds and required CI before resuming.
 
 After a `*` or `@release` hold is resolved, run `svega pr verify-features` again before an unattended request.
+With feature coverage, resolving a hold on any mapped feature, including a required one, also retires the proof.
 `svega pr verify-budget` does not replace that run. Attended merges accept either receipt.
 
 See the [admission code](../../src/cli-features.ts) and [budget-only sampling test](../../src/cli-budget-only-sampling.test.ts).
