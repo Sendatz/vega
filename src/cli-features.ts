@@ -5,11 +5,10 @@ import { decideReviewedCandidate } from './cli-feature-decision.js';
 import { assertReviewedFeaturePatch, type ReviewedFeaturePatch } from './cli-feature-patch.js';
 import { verifierCredentials } from './cli-feature-reviewer.js';
 import { unattendedDeployment, unattendedDigest, type UnattendedDeployment } from './cli-feature-settings.js';
-import { listAutomationHolds, readAutomationHoldSnapshot } from './core/automation-hold.js';
+import { readAutomationHoldSnapshot } from './core/automation-hold.js';
 import { budgetRecoveryDigest, recoveryPolicyDigest } from './core/recovery-policy.js';
 import { computeConfigHash } from './core/trust.js';
 import { assessPatchRisk } from './cli-patch-risk.js';
-import { createHash } from 'node:crypto';
 import type { ResolvedPolicySet, VerdictRecord } from './types.js';
 import { testedTreeChanged } from './runners/feature-tree-state.js';
 import { checkCandidateTestBudget, issueCandidateTestBudget, type CandidateTestBudgetOptions } from './runners/test-budget-candidate.js';
@@ -139,31 +138,6 @@ export async function issueReviewedCandidate(
   };
 }
 
-function decideBudgetOnlyEligibility(input: {
-  readonly risk: Awaited<ReturnType<typeof assessPatchRisk>>;
-  readonly verified: boolean;
-  readonly heldFeatures: readonly string[];
-  readonly candidateTreeSha: string;
-  readonly samplePercent: number;
-}): { readonly eligible: boolean; readonly reasons: readonly string[] } {
-  const reasons: string[] = [];
-  if (input.risk.tier !== 'low') reasons.push('risk-not-low');
-  if (input.risk.decision !== 'auto-merge') reasons.push('risk-not-auto-merge');
-  if (!input.verified) reasons.push('evidence-unverified');
-  if (input.heldFeatures.includes('*')) reasons.push('feature-held');
-  if (input.heldFeatures.includes('@release')) reasons.push('release-held');
-  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(input.candidateTreeSha) || /^0+$/.test(input.candidateTreeSha)) {
-    reasons.push('invalid-tree-sha');
-  }
-  if (!Number.isInteger(input.samplePercent) || input.samplePercent < 0 || input.samplePercent > 100) {
-    reasons.push('invalid-sample-percent');
-  }
-  if (reasons.length > 0) return { eligible: false, reasons };
-  const bucket = createHash('sha256').update(JSON.stringify([input.candidateTreeSha.toLowerCase(), []])).digest().readUInt32BE(0) % 100;
-  if (bucket < input.samplePercent) return { eligible: false, reasons: ['sampled-for-review'] };
-  return { eligible: true, reasons: [] };
-}
-
 export async function checkReviewedCandidate(
   input: Omit<IssueRequest, 'caller'>,
   loadPatch: (record: VerdictRecord) => Promise<FeaturePatch & { readonly protectedPaths: ResolvedPolicySet['protectedPaths'] }>,
@@ -223,15 +197,7 @@ export async function checkReviewedCandidate(
     gateLoosening: prepared.patch.gateLoosening, protectedPaths: prepared.patch.protectedPaths,
   });
 
-  const decision = prepared.budgetOnly
-    ? decideBudgetOnlyEligibility({
-        risk,
-        verified: verification.valid,
-        heldFeatures: [...new Set((await listAutomationHolds(input.holdDir)).map(({ featureId }) => featureId))],
-        candidateTreeSha: verification.candidateTreeSha,
-        samplePercent: prepared.deployment.auditPercent,
-      })
-    : await decideReviewedCandidate({ deployment: prepared.deployment, holdDir: input.holdDir, risk, verification });
+  const decision = await decideReviewedCandidate({ deployment: prepared.deployment, holdDir: input.holdDir, risk, verification });
 
   const snapshot = await readAutomationHoldSnapshot(input.holdDir);
   const policyDigest = recoveryPolicyDigest(
