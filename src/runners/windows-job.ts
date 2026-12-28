@@ -116,8 +116,7 @@ export function planWindowsJob(
   const scratch = makeScratch();
   return {
     file: win32.join(shell, 'powershell.exe'),
-    // Windows PowerShell otherwise reads redirected input itself, and the relay needs all of it.
-    args: ['-NoProfile', '-NonInteractive', '-InputFormat', 'None', '-OutputFormat', 'Text', '-Command', SUPERVISOR],
+    args: ['-NoProfile', '-NonInteractive', '-InputFormat', 'Text', '-OutputFormat', 'Text', '-Command', SUPERVISOR],
     cwd: system,
     env: {
       SystemRoot: systemRoot, ComSpec: resolveComSpec(comSpec, system),
