@@ -1,26 +1,12 @@
-import { execFile } from 'node:child_process';
 import { appendFileSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
-import { basename, delimiter, dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { delimiter, dirname, join } from 'node:path';
 import vm from 'node:vm';
 import { tryRunInstalledFakeGhInProcess } from './cli-landing.test.fixture.js';
-import { runCli, type CliIO } from './cli-main.js';
-import {
-  buildWorkExecResult,
-  envPath,
-  expandNpmRunScript,
-  InProcessExitSignal,
-  isObjectRecord,
-  isRealNodeOnPath,
-  parseSimpleShellWords,
-  tryRunInProcessNodeScript,
-} from './cli-node.test.fixture.js';
-import { shellScript, tryEvalSimpleShellProbe } from './cli-session.test.fixture.js';
+import { buildWorkExecResult, envPath, InProcessExitSignal } from './cli-node.test.fixture.js';
+import { runCliInProcess as runSession, sessionWorkExecutor } from './cli-session.test.fixture.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
-import { withAmbientEnv } from './core/signing-env.js';
-import { defaultWorkExecutor, immediateWorkExecResult, markImmediateWorkExecutor, type WorkExecResult, type WorkExecutor } from './runners/work.js';
+import { immediateWorkExecResult, markImmediateWorkExecutor, type WorkExecResult, type WorkExecutor } from './runners/work.js';
 
 export {
   checkOutLinkCommit,
@@ -28,21 +14,7 @@ export {
   initCommittedGitRepo,
   initEmptyMainGitRepo,
 } from './git-repo.test.fixture.js';
-export { shellScript };
-
-const execFileAsync = promisify(execFile);
-const cliEntrypoint = fileURLToPath(new URL('./cli.js', import.meta.url));
-
-export interface CliRunResult {
-  readonly code: number;
-  readonly status: number;
-  readonly stdout: string;
-  readonly stderr: string;
-}
-
-async function* singleChunkStream(text: string): AsyncGenerator<string> {
-  yield text;
-}
+export { shellScript, type CliRunResult } from './cli-session.test.fixture.js';
 
 const EXPECTED_ROLLUP_QUERY_NORM = 'query($owner:String!, $repo:String!, $oid:GitObjectID!, $endCursor:String) { repository(owner:$owner,name:$repo) { object(oid:$oid) { ... on Commit { oid statusCheckRollup { contexts(first:100,after:$endCursor) { totalCount nodes { __typename ... on CheckRun { name status conclusion checkSuite { app { databaseId } } } ... on StatusContext { context state } } pageInfo { hasNextPage endCursor } } } } } } }';
 
@@ -281,96 +253,12 @@ export const inProcessCliWorkExecutor: WorkExecutor = markImmediateWorkExecutor(
     const simpleGh = tryEvalSimpleGhShimOnPath(args, execOptions);
     if (simpleGh !== undefined) return immediateWorkExecResult(simpleGh);
   }
-  const script = shellScript(command, args);
-  if (script !== undefined) {
-    const shRes = tryEvalSimpleShellProbe(script, execOptions);
-    if (shRes !== undefined) return immediateWorkExecResult(shRes);
-    const words = parseSimpleShellWords(expandNpmRunScript(script, execOptions.cwd));
-    if (words !== undefined && words[0] !== undefined) {
-      const first = words[0];
-      if (first === process.execPath || ((first === 'node' || first === 'node.exe') && isRealNodeOnPath(envPath(execOptions.env)))) {
-        return tryRunInProcessNodeScript(words.slice(1), execOptions, true).then((nodeRes) =>
-          nodeRes !== undefined ? nodeRes : defaultWorkExecutor(command, args, execOptions));
-      }
-      if (
-        words.length === 1
-        && /^[A-Za-z0-9_.-]+$/.test(first)
-        && !['true', 'false', 'exit', 'echo', 'printf', 'pwd', 'cd'].includes(first)
-      ) {
-        const existsOnPath = (execOptions.env.PATH ?? '').split(delimiter).some((dir) =>
-          dir !== '' && statSync(join(dir, first), { throwIfNoEntry: false }) !== undefined);
-        if (!existsOnPath) {
-          return immediateWorkExecResult(buildWorkExecResult(127, '', `${first}: command not found\n`));
-        }
-      }
-    }
-  }
-  if (command === process.execPath || ((basename(command) === 'node' || basename(command) === 'node.exe') && isRealNodeOnPath(envPath(execOptions.env)))) {
-    return tryRunInProcessNodeScript(args, execOptions, true).then((nodeRes) =>
-      nodeRes !== undefined ? nodeRes : defaultWorkExecutor(command, args, execOptions));
-  }
-  return defaultWorkExecutor(command, args, execOptions);
+  return sessionWorkExecutor(command, args, execOptions);
 });
 
-function describeAbnormalStop(error: unknown, timeoutMs: number): string {
-  if (!isObjectRecord(error)) return '';
-  const { code, killed, signal } = error;
-  if (typeof code === 'number' && killed !== true) return '';
-  const facts = [typeof signal === 'string' ? `signal ${signal}` : 'no signal'];
-  if (typeof code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(code)) facts.push(`code ${code}`);
-  if (killed === true) facts.push(typeof code === 'string' ? 'killed' : `killed at the ${timeoutMs}ms deadline`);
-  return `CLI subprocess stopped abnormally: ${facts.join(', ')}\n`;
-}
-
-export async function runCliInProcess(
-  argv: readonly string[],
-  options: {
-    readonly cwd?: string;
-    readonly env?: NodeJS.ProcessEnv;
-    readonly input?: string;
-    readonly timeoutMs?: number;
-    readonly workExecutor?: WorkExecutor;
-    readonly formalTypedExecutor?: CliIO['formalTypedExecutor'];
-    readonly commandExecutor?: CliIO['commandExecutor'];
-  } = {},
-): Promise<CliRunResult> {
-  if (options.env?.NODE_OPTIONS) {
-    const timeoutMs = options.timeoutMs ?? 60_000;
-    try {
-      const subprocessPromise = execFileAsync(
-        process.execPath,
-        [cliEntrypoint, ...argv],
-        {
-          cwd: options.cwd,
-          env: options.env,
-          timeout: timeoutMs,
-          maxBuffer: 16 * 1024 * 1024,
-        },
-      );
-      if (options.input !== undefined && subprocessPromise.child.stdin !== null) {
-        subprocessPromise.child.stdin.end(options.input);
-      }
-      const { stdout, stderr } = await subprocessPromise;
-      return { code: 0, status: 0, stdout, stderr };
-    } catch (error) {
-      const code = isObjectRecord(error) && typeof error.code === 'number' ? error.code : 1;
-      const stdout = isObjectRecord(error) && typeof error.stdout === 'string' ? error.stdout : '';
-      const stderr = isObjectRecord(error) && typeof error.stderr === 'string' ? error.stderr : '';
-      return { code, status: code, stdout, stderr: stderr === '' ? describeAbnormalStop(error, timeoutMs) : stderr };
-    }
-  }
-  let stdout = '';
-  let stderr = '';
-  const execute = () => runCli(argv, {
-    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
-    ...(options.env === undefined ? {} : { env: options.env }),
-    ...(options.input === undefined ? {} : { stdin: singleChunkStream(options.input) }),
-    stdout: { write: (chunk: string) => { stdout += chunk; return true; } },
-    stderr: { write: (chunk: string) => { stderr += chunk; return true; } },
-    workExecutor: options.workExecutor ?? inProcessCliWorkExecutor,
-    ...(options.formalTypedExecutor === undefined ? {} : { formalTypedExecutor: options.formalTypedExecutor }),
-    ...(options.commandExecutor === undefined ? {} : { commandExecutor: options.commandExecutor }),
-  });
-  const code = options.env !== undefined ? await withAmbientEnv(options.env, execute) : await execute();
-  return { code, status: code, stdout, stderr };
+export function runCliInProcess(
+  argv: Parameters<typeof runSession>[0],
+  options: Parameters<typeof runSession>[1] = {},
+): ReturnType<typeof runSession> {
+  return runSession(argv, { ...options, workExecutor: options.workExecutor ?? inProcessCliWorkExecutor });
 }

@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
-import { inProcessCliWorkExecutor } from './cli-test-runner.test.fixture.js';
+import { sessionWorkExecutor } from './cli-session.test.fixture.js';
 import { requiredCiFixture } from './core/required-ci.test.fixture.js';
 import { immediateWorkExecResult, markImmediateWorkExecutor } from './runners/work.js';
 
@@ -88,7 +88,7 @@ export function requiredCiReply(args: readonly string[], read: RequiredCiRead): 
 export function recordedGh(reply: (args: readonly string[]) => GhReply) {
   const calls: string[][] = [];
   const workExecutor = markImmediateWorkExecutor((command, args, options) => {
-    if (command !== 'gh') return inProcessCliWorkExecutor(command, args, options);
+    if (command !== 'gh') return sessionWorkExecutor(command, args, options);
     calls.push([...args]);
     const { exitCode, stdout, stderr } = reply(args);
     return immediateWorkExecResult({

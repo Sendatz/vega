@@ -1,7 +1,23 @@
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { buildWorkExecResult } from './cli-node.test.fixture.js';
-import type { WorkExecResult } from './runners/work.js';
+import { execFile } from 'node:child_process';
+import { readFileSync, statSync } from 'node:fs';
+import { basename, delimiter, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { runCli, type CliIO } from './cli-main.js';
+import {
+  buildWorkExecResult,
+  envPath,
+  expandNpmRunScript,
+  isObjectRecord,
+  isRealNodeOnPath,
+  parseSimpleShellWords,
+  tryRunInProcessNodeScript,
+} from './cli-node.test.fixture.js';
+import { withAmbientEnv } from './core/signing-env.js';
+import { defaultWorkExecutor, immediateWorkExecResult, markImmediateWorkExecutor, type WorkExecResult, type WorkExecutor } from './runners/work.js';
+
+const execFileAsync = promisify(execFile);
+const cliEntrypoint = fileURLToPath(new URL('./cli.js', import.meta.url));
 
 export function shellScript(command: string, args: readonly string[]): string | undefined {
   if (command === '/bin/sh' || command === 'sh') return args.length === 2 && args[0] === '-c' ? args[1] : undefined;
@@ -9,11 +25,22 @@ export function shellScript(command: string, args: readonly string[]): string | 
   return args.at(-1)?.replace(/^"([\s\S]*)"$/, '$1');
 }
 
+export interface CliRunResult {
+  readonly code: number;
+  readonly status: number;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+async function* singleChunkStream(text: string): AsyncGenerator<string> {
+  yield text;
+}
+
 function decodeShellPrintfEscapes(raw: string): string {
   return raw.replace(/\\n/g, '\n').replace(/\\t/g, '\t').replace(/\\r/g, '\r').replace(/\\\\/g, '\\');
 }
 
-export function tryEvalSimpleShellProbe(
+function tryEvalSimpleShellProbe(
   script: string,
   options: { readonly cwd: string; readonly env: NodeJS.ProcessEnv },
 ): WorkExecResult | undefined {
@@ -94,4 +121,99 @@ export function tryEvalSimpleShellProbe(
       : buildWorkExecResult(1, '', `AssertionError [ERR_ASSERTION]: ${sum} !== 1\n`);
   }
   return undefined;
+}
+
+export const sessionWorkExecutor: WorkExecutor = markImmediateWorkExecutor((command, args, execOptions) => {
+  const script = shellScript(command, args);
+  if (script !== undefined) {
+    const shRes = tryEvalSimpleShellProbe(script, execOptions);
+    if (shRes !== undefined) return immediateWorkExecResult(shRes);
+    const words = parseSimpleShellWords(expandNpmRunScript(script, execOptions.cwd));
+    if (words !== undefined && words[0] !== undefined) {
+      const first = words[0];
+      if (first === process.execPath || ((first === 'node' || first === 'node.exe') && isRealNodeOnPath(envPath(execOptions.env)))) {
+        return tryRunInProcessNodeScript(words.slice(1), execOptions, true).then((nodeRes) =>
+          nodeRes !== undefined ? nodeRes : defaultWorkExecutor(command, args, execOptions));
+      }
+      if (
+        words.length === 1
+        && /^[A-Za-z0-9_.-]+$/.test(first)
+        && !['true', 'false', 'exit', 'echo', 'printf', 'pwd', 'cd'].includes(first)
+      ) {
+        const existsOnPath = (execOptions.env.PATH ?? '').split(delimiter).some((dir) =>
+          dir !== '' && statSync(join(dir, first), { throwIfNoEntry: false }) !== undefined);
+        if (!existsOnPath) {
+          return immediateWorkExecResult(buildWorkExecResult(127, '', `${first}: command not found\n`));
+        }
+      }
+    }
+  }
+  if (command === process.execPath || ((basename(command) === 'node' || basename(command) === 'node.exe') && isRealNodeOnPath(envPath(execOptions.env)))) {
+    return tryRunInProcessNodeScript(args, execOptions, true).then((nodeRes) =>
+      nodeRes !== undefined ? nodeRes : defaultWorkExecutor(command, args, execOptions));
+  }
+  return defaultWorkExecutor(command, args, execOptions);
+});
+
+function describeAbnormalStop(error: unknown, timeoutMs: number): string {
+  if (!isObjectRecord(error)) return '';
+  const { code, killed, signal } = error;
+  if (typeof code === 'number' && killed !== true) return '';
+  const facts = [typeof signal === 'string' ? `signal ${signal}` : 'no signal'];
+  if (typeof code === 'string' && /^[A-Z][A-Z0-9_]*$/.test(code)) facts.push(`code ${code}`);
+  if (killed === true) facts.push(typeof code === 'string' ? 'killed' : `killed at the ${timeoutMs}ms deadline`);
+  return `CLI subprocess stopped abnormally: ${facts.join(', ')}\n`;
+}
+
+export async function runCliInProcess(
+  argv: readonly string[],
+  options: {
+    readonly cwd?: string;
+    readonly env?: NodeJS.ProcessEnv;
+    readonly input?: string;
+    readonly timeoutMs?: number;
+    readonly workExecutor?: WorkExecutor;
+    readonly formalTypedExecutor?: CliIO['formalTypedExecutor'];
+    readonly commandExecutor?: CliIO['commandExecutor'];
+  } = {},
+): Promise<CliRunResult> {
+  if (options.env?.NODE_OPTIONS) {
+    const timeoutMs = options.timeoutMs ?? 60_000;
+    try {
+      const subprocessPromise = execFileAsync(
+        process.execPath,
+        [cliEntrypoint, ...argv],
+        {
+          cwd: options.cwd,
+          env: options.env,
+          timeout: timeoutMs,
+          maxBuffer: 16 * 1024 * 1024,
+        },
+      );
+      if (options.input !== undefined && subprocessPromise.child.stdin !== null) {
+        subprocessPromise.child.stdin.end(options.input);
+      }
+      const { stdout, stderr } = await subprocessPromise;
+      return { code: 0, status: 0, stdout, stderr };
+    } catch (error) {
+      const code = isObjectRecord(error) && typeof error.code === 'number' ? error.code : 1;
+      const stdout = isObjectRecord(error) && typeof error.stdout === 'string' ? error.stdout : '';
+      const stderr = isObjectRecord(error) && typeof error.stderr === 'string' ? error.stderr : '';
+      return { code, status: code, stdout, stderr: stderr === '' ? describeAbnormalStop(error, timeoutMs) : stderr };
+    }
+  }
+  let stdout = '';
+  let stderr = '';
+  const execute = () => runCli(argv, {
+    ...(options.cwd === undefined ? {} : { cwd: options.cwd }),
+    ...(options.env === undefined ? {} : { env: options.env }),
+    ...(options.input === undefined ? {} : { stdin: singleChunkStream(options.input) }),
+    stdout: { write: (chunk: string) => { stdout += chunk; return true; } },
+    stderr: { write: (chunk: string) => { stderr += chunk; return true; } },
+    workExecutor: options.workExecutor ?? sessionWorkExecutor,
+    ...(options.formalTypedExecutor === undefined ? {} : { formalTypedExecutor: options.formalTypedExecutor }),
+    ...(options.commandExecutor === undefined ? {} : { commandExecutor: options.commandExecutor }),
+  });
+  const code = options.env !== undefined ? await withAmbientEnv(options.env, execute) : await execute();
+  return { code, status: code, stdout, stderr };
 }
