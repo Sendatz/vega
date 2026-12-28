@@ -6,6 +6,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 
 const scriptPath = fileURLToPath(import.meta.url);
 const windows = process.platform === 'win32';
@@ -15,6 +16,7 @@ const LIFETIME_MS = 60_000;
 const DEADLINE_MS = 20_000;
 const CLEANUP_MS = 10_000;
 const oddArgs = ['', 'two words', 'quote"inside', 'C:\\work tree\\', '$HOME %PATH% *', 'a&b|c', 'é'];
+const payloadKeys = ['SVEGA_BOUNDED_PAYLOAD', 'SVEGA_BOUNDED_PAYLOAD_HEAD', 'SVEGA_BOUNDED_PAYLOAD_TAIL'];
 
 async function within(promise, ms, message) {
   let timer;
@@ -115,14 +117,23 @@ export async function checkBoundedCommands(packageRoot, temp) {
   const shellText = (...args) => `${shellProgram} ${args.join(' ')}`;
   const shell = (...args) => ({ command: shellText(...args) });
 
-  const checkShellTransport = async () => {
-    const payload = 'bounded payload '.repeat(768);
-    const result = await start({
-      ...shell('report', 'payload', '"two words"', '"a&b|c"'),
-      env: { ...env, SVEGA_BOUNDED_PAYLOAD: payload },
+  const checkTransport = async (path, launch, payload) => {
+    const result = await start({ ...launch, env: { ...env, ...payload } });
+    const received = Object.entries(payload).map(([key, value]) => `${key}=${value}\n`).join('');
+    const expected = { exitCode: 137, stdout: `["two words","a&b|c"]\n${received}`, stderr: 'payload warning\n' };
+    assert.ok(isDeepStrictEqual(result, expected),
+      `A ${path} command must receive quoted arguments and 12 KiB of environment data: ${outcome(result)}, `
+      + `stdout length ${result.stdout.length} of ${expected.stdout.length}, stderr ${JSON.stringify(result.stderr.slice(0, 200))}`);
+  };
+  const checkTransports = async () => {
+    const payload = Array.from({ length: 768 }, (_, index) => `bounded ${String(index).padStart(7, '0')} `).join('');
+    const middle = payload.length / 2;
+    await checkTransport('direct', direct('report', 'payload', 'two words', 'a&b|c'), { SVEGA_BOUNDED_PAYLOAD: payload });
+    // cmd.exe ignores an inherited variable longer than 8191 characters.
+    await checkTransport('shell', shell('report', 'payload', '"two words"', '"a&b|c"'), {
+      SVEGA_BOUNDED_PAYLOAD_HEAD: payload.slice(0, middle),
+      SVEGA_BOUNDED_PAYLOAD_TAIL: payload.slice(middle),
     });
-    assert.deepEqual(result, { exitCode: 137, stdout: `["two words","a&b|c"]\n${payload}`, stderr: 'payload warning\n' },
-      `A shell command must receive quoted arguments and a 12 KiB environment value: ${outcome(result)}`);
   };
   const checkReports = async () => {
     const [odd, chained] = await Promise.all([
@@ -152,7 +163,7 @@ export async function checkBoundedCommands(packageRoot, temp) {
   try {
     server.listen(address);
     await once(server, 'listening');
-    await checkShellTransport();
+    await checkTransports();
     const sibling = start(direct('sibling', 'sibling'), LIFETIME_MS);
     const endedEarly = sibling.then((result) => {
       throw new Error(`The concurrent sibling ended before it was ready: ${outcome(result)}`);
@@ -218,7 +229,9 @@ function runConnected(mode, name) {
 function runSample([mode, name, ...args]) {
   setTimeout(() => { process.exit(9); }, LIFETIME_MS).unref();
   if (mode === 'report') {
-    process.stdout.write(`${JSON.stringify(args)}\n${process.env.SVEGA_BOUNDED_PAYLOAD ?? ''}`);
+    const received = payloadKeys.filter((key) => process.env[key] !== undefined)
+      .map((key) => `${key}=${process.env[key]}\n`).join('');
+    process.stdout.write(`${JSON.stringify(args)}\n${received}`);
     process.stderr.write(`${name} warning\n`);
     process.exitCode = 137;
   } else if (mode === 'held' || mode === 'silent') {
