@@ -19,17 +19,17 @@
 Vega does not exist to slow coding agents down. Vega lays deterministic tracks so agents deliver verified software outcomes in parallel without constant human supervision:
 
 ```sh
-# 1. Extract candidate tasks from tickets, plan conflict-free parallel waves, and run Builders and Verifiers
-$ svega suggest-tasks --source tickets --tracker github --json > ~/backlog.json
-$ svega task plan-waves --tasks ~/backlog.json
-$ svega job-run run --jobs ~/backlog.json --parallel 4
+# 1. Discover maintenance tasks automatically, or plan conflict-free waves from a jobs manifest and run in parallel
+$ svega suggest-tasks --source maintenance --json
+$ svega task plan-waves --tasks ~/jobs.json
+$ svega job-run run --jobs ~/jobs.json --parallel 4
 
-# 2. Reject @ts-ignore shortcuts and unreviewed merges mechanically so the agent self-corrects
+# 2. Reject non-null assertions (!), banned patterns, and unreviewed merges mechanically so the agent self-corrects
 $ svega check
 [svega] node-ts FAIL (394 ms)
-  suppression-audit FAIL (4 ms, 0 suppressed)
-    src/search.ts:42 [error new-suppression] New @ts-ignore introduced on changed line
-  pattern:no-raw-env FAIL (2 ms, 0 suppressed)
+  policy FAIL (12 ms, 0 suppressed)
+    src/search.ts:42:52 [error ts/no-non-null-assertion] Check for null or undefined before using this value.
+  pattern FAIL (2 ms, 0 suppressed)
     src/search.ts:18 [error no-raw-env] Use config module instead.
 
 $ gh pr merge 42 --squash
@@ -96,7 +96,7 @@ suggest-tasks / plan-waves -> svega task reproduce ----> Builder + run-checks --
 
 ### 1. Discover tasks and plan conflict-free waves
 
-`svega suggest-tasks --source <bugs|tickets|maintenance|impact>` extracts candidate work from GitHub, Linear, and repository signals without hand-written prompts. `svega task plan-waves` inspects `ownedPaths` and shared resources so non-overlapping tasks run together in conflict-free waves. Follow the [parallel tasks playbook](skills/svega/playbooks/parallel-tasks.md) for wave execution details. Non-interactive batches run through `svega job-run`, `svega fix-suggestions`, and `svega schedule`.
+`svega suggest-tasks --source <bugs|tickets|maintenance|impact>` extracts candidate work from repository history and static checks, then saves candidates for `svega fix-suggestions`. Pass `--tracker <github|linear> --backlog <path|->` with `--source tickets` to import exported GitHub or Linear issue JSON. `svega task plan-waves --tasks <file|->` inspects `ownedPaths`, dependencies, and shared resources in a job manifest so non-overlapping tasks run together in conflict-free waves. Follow the [parallel tasks playbook](skills/svega/playbooks/parallel-tasks.md) for wave execution details, and run non-interactive batches with `svega job-run` and `svega schedule`.
 
 ### 2. Reproduce bugs and anchor external paired tests
 
@@ -177,7 +177,7 @@ Run `svega --help` for the seven primary commands, or run `svega help --all` and
 | --- | --- |
 | `svega init` | Install skills and `PreToolUse` safety hooks in detected coding tools |
 | `svega status` | Show repository check setup level, active tasks, and the next step |
-| `svega check` | Run static checks, dependency boundaries, suppression audit, and pattern rules on the current diff |
+| `svega check` | Run static checks on the current diff to block TypeScript and ESLint suppression comments, non-null assertions (`!`), dependency violations, and banned patterns |
 | `svega pack` | Generate external Policy Packs, synthesize rules with `synth-rule`, export shared packs, and validate rules |
 | `svega trust` | Manage SHA-256 execution approvals for repository commands and external pack sources |
 | `svega task` | Track task creation, base reproduction, checks, blind review, `plan-waves`, and merge eligibility |
@@ -187,7 +187,7 @@ Run `svega --help` for the seven primary commands, or run `svega help --all` and
 
 | Command | Purpose |
 | --- | --- |
-| `svega suggest-tasks` and `svega fix-suggestions` | Extract candidate tasks from bugs, GitHub and Linear tickets, maintenance drift, and change impact, then run non-interactive fixes |
+| `svega suggest-tasks` and `svega fix-suggestions` | Extract candidate tasks from bugs, exported GitHub and Linear ticket backlogs (`--backlog`), maintenance drift, and change impact, then run non-interactive fixes |
 | `svega job-run`, `svega run-jobs`, and `svega schedule` | Execute manifest-driven parallel Builder and Verifier cycles and generate recurring job schedules |
 | `svega agents` | Configure per-role models, compute cost per verified outcome with `economics`, and compare models on matched tasks with `compare` |
 | `svega test-ui`, `svega check-api`, and `svega check-model` | Run Playwright UI verification, OpenAPI contract checks, and bounded [Quint](https://quint.sh/) formal model checks per the [Quint model checks guide](skills/svega/references/model-checks.md) |
