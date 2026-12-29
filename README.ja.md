@@ -19,17 +19,20 @@
 Vega の目的はエージェントを縛って遅くすることではなく、**人間がつきっきりで監視しなくても並列・連続で本物の成果（Outcome）を届け続けられる決定論的レール**を敷くことです。
 
 ```sh
-# 1. チケット・バグ・保守ドリフトから課題を抽出し、ファイル衝突のない並列 Wave に分割して自律実行
-$ svega suggest-tasks --source tickets --tracker github --json > ~/backlog.json
-$ svega task plan-waves --tasks ~/backlog.json
-$ svega job-run run --jobs ~/backlog.json --parallel 4
+# 1. 保守ドリフトから課題を自動抽出して修正（チケット取り込みは --source tickets --tracker github --backlog ~/issues.json）
+$ svega suggest-tasks --source maintenance --json
+$ svega fix-suggestions
 
-# 2. ループ内でエージェントが @ts-ignore でごまかしたり、未検収のままマージしようとすれば即座に機械遮断 → 自己修正へ戻す
+# 2. ジョブマニフェスト（~/jobs.json）をファイル衝突のない並列 Wave に分割して自律バッチ実行
+$ svega task plan-waves --tasks ~/jobs.json
+$ svega job-run run --jobs ~/jobs.json --parallel 4
+
+# 3. ! 非 null アサーションや禁止パターン、未検収のままのマージを即座に機械遮断 → 自己修正へ戻す
 $ svega check
 [svega] node-ts FAIL (394 ms)
-  suppression-audit FAIL (4 ms, 0 suppressed)
-    src/search.ts:42 [error new-suppression] New @ts-ignore introduced on changed line
-  pattern:no-raw-env FAIL (2 ms, 0 suppressed)
+  policy FAIL (12 ms, 0 suppressed)
+    src/search.ts:42:19 [error ts/no-non-null-assertion] Check for null or undefined before using this value.
+  pattern FAIL (2 ms, 0 suppressed)
     src/search.ts:18 [error no-raw-env] Use config module instead.
 
 $ gh pr merge 42 --squash
@@ -48,7 +51,7 @@ svega blocked landing/required (org-core, org) [locked]: No valid passing indepe
 
 コーディングエージェントが高速化した今、開発のスループットを決めるボトルネックは「コードを書く時間」から**「生成された変更が本物の Outcome かどうかを検証し、コードベースの劣化（Slop）を防ぐ時間」**に移りました。
 
-エージェントをただ並列で走らせても、`AGENTS.md` の注意書きはコンテキストが伸びれば忘れられます。自分の変更を通すためにテストの期待値を緩め、モックだけ緑にして実画面を壊し、`sleep` だらけの遅いテストを増殖させれば、結局人間が全差分を精読する羽目になりスケールしません。
+エージェントをただ並列で走らせても、`AGENTS.md` の注意書きはコンテキストが伸びれば忘れられます。自分の変更を通すために TypeScript や ESLint の抑制コメント、非 null アサーション（!）で検査をかわし、テストの期待値を緩め、モックだけ緑にして実画面を壊し、`sleep` だらけの遅いテストを増殖させれば、結局人間が全差分を精読する羽目になりスケールしません。
 
 Lauren Tan（`poteto`）氏が *All Code Is Slop (Except Mine)* と *Loops You Can Trust* で示した原則は明快です。
 
