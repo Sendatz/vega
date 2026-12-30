@@ -83,7 +83,7 @@ Whenever a human or reviewer agent catches a failure class once, push that check
                   +----------------------------------------------------------------------------+
 ```
 
-Vega builds itself through this loop. Parallel Builder and Verifier waves have merged over 1,150 pull requests while `testBudget` keeps the suite of over 6,400 tests at roughly 18 seconds.
+Vega builds itself through this loop. Parallel Builder and Verifier waves have merged over 1,050 pull requests while `testBudget` keeps the suite of over 6,400 tests at roughly 18 seconds.
 
 ---
 
