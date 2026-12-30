@@ -1,6 +1,6 @@
 {
   "name": "@sendatz/vega",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "Autonomous software outcome engine with external deterministic checks, layered Policy Packs, coding-tool safety hooks, and independent Builder and Verifier loops.",
   "license": "Apache-2.0",
   "author": "Sendatz",

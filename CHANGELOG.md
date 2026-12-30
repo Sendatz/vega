@@ -4,6 +4,13 @@ This file records user-visible changes to `@sendatz/vega`. [Keep a Changelog for
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-30
+
+### Changed
+
+- Rewrote `README.md` and `README.ja.md` around deterministic autonomous software outcome loops inspired by Lauren Tan (`poteto`), the Inverted Pyramid of Trust, the division of responsibilities with `pstack` (`/poteto-mode`), the five-stage outcome loop, and executable CLI examples (#1160, #1161).
+- Restored the Inverted Pyramid constraint hierarchy and `pstack` separation of responsibilities in `docs/architecture/inverted-pyramid-redesign.md` and updated `package.json` `description` (#1162).
+
 ## [0.6.1] - 2026-12-29
 
 ### Added
